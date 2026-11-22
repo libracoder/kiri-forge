@@ -405,9 +405,16 @@ impl<'a> Splicer<'a> {
             }
         }
         let (lo, hi) = (first.start, end_of(stop - 1));
+        let tar = p.tar;
+        // Inside the tar, checked before anything is read or written: a
+        // short tar would fail only after its first pieces were copied,
+        // and an offset past i64::MAX is a read the system refuses (an
+        // I/O error, where this is a mismatch).
+        if hi > tar.metadata()?.len() {
+            return Err(Error::Mismatch("the previous layer is shorter than its record".into()));
+        }
         let base = self.pos;
         let mv = |x: u64| base.checked_add(x - lo).ok_or_else(|| Error::Mismatch("a run past the largest offset".into()));
-        let tar = p.tar;
         let mut out = Vec::with_capacity(len);
         let mut buf = std::mem::take(&mut self.window);
         // The window no longer holds what window_at says, however this
@@ -1133,6 +1140,33 @@ mod tests {
             s.end(&[0; 1024]).unwrap();
             s.finish().unwrap();
             assert!(out == tar);
+        });
+    }
+
+    #[test]
+    fn a_record_past_the_tars_end_fails_before_anything_is_written() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 2, bytes(CHUNK + 1, 2)), ("c".into(), 1, bytes(3, 3))]);
+            // The record of a longer tar than the file: the first piece is
+            // there, the rest is not.
+            let short = file_of(&tar[..CHUNK + 100], "short");
+            // Offsets the system refuses to read at (past i64::MAX), laid
+            // out as a tar's.
+            let mut far = bodies.clone();
+            for e in &mut far.entries {
+                e.start += 1 << 63;
+                e.body_at += 1 << 63;
+            }
+            far.end += 1 << 63;
+            let whole = file_of(&tar, "whole");
+            for (what, f, b) in [("a short tar", &short, &bodies), ("offsets past i64::MAX", &whole, &far)] {
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: f, bodies: b }));
+                let r = s.copy_run(0, 3);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "{what}: {r:?}");
+                drop(s);
+                assert!(out.is_empty(), "{what}: {} bytes written", out.len());
+            }
         });
     }
 
