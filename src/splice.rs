@@ -308,6 +308,11 @@ pub struct Splicer<'a> {
 /// How much of the previous tar one read takes.
 const WINDOW: usize = 1 << 20;
 
+/// The most of the previous tar held at once to copy a run of entries
+/// ([`Splicer::copy_run`]): an entry of any size is copied in pieces of
+/// at most this many bytes.
+const CHUNK: usize = 4 << 20;
+
 impl std::fmt::Debug for Splicer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Splicer").field("pos", &self.pos).field("stats", &self.stats).finish_non_exhaustive()
@@ -365,61 +370,79 @@ impl<'a> Splicer<'a> {
     /// caller found unchanged. Each entry's header and body are checked
     /// against the sha256s recorded when they were written, as a body
     /// taken from the previous layer always is; a mismatch fails the
-    /// layer (the caller then writes it whole).
+    /// layer (the caller then writes it whole), and so does a record
+    /// whose offsets do not fit together or point past the tar's end.
+    ///
+    /// The run is read in pieces of at most [`CHUNK`] bytes, each read
+    /// once, whatever the size of its entries: an entry's sha256s are
+    /// taken across the pieces that hold it and checked where it ends.
+    /// Bytes of an entry still being checked may already be written; a
+    /// mismatch fails the layer all the same.
     pub fn copy_run(&mut self, prev: usize, len: usize) -> Result<(), Error> {
         let Some(p) = &self.prev else { return Err(Error::Mismatch("no previous layer to copy a run from".into())) };
-        let recs = p.bodies.entries.get(prev..prev + len).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let stop = prev.checked_add(len).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let recs = p.bodies.entries.get(prev..stop).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let Some(first) = recs.first() else { return Ok(()) };
         let end_of = |k: usize| p.bodies.entries.get(k + 1).map_or(p.bodies.end, |n| n.start);
-        let (lo, hi) = (recs.first().map_or(0, |r| r.start), end_of(prev + len - 1));
-        let shift = self.pos as i128 - lo as i128;
+        // Each entry's header, then its body, then its padding, between
+        // its start and the next entry's: so the run's entries follow one
+        // another, every offset is at least the run's start, and nothing
+        // below is read or written out of place.
+        for (k, r) in (prev..stop).zip(recs) {
+            let e = end_of(k);
+            let fits = r.start <= e && (!r.has_body() || (r.start <= r.body_at && r.body_at.checked_add(r.size).is_some_and(|b| b <= e)));
+            if !fits {
+                return Err(Error::Mismatch(format!("the previous layer's record of {} does not fit together", String::from_utf8_lossy(&r.path))));
+            }
+        }
+        let (lo, hi) = (first.start, end_of(stop - 1));
+        let base = self.pos;
+        let mv = |x: u64| base.checked_add(x - lo).ok_or_else(|| Error::Mismatch("a run past the largest offset".into()));
         let tar = p.tar;
         let mut out = Vec::with_capacity(len);
-        let mut at = lo;
         let mut buf = std::mem::take(&mut self.window);
+        // The window no longer holds what window_at says, however this
+        // ends.
+        self.window_at = 0;
+        let (mut head, mut body) = (Sha256::new(), Sha256::new());
         let mut k = prev;
-        while at < hi {
-            let want = usize::try_from((hi - at).min(4 << 20)).unwrap_or(4 << 20);
-            buf.resize(want, 0);
-            read_full(tar, &mut buf, at)?;
-            // Entries wholly inside this chunk; the rest is read again
-            // with the next one.
-            let mut used = 0usize;
-            while k < prev + len {
+        let mut at = lo;
+        loop {
+            let n = usize::try_from((hi - at).min(CHUNK as u64)).unwrap_or(CHUNK);
+            buf.resize(n, 0);
+            read_full(tar, &mut buf, at).map_err(short_is_mismatch)?;
+            let to = at + n as u64;
+            // Each entry's header and body as far as this piece holds
+            // them; an entry that ends in it is checked.
+            while k < stop {
                 let r = &p.bodies.entries[k];
                 let e = end_of(k);
-                if e > at + buf.len() as u64 {
+                let hend = if r.has_body() { r.body_at } else { e };
+                head.update(part(&buf, at, r.start, hend));
+                if r.has_body() {
+                    body.update(part(&buf, at, r.body_at, r.body_at + r.size));
+                }
+                if e > to {
                     break;
                 }
-                let s = (r.start - at) as usize;
-                let hend = if r.has_body() { r.body_at } else { e };
-                let hb = &buf[s..(hend - at) as usize];
-                let body_ok = !r.has_body() || {
-                    let b0 = (r.body_at - at) as usize;
-                    Sha256::digest(&buf[b0..b0 + r.size as usize]).as_slice() == r.body
-                };
-                if Sha256::digest(hb).as_slice() != r.header || !body_ok {
-                    self.window = buf;
+                let same = head.finalize_reset().as_slice() == r.header && (!r.has_body() || body.finalize_reset().as_slice() == r.body);
+                if !same {
                     return Err(Error::Mismatch(format!("the previous layer's bytes for {} are not the ones recorded", String::from_utf8_lossy(&r.path))));
                 }
-                let mv = |x: u64| (x as i128 + shift) as u64;
-                out.push(EntryRec { start: mv(r.start), body_at: if r.has_body() { mv(r.body_at) } else { 0 }, ..r.clone() });
-                used = (e - at) as usize;
+                out.push(EntryRec { start: mv(r.start)?, body_at: if r.has_body() { mv(r.body_at)? } else { 0 }, ..r.clone() });
                 k += 1;
             }
-            if used == 0 {
-                // One entry bigger than the chunk: read it whole.
-                let e = end_of(k);
-                buf.resize(usize::try_from(e - at).map_err(|_| Error::Mismatch("an entry too big to hold".into()))?, 0);
-                continue;
+            self.out.write_all(&buf)?;
+            self.pos += n as u64;
+            at = to;
+            if at >= hi {
+                break;
             }
-            self.out.write_all(&buf[..used])?;
-            self.pos += used as u64;
-            at += used as u64;
         }
-        // The window no longer holds what window_at says.
+        // The last piece ends where the last entry does.
+        debug_assert_eq!(k, stop);
         self.window = buf;
         self.window.clear();
-        self.window_at = 0;
         crate::timing::count("layer-runs", 1);
         self.stats.carried += len as u64;
         self.bodies.entries.extend(out);
@@ -748,6 +771,20 @@ fn read_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A previous layer shorter than its record is a mismatch (the caller
+/// writes the layer whole); other read errors are what they are.
+fn short_is_mismatch(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof { Error::Mismatch(e.to_string()) } else { e.into() }
+}
+
+/// The bytes `[lo, hi)` of a tar as far as `piece`, which holds the
+/// tar's bytes from `at`, has them (none when they are all outside it).
+fn part(piece: &[u8], at: u64, lo: u64, hi: u64) -> &[u8] {
+    let end = at + piece.len() as u64;
+    let (lo, hi) = (lo.clamp(at, end), hi.clamp(at, end));
+    if lo >= hi { &[] } else { &piece[(lo - at) as usize..(hi - at) as usize] }
 }
 
 fn sha_bytes(d: &Digest) -> Result<[u8; 32], Error> {
