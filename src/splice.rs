@@ -846,12 +846,15 @@ fn in_pieces(f: &File, buf: &mut Vec<u8>, off: u64, n: u64, mut each: impl FnMut
     Ok(())
 }
 
-/// `buf` made `n` bytes long, its storage grown to exactly `n` if it must
-/// grow: never doubled past what is asked, so what the splicer holds of
-/// the previous tar stays within [`CHUNK`].
+/// `buf` made `n` bytes long for the caller to fill whole (what it held
+/// is not kept). Storage that must grow is a fresh allocation, not a copy
+/// of bytes no one reads, at least doubled so that a run of growing reads
+/// allocates a few times only, and never past [`CHUNK`] unless `n` is:
+/// what the splicer holds of the previous tar stays within a piece.
 fn sized(buf: &mut Vec<u8>, n: usize) {
-    buf.truncate(n);
-    buf.reserve_exact(n - buf.len());
+    if n > buf.capacity() {
+        *buf = Vec::with_capacity(n.max(buf.capacity().saturating_mul(2).min(CHUNK)));
+    }
     buf.resize(n, 0);
 }
 
@@ -1189,6 +1192,21 @@ mod tests {
             drop(s);
             assert!(out.is_empty(), "{} bytes written", out.len());
         });
+    }
+
+    #[test]
+    fn a_buffer_grows_by_doubling_but_never_past_a_piece() {
+        let mut v = Vec::new();
+        sized(&mut v, 1000);
+        v.clear();
+        sized(&mut v, 1500);
+        assert_eq!(v.len(), 1500);
+        assert!(v.capacity() >= 2000, "grown to {} for 1500 after 1000: not doubled", v.capacity());
+        for n in [10, WINDOW, 3 << 20, CHUNK - 1, 5, CHUNK] {
+            sized(&mut v, n);
+            assert_eq!(v.len(), n);
+            assert!(v.capacity() <= CHUNK, "{} bytes held for {n}", v.capacity());
+        }
     }
 
     #[test]
