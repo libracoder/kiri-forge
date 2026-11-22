@@ -351,11 +351,14 @@ fn overwrite_layer(store: &DirStore, id: &LayerId, data: &[u8]) {
 
 /// A body bigger than the piece, taken from the previous layer by its
 /// sha256 (no runs: a layer written from the previous one's bodies) is
-/// copied in pieces, and the layer is the full layer's bytes. When the
-/// previous layer's copy is damaged past its first piece, nothing of it
-/// is written: the file is read instead, as for a small body.
+/// copied in pieces in one pass, and the layer is the full layer's bytes.
+/// When the previous layer's copy is damaged past its first piece, some
+/// of it is written before that is found: the layer fails with a
+/// mismatch and nothing of it is kept (the driver then writes it without
+/// the previous layer). A previous layer too short to hold the body is
+/// found before any of it is written, and the file is read instead.
 #[test]
-fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_read_when_damaged() {
+fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_fails_the_layer_when_damaged() {
     within(120, "the rebuild from bodies", || {
         let dir = TempDir::new("splice-big-body");
         let ctx = dir.path().join("ctx");
@@ -373,13 +376,20 @@ fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_read_when_damaged() {
         assert_eq!(spl_bodies, whole_bodies);
         assert_eq!((s.reused, s.read), (1, 1), "{s:?}");
 
-        let mut tar = first.store.layer_bytes(&first.id);
+        let tar = first.store.layer_bytes(&first.id);
         let at = tar.windows(64).position(|w| w == &big[..64]).unwrap();
-        tar[at + 2 * CHUNK + 5] ^= 1;
-        overwrite_layer(&first.store, &first.id, &tar);
+        let mut damaged = tar.clone();
+        damaged[at + 2 * CHUNK + 5] ^= 1;
+        overwrite_layer(&first.store, &first.id, &damaged);
+        let r = first.store.copy_layer_spliced(layer.clone(), Some((&first.id, &first.bodies)));
+        assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged big body: {:?}", r.map(|_| ()));
+        let count = |d: &str| fs::read_dir(dir.path().join("spliced").join(d)).unwrap().count();
+        assert_eq!((count("tmp"), count("layers")), (0, 2), "nothing of the refused layer is kept");
+
+        overwrite_layer(&first.store, &first.id, &tar[..at + 2 * CHUNK]);
         let (again, _, s) = first.store.copy_layer_spliced(layer, Some((&first.id, &first.bodies))).unwrap();
         assert_eq!(again.id, whole.id);
-        assert_eq!((s.reused, s.read), (0, 2), "the damaged body is read from the context: {s:?}");
+        assert_eq!((s.reused, s.read), (0, 2), "the body past the short layer's end is read from the context: {s:?}");
     });
 }
 

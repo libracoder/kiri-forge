@@ -504,7 +504,9 @@ impl<'a> Splicer<'a> {
 
     /// Copies the body from the previous layer if it has these bytes;
     /// false if it has not (or what it has is not them: then the file is
-    /// read instead).
+    /// read instead). A body bigger than [`CHUNK`] is checked as it is
+    /// written, so bytes that are not these fail the layer with a
+    /// mismatch (the caller then writes it without the previous layer).
     fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> Result<bool, Error> {
         let Some(prev) = &self.prev else { return Ok(false) };
         let Some((off, n)) = prev.bodies.get(sha) else { return Ok(false) };
@@ -514,31 +516,26 @@ impl<'a> Splicer<'a> {
         let Some(end) = off.checked_add(size) else { return Ok(false) };
         let Ok(len) = usize::try_from(size) else { return Ok(false) };
         if len > CHUNK {
-            // Too big to hold: checked in pieces first, so that bytes that
-            // are not these are left for the file to be read instead, then
-            // copied in pieces and checked again, as the bytes written are
-            // the ones that count.
+            // Too big to hold: copied in pieces in one pass, each hashed
+            // as it is written. Bytes that are not these are found only
+            // after some are written, so they fail the layer. A body past
+            // the tar's end is found first, and the file is read instead.
             let tar = prev.tar;
+            if !tar.metadata().is_ok_and(|m| end <= m.len()) {
+                return Ok(false);
+            }
             self.window.clear();
             self.window_at = 0;
             let mut h = Sha256::new();
-            let checked = in_pieces(tar, &mut self.window, off, size, |b| {
-                h.update(b);
-                Ok(())
-            });
-            if checked.is_err() || h.finalize_reset().as_slice() != sha {
-                self.window.clear();
-                return Ok(false);
-            }
             let out = &mut self.out;
             let copied = in_pieces(tar, &mut self.window, off, size, |b| {
                 h.update(b);
                 out.write_all(b)
             });
             self.window.clear();
-            copied.map_err(short_is_mismatch)?;
+            copied?;
             if h.finalize().as_slice() != sha {
-                return Err(Error::Mismatch("the previous layer's bytes changed while they were copied".into()));
+                return Err(Error::Mismatch("the previous layer's bytes for a body are not the ones recorded".into()));
             }
             self.note(*sha, size);
             self.pos += size;
@@ -833,13 +830,15 @@ fn read_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
 
 /// Passes `[off, off + n)` of `f` to `each` in pieces of at most
 /// [`CHUNK`] bytes, read into `buf`; the caller has checked that
-/// `off + n` does not overflow.
-fn in_pieces(f: &File, buf: &mut Vec<u8>, off: u64, n: u64, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+/// `off + n` does not overflow. A piece that cannot be read is a
+/// mismatch: the previous layer is not what its record says. What `each`
+/// fails with is passed on as it is.
+fn in_pieces(f: &File, buf: &mut Vec<u8>, off: u64, n: u64, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> Result<(), Error> {
     let mut done = 0;
     while done < n {
         let k = usize::try_from((n - done).min(CHUNK as u64)).unwrap_or(CHUNK);
         sized(buf, k);
-        read_full(f, buf, off + done)?;
+        read_full(f, buf, off + done).map_err(|e| Error::Mismatch(format!("the previous layer cannot be read: {e}")))?;
         each(buf)?;
         done += k as u64;
     }

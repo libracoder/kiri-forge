@@ -12,7 +12,7 @@ use std::path::Path;
 
 use kiri_forge::build::{self, Event, Options, Outcome, Ports};
 use kiri_forge::cache::StepCache;
-use kiri_forge::ports::{LayerId, Platform};
+use kiri_forge::ports::{self, Digest, Error, LayerId, LayerStore, Platform};
 use support::TempDir;
 use support::oci::{OciLayout, write_layout};
 use support::runner::FakeRunner;
@@ -52,8 +52,14 @@ impl Engine {
     }
 
     fn build_file(&self, dockerfile: &[u8], ctx: &Path) -> (LayerId, kiri_forge::timing::Stages) {
+        self.build_through(&self.store, dockerfile, ctx)
+    }
+
+    /// [`Engine::build_file`] through `store`, which keeps its layers in
+    /// this engine's store.
+    fn build_through(&self, store: &dyn LayerStore, dockerfile: &[u8], ctx: &Path) -> (LayerId, kiri_forge::timing::Stages) {
         let cache = StepCache::open(&self.steps).unwrap();
-        let ports = Ports { runner: &self.runner, store: &self.store, images: &self.source, cache: &cache };
+        let ports = Ports { runner: &self.runner, store, images: &self.source, cache: &cache };
         kiri_forge::timing::start();
         let r = build::build(dockerfile, ctx, &self.opts, ports, &mut |_: Event<'_>| {});
         let st = kiri_forge::timing::take().unwrap();
@@ -162,6 +168,110 @@ fn a_rebuild_reads_what_changed_and_writes_the_full_builds_layer() {
         assert_eq!(a, b);
         assert_eq!(changed, whole);
     }
+}
+
+/// The piece of the previous tar a splice holds at once.
+const CHUNK: usize = 4 << 20;
+
+/// `n` bytes no other body of these layers is the same as.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A store that trusts its index when a layer is looked up, as a real one
+/// does, instead of hashing the layer's file every time as [`DirStore`]
+/// does (which would forget a damaged layer before a build could use it).
+struct Trusting<'a>(&'a DirStore);
+
+impl LayerStore for Trusting<'_> {
+    fn find_layer(&self, d: &Digest) -> Result<Option<LayerId>, Error> {
+        let id = LayerId(d.to_string());
+        Ok(self.0.diff_id(&id).is_ok().then_some(id))
+    }
+    fn diff_id(&self, l: &LayerId) -> Result<Digest, Error> {
+        self.0.diff_id(l)
+    }
+    fn read_layer(&self, l: &LayerId, out: &mut dyn std::io::Write) -> Result<u64, Error> {
+        self.0.read_layer(l, out)
+    }
+    fn take_step_layer(&self, f: ports::WritableFolder, lower: &[LayerId]) -> Result<ports::NewLayer, Error> {
+        self.0.take_step_layer(f, lower)
+    }
+    fn take_copy_layer(&self, c: ports::CopyLayer) -> Result<ports::NewLayer, Error> {
+        self.0.take_copy_layer(c)
+    }
+    fn take_copy_layer_from(&self, c: ports::CopyLayer, previous: Option<ports::PreviousLayer>) -> Result<(ports::NewLayer, Option<kiri_forge::splice::Bodies>), Error> {
+        self.0.take_copy_layer_from(c, previous)
+    }
+    fn take_copy_layer_patched(&self, c: &ports::CopyLayer, previous: ports::PreviousLayer, runs: &[kiri_forge::splice::Run]) -> Result<(ports::NewLayer, Option<kiri_forge::splice::Bodies>), Error> {
+        self.0.take_copy_layer_patched(c, previous, runs)
+    }
+    fn import_layer(&self, d: &Digest, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), Error>) -> Result<LayerId, Error> {
+        self.0.import_layer(d, fill)
+    }
+    fn record_image(&self, i: ports::ImageRecord) -> Result<Digest, Error> {
+        self.0.record_image(i)
+    }
+    fn root_view(&self, layers: &[LayerId], times: &[&[ports::FolderTime]], work: &Path) -> Result<ports::RootView, Error> {
+        self.0.root_view(layers, times, work)
+    }
+}
+
+/// A rebuild after an engine restart takes an unchanged body bigger than
+/// the piece from the last layer by its sha256, copying and checking it
+/// as it is written. When the last layer's copy of it is damaged, the
+/// store refuses the layer it was writing and keeps nothing of it, and
+/// the build writes the layer again without the last one: the build
+/// does not fail, and its layer is the one a fresh engine writes.
+#[test]
+fn a_damaged_big_body_taken_by_its_sha256_gives_the_whole_layer_not_a_failed_build() {
+    let dir = TempDir::new("bigctx-big-body-damaged");
+    let ctx = dir.path().join("ctx");
+    let big = noise(3 * CHUNK + 777);
+    write(&ctx.join("a.txt"), b"a\n");
+    write(&ctx.join("big.bin"), &big);
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let inc = Engine::new(&dir.path().join("inc"));
+    let store = Trusting(&inc.store);
+    inc.build_through(&store, DOCKERFILE, &ctx);
+    // An engine started again keeps no memo: the layer is written from
+    // the last one's bodies, the big one taken by its sha256.
+    kiri_forge::copyindex::forget_memos(&dir.path().join("inc"));
+    write(&ctx.join("a.txt"), b"a, edited\n");
+    let (second, _) = inc.build_through(&store, DOCKERFILE, &ctx);
+    let s = *inc.store.spliced().last().unwrap();
+    assert_eq!(s.reused, 1, "the big body is taken from the last layer: {s:?}");
+
+    // The big body of that layer damaged two pieces in, as a bad disk
+    // would.
+    let path = inc.store.layer_path_of(&second);
+    let mut tar = fs::read(&path).unwrap();
+    let at = tar.windows(64).position(|w| w == &big[..64]).unwrap();
+    tar[at + 2 * CHUNK + 5] ^= 1;
+    let mode = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, &tar).unwrap();
+    fs::set_permissions(&path, mode).unwrap();
+
+    kiri_forge::copyindex::forget_memos(&dir.path().join("inc"));
+    write(&ctx.join("a.txt"), b"a, edited again\n");
+    let (third, _) = inc.build_through(&store, DOCKERFILE, &ctx);
+    let s = *inc.store.spliced().last().unwrap();
+    assert_eq!((s.reused, s.read), (0, 1), "written whole, the big file read from the context: {s:?}");
+    let full = Engine::new(&dir.path().join("full"));
+    let (whole, _) = full.build(&ctx);
+    assert_eq!(entries(&inc.store.layer_bytes(&third)), entries(&full.store.layer_bytes(&whole)));
+    // Nothing of the refused write is left: no temp file, no layer.
+    let count = |d: &str| fs::read_dir(dir.path().join("inc/store").join(d)).unwrap().count();
+    assert_eq!((count("tmp"), count("layers")), (0, 3), "the temp files and the layers");
 }
 
 /// Stages that may count one item per entry of the context in a one-file

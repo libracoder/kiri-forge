@@ -1562,7 +1562,18 @@ impl<'a> Driver<'a, '_> {
             ([a], Some(view), Some(pk)) => view.placed_dest(&self.context_action(a), &layer, lower_root).map(|dest| (pk, dest, layer.entries.clone(), view.walk_id())),
             _ => None,
         };
-        let (made, bodies) = self.ports.store.take_copy_layer_from(layer, previous)?;
+        // A store that finds the last layer's bytes are not the recorded
+        // ones (a big body is checked as it is written) refuses the layer
+        // and keeps nothing of it; the layer is written again without the
+        // last one, its entries made again from the placed tree.
+        let from_previous = previous.is_some();
+        let (made, bodies) = match self.ports.store.take_copy_layer_from(layer, previous) {
+            Err(Error::Mismatch(_)) if from_previous => {
+                let layer = self.layer_entries(c, &scratch, &lower, lower_root)?;
+                self.ports.store.take_copy_layer_from(layer, None)?
+            }
+            r => r?,
+        };
         drop(t);
         if let (Some((index, key)), Some(bodies)) = (record, bodies) {
             let diff_id = self.ports.store.diff_id(&made.id)?;

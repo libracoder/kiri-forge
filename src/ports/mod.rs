@@ -569,7 +569,10 @@ pub trait LayerStore: Send + Sync {
     /// last layer of the same COPY) already holds copied from it, each
     /// checked against its sha256, so only changed files are read
     /// (`crate::splice`). Returns where the new tar's bodies sit, for the
-    /// next build; `None` from a store that does not splice.
+    /// next build; `None` from a store that does not splice. Bytes of
+    /// `previous` that are not the recorded ones may fail the layer with
+    /// [`Error::Mismatch`]: the store keeps nothing of it, and the core
+    /// takes the layer again without `previous`.
     fn take_copy_layer_from(&self, copy: CopyLayer, previous: Option<PreviousLayer>) -> Result<(NewLayer, Option<crate::splice::Bodies>), Error> {
         let _ = previous;
         Ok((self.take_copy_layer(copy)?, None))
