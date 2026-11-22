@@ -985,6 +985,93 @@ mod tests {
         });
     }
 
+    /// Entries around the piece's size, with headers of one to four
+    /// blocks, among small ones and empty ones.
+    fn around_the_piece() -> Vec<(String, usize, Vec<u8>)> {
+        let sizes = [10, CHUNK - 1, 0, CHUNK, 700, CHUNK + 1, CHUNK - 512, 5, CHUNK - 1024, 2 * CHUNK, 3 * CHUNK + 333, 1, 513];
+        sizes.iter().enumerate().map(|(i, &n)| (format!("e{i}"), 1 + i % 4, bytes(n, i as u64 + 10))).collect()
+    }
+
+    #[test]
+    fn a_run_from_any_entry_is_its_bytes_held_a_piece_at_a_time() {
+        within(300, || {
+            let entries = around_the_piece();
+            let (tar, bodies) = tar_of(&entries);
+            let f = file_of(&tar, "runs");
+            let n = entries.len();
+            // From each entry to the end, and the whole tar after bytes
+            // of the new layer's own: the pieces fall elsewhere each time.
+            for (from, before) in [(0, 0), (0, 512), (1, 0), (2, 1024), (3, 0), (5, 0), (6, 0), (7, 512), (9, 0), (10, 0), (12, 0)] {
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+                s.raw(&vec![0u8; before]).unwrap();
+                s.copy_run(from, n - from).unwrap();
+                assert!(s.window.capacity() <= CHUNK, "{} bytes held", s.window.capacity());
+                s.end(&[0; 1024]).unwrap();
+                let (got, st) = s.finish().unwrap();
+                assert_eq!(st.carried, (n - from) as u64);
+                let lo = bodies.entries[from].start as usize;
+                assert!(out[before..] == tar[lo..], "the run from entry {from} is not the tar's bytes");
+                for (g, w) in got.entries.iter().zip(&bodies.entries[from..]) {
+                    let mv = |x: u64| x - lo as u64 + before as u64;
+                    assert_eq!((g.start, g.body_at, g.size, g.header, g.body), (mv(w.start), mv(w.body_at), w.size, w.header, w.body));
+                }
+                assert_eq!(got.entries.len(), n - from);
+            }
+        });
+    }
+
+    #[test]
+    fn an_empty_run_writes_nothing() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, b"x".to_vec()), ("b".into(), 1, b"y".to_vec())]);
+            let f = file_of(&tar, "empty-run");
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            for prev in 0..=2 {
+                s.copy_run(prev, 0).unwrap();
+            }
+            assert!(s.copy_run(3, 0).is_err(), "past the entries");
+            let (got, st) = s.finish().unwrap();
+            assert_eq!((out.len(), got.entries.len(), st.carried), (0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn a_record_that_does_not_fit_together_fails_the_run() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 2, bytes(CHUNK + 1, 2)), ("c".into(), 1, bytes(3, 3))]);
+            let f = file_of(&tar, "bad-record");
+            let bad: [&dyn Fn(&mut Bodies); 7] = [
+                // a body past its entry's end, or before its header
+                &|b| b.entries[1].size += 512,
+                &|b| b.entries[1].body_at = b.entries[1].start - 1,
+                &|b| b.entries[1].size = u64::MAX,
+                &|b| b.entries[1].body_at = u64::MAX - 1,
+                // entries out of order, or past the end blocks
+                &|b| b.entries[2].start = b.entries[1].start - 512,
+                &|b| b.end = b.entries[2].start - 1,
+                // a tar shorter than its record
+                &|b| {
+                    b.end += 1 << 30;
+                },
+            ];
+            for (i, spoil) in bad.iter().enumerate() {
+                let mut b = bodies.clone();
+                spoil(&mut b);
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &b }));
+                let r = s.copy_run(0, 3);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "record {i}: {r:?}");
+            }
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            assert!(matches!(s.copy_run(1, usize::MAX), Err(Error::Mismatch(_))));
+            assert!(matches!(s.copy_run(usize::MAX, 2), Err(Error::Mismatch(_))));
+            s.copy_run(0, 3).unwrap();
+        });
+    }
+
     #[test]
     fn bodies_round_trip() {
         let mut b = Bodies::default();

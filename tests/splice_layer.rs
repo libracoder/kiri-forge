@@ -382,3 +382,106 @@ fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_read_when_damaged() {
         assert_eq!((s.reused, s.read), (0, 2), "the damaged body is read from the context: {s:?}");
     });
 }
+
+/// A context in segments, each a file edited before the rebuild and then
+/// the files of one run (`(name, size)`), so that each run starts at an
+/// entry of its own choosing and its pieces fall where the sizes put
+/// them. Names keep the segments and their files in order.
+fn segmented(ctx: &Path, segments: &[Vec<(String, usize)>]) {
+    for (i, files) in segments.iter().enumerate() {
+        write(&ctx.join(format!("s{i:02}-000-edit.txt")), format!("before {i}\n").as_bytes());
+        for (k, (name, n)) in files.iter().enumerate() {
+            write(&ctx.join(format!("s{i:02}-{:03}-{name}", k + 1)), &noise(*n, (i * 1000 + k) as u64 + 7));
+        }
+    }
+}
+
+fn edit_segments(ctx: &Path, segments: &[Vec<(String, usize)>]) {
+    for i in 0..segments.len() {
+        write(&ctx.join(format!("s{i:02}-000-edit.txt")), format!("after {i}, edited\n").as_bytes());
+    }
+}
+
+/// Entries around the size of the piece a run is read in, each at the
+/// start of a run: bodies of a piece less a byte, a piece, a piece and a
+/// byte, two pieces, three and some; whole entries (a 512-byte header,
+/// the body, its padding) of a piece less a block, a piece, a piece and
+/// a block; three-block headers (a PAX path) that a piece's end falls
+/// before, after the first and after the second block of, and after;
+/// one such header with a big body; and one big entry among many small
+/// ones. Carried over, every run is the full layer's bytes.
+#[test]
+fn runs_of_entries_around_the_piece_size_are_the_full_layer() {
+    within(600, "the rebuild", || {
+        let dir = TempDir::new("splice-pieces");
+        let ctx = dir.path().join("ctx");
+        let long = "n".repeat(120);
+        let mut segments: Vec<Vec<(String, usize)>> = Vec::new();
+        for n in [CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 3 * CHUNK + 777] {
+            segments.push(vec![("big".into(), n), ("after".into(), 100)]);
+        }
+        for n in [CHUNK - 1024, CHUNK - 512, CHUNK - 511] {
+            segments.push(vec![("entry".into(), n), ("after".into(), 100)]);
+        }
+        for j in 0..4 {
+            segments.push(vec![("filler".into(), CHUNK - 512 * (j + 1)), (long.clone(), 1000), ("after".into(), 100)]);
+        }
+        segments.push(vec![("filler".into(), CHUNK - 1024), (long.clone(), 2 * CHUNK + 5), ("after".into(), 0)]);
+        let mut many: Vec<(String, usize)> = (0..150).map(|i| (format!("small-{i:03}"), (i * 37) % 3000)).collect();
+        many.push(("big".into(), 3 * CHUNK + 333));
+        many.extend((0..150).map(|i| (format!("small-{i:03}"), (i * 53) % 3000)));
+        segments.push(many);
+        segmented(&ctx, &segments);
+        let first = first_build(dir.path(), &ctx);
+        edit_segments(&ctx, &segments);
+        let s = splice_matches_full(dir.path(), &first, &copy_layer(&ctx));
+        let files: usize = segments.iter().map(Vec::len).sum();
+        assert_eq!(s.read, segments.len() as u64, "only the edited files are read: {s:?}");
+        assert_eq!(s.carried, files as u64 + 1, "every other entry is carried over: {s:?}");
+    });
+}
+
+/// A run whose previous bytes are not the recorded ones fails the layer
+/// (the driver then writes it whole), wherever the damage is in a big
+/// entry: in a header block before a piece's end or after it, deep in a
+/// body; and so does a previous layer cut short inside one.
+#[test]
+fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
+    within(300, "the rebuilds", || {
+        let dir = TempDir::new("splice-pieces-damaged");
+        let ctx = dir.path().join("ctx");
+        let long = "n".repeat(120);
+        // The long name's three header blocks start two blocks before
+        // the first piece's end; its body runs over three more pieces.
+        let segments = vec![vec![("filler".into(), CHUNK - 1536), (long.clone(), 2 * CHUNK + 5), ("after".into(), 10)]];
+        segmented(&ctx, &segments);
+        let first = first_build(dir.path(), &ctx);
+        edit_segments(&ctx, &segments);
+        let after = copy_layer(&ctx);
+        let runs = runs_of(&first.layer, &after);
+        let tar = first.store.layer_bytes(&first.id);
+        // The long name's header: a PAX header block, the PAX block
+        // naming the file, then the main header; then the body.
+        let path = format!("path=src/s00-002-{long}");
+        let h = tar.windows(path.len()).position(|w| w == path.as_bytes()).unwrap() / 512 * 512 - 512;
+        let lo = h - (CHUNK - 1024);
+        assert_eq!((lo % 512, &tar[lo..lo + 20]), (0, &b"src/s00-001-filler\0\0"[..]), "where the run starts");
+        for (what, at) in [
+            ("the PAX header block", h + 100),
+            ("the PAX block naming the file", h + 512 + 20),
+            ("the main header, past the first piece", h + 1024 + 100),
+            ("the body, three pieces on", h + 1536 + 2 * CHUNK),
+        ] {
+            let mut damaged = tar.clone();
+            damaged[at] ^= 1;
+            overwrite_layer(&first.store, &first.id, &damaged);
+            let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
+            assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged byte in {what}: {r:?}");
+        }
+        overwrite_layer(&first.store, &first.id, &tar[..h + 1536 + CHUNK + 3]);
+        let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
+        assert!(matches!(r, Err(Error::Mismatch(_))), "a previous layer cut short in a body: {r:?}");
+        overwrite_layer(&first.store, &first.id, &tar);
+        splice_matches_full(dir.path(), &first, &after);
+    });
+}
