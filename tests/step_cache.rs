@@ -556,3 +556,33 @@ fn a_torn_deferred_record_resets_to_empty_and_a_hit_is_checked_against_the_store
     assert!(matches!(cache.lookup_checked(&k, &store).unwrap(), Lookup::Dropped(_)));
     assert!(cache.is_empty());
 }
+
+#[test]
+fn an_empty_or_zeroed_record_resets_to_empty_and_says_so() {
+    // After a power cut with the temp file not fsynced, the renamed file is
+    // typically 0 bytes long or full of NULs.
+    for (name, bytes) in [("empty", Vec::new()), ("zeroed", vec![0u8; 4096])] {
+        let dir = TempDir::new(&format!("cache-{name}"));
+        let path = dir.path().join("steps");
+        fs::write(&path, &bytes).unwrap();
+        let cache = StepCache::open(&path).expect("no error");
+        assert!(cache.is_empty(), "{name}");
+        assert!(cache.take_open_note().is_some(), "{name}: the reset is said");
+    }
+}
+
+#[test]
+fn a_durable_write_after_deferred_ones_clears_what_was_waiting_for_a_flush() {
+    let dir = TempDir::new("cache-sync-toggle");
+    let (_store, layer) = store_with_layer(&dir);
+    let cache = StepCache::open(&dir.path().join("steps")).unwrap();
+    cache.set_deferred_durability(true);
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    // Turning it off does not flush by itself; the next durable write syncs the whole book.
+    cache.set_deferred_durability(false);
+    assert_eq!(cache.sync_count(), 0);
+    cache.record(step_key(&base(), &other("ENV A=1")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 2);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "nothing was left to flush");
+}

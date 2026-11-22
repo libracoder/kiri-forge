@@ -32,6 +32,16 @@
 //! the store lost never gives a hit, because every hit is checked against
 //! the store first.
 //!
+//! What deferred durability needs from its caller: layers are made durable
+//! before `flush` (flush the store's layers, then the cache), and a store
+//! that defers the durability of its layers must distrust, across a boot,
+//! any layer it did not flush, so that a record which survived a crash
+//! never gives a hit on a layer whose data did not. The cost of a torn or
+//! zeroed record is also a leak: it loses the `retired` lines (and entries)
+//! of earlier builds, so the layers those named stay in the store until a
+//! store sweep removes layers nothing references; the cache alone no longer
+//! knows them.
+//!
 //! Builds running at once share one step cache, and a key is run by one of
 //! them at a time, as BuildKit merges the same vertex of builds solving at
 //! once: the first to miss claims the key and runs the step, the others
@@ -514,8 +524,9 @@ impl StepCache {
     /// store still has: that first result stays, and is what is returned
     /// for the caller to use in place of its own, so every image built on
     /// the key has the same layer and time. Durable before returning (or at
-    /// the next `flush` in deferred mode). Call only once the step's layer
-    /// is durable in the store.
+    /// the next `flush` in deferred mode). In the default mode call only once
+    /// the step's layer is durable in the store; in deferred mode the caller
+    /// flushes its layers before `flush` (see `set_deferred_durability`).
     pub fn record_first(&self, key: CacheKey, entry: CacheEntry, store: &dyn LayerStore) -> Result<CacheEntry, Error> {
         // Read apart: the lock is not held while the store is asked.
         let current = self.lock().entries.get(&key).cloned();
@@ -544,8 +555,9 @@ impl StepCache {
     }
 
     /// Records a step and makes the record durable before returning (or at
-    /// the next `flush` in deferred mode). Call only once the step's layer
-    /// is durable in the store.
+    /// the next `flush` in deferred mode). In the default mode call only once
+    /// the step's layer is durable in the store; in deferred mode the caller
+    /// flushes its layers before `flush` (see `set_deferred_durability`).
     pub fn record(&self, key: CacheKey, entry: CacheEntry) -> Result<(), Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -613,7 +625,11 @@ impl StepCache {
     /// a rename with no fsync, and the caller calls [`StepCache::flush`]
     /// once after the build. Off (the default), every write is durable
     /// before it returns. A crash before the flush costs at most cache
-    /// hits, never a wrong result: see the module text.
+    /// hits, never a wrong result: see the module text. This is sound only
+    /// if the caller flushes its layers before [`StepCache::flush`], and a
+    /// store that defers layer durability distrusts unflushed layers across
+    /// boots. Turning it off does not flush earlier deferred writes; the
+    /// next durable write does, since the file is the whole book.
     pub fn set_deferred_durability(&self, on: bool) {
         self.deferred.store(on, Ordering::SeqCst);
     }
@@ -685,8 +701,10 @@ impl StepCache {
         if deferred {
             self.dirty.store(true, Ordering::SeqCst);
         } else {
-            // The rename is only durable once the folder is.
+            // The rename is only durable once the folder is. The file is
+            // the whole book, so earlier deferred writes are durable too.
             self.sync_dir()?;
+            self.dirty.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
