@@ -287,6 +287,9 @@ pub struct Spliced {
     pub carried: u64,
     /// Bodies taken from the bytes the key's read kept ([`crate::held`]).
     pub held: u64,
+    /// Of `read`, the files taken from those read ahead of the writer
+    /// ([`write_entries`]).
+    pub ahead: u64,
 }
 
 /// A tar being written, with bodies taken from a previous layer where it
@@ -494,6 +497,7 @@ impl<'a> Splicer<'a> {
             self.stats.held += 1;
         } else if self.copy_ahead(&sha, size)? {
             self.stats.read += 1;
+            self.stats.ahead += 1;
         } else {
             self.read_file(path, &sha, size)?;
             self.stats.read += 1;

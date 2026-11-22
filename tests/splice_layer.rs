@@ -499,8 +499,10 @@ fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
 }
 
 /// Every other file edited: as many runs as edits, and enough files to
-/// read that they are read ahead. The files the runs carry over are not
-/// read, and the layer is the full layer's bytes.
+/// read that they are read ahead. Each edited file is taken from those
+/// read ahead (a wrong list of files to read ahead leaves the writer
+/// reading them itself), the files the runs carry over are not read, and
+/// the layer is the full layer's bytes.
 #[test]
 fn many_runs_between_files_read_ahead_are_the_full_layer() {
     within(120, "the rebuild", || {
@@ -516,6 +518,6 @@ fn many_runs_between_files_read_ahead_are_the_full_layer() {
         let after = copy_layer(&ctx);
         assert_eq!(runs_of(&first.layer, &after).len(), 41);
         let s = splice_matches_full(dir.path(), &first, &after);
-        assert_eq!((s.read, s.carried), (40, 41), "{s:?}");
+        assert_eq!((s.read, s.ahead, s.carried), (40, 40, 41), "{s:?}");
     });
 }
