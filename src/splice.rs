@@ -309,8 +309,8 @@ pub struct Splicer<'a> {
 const WINDOW: usize = 1 << 20;
 
 /// The most of the previous tar held at once to copy a run of entries
-/// ([`Splicer::copy_run`]): an entry of any size is copied in pieces of
-/// at most this many bytes.
+/// ([`Splicer::copy_run`]) or one body bigger than this: an entry of any
+/// size is copied in pieces of at most this many bytes.
 const CHUNK: usize = 4 << 20;
 
 impl std::fmt::Debug for Splicer<'_> {
@@ -409,7 +409,7 @@ impl<'a> Splicer<'a> {
         let mut at = lo;
         loop {
             let n = usize::try_from((hi - at).min(CHUNK as u64)).unwrap_or(CHUNK);
-            buf.resize(n, 0);
+            sized(&mut buf, n);
             read_full(tar, &mut buf, at).map_err(short_is_mismatch)?;
             let to = at + n as u64;
             // Each entry's header and body as far as this piece holds
@@ -485,16 +485,48 @@ impl<'a> Splicer<'a> {
     /// Copies the body from the previous layer if it has these bytes;
     /// false if it has not (or what it has is not them: then the file is
     /// read instead).
-    fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
+    fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> Result<bool, Error> {
         let Some(prev) = &self.prev else { return Ok(false) };
         let Some((off, n)) = prev.bodies.get(sha) else { return Ok(false) };
         if n != size {
             return Ok(false);
         }
+        let Some(end) = off.checked_add(size) else { return Ok(false) };
         let Ok(len) = usize::try_from(size) else { return Ok(false) };
-        let held = off >= self.window_at && off + size <= self.window_at + self.window.len() as u64;
+        if len > CHUNK {
+            // Too big to hold: checked in pieces first, so that bytes that
+            // are not these are left for the file to be read instead, then
+            // copied in pieces and checked again, as the bytes written are
+            // the ones that count.
+            let tar = prev.tar;
+            self.window.clear();
+            self.window_at = 0;
+            let mut h = Sha256::new();
+            let checked = in_pieces(tar, &mut self.window, off, size, |b| {
+                h.update(b);
+                Ok(())
+            });
+            if checked.is_err() || h.finalize_reset().as_slice() != sha {
+                self.window.clear();
+                return Ok(false);
+            }
+            let out = &mut self.out;
+            let copied = in_pieces(tar, &mut self.window, off, size, |b| {
+                h.update(b);
+                out.write_all(b)
+            });
+            self.window.clear();
+            copied.map_err(short_is_mismatch)?;
+            if h.finalize().as_slice() != sha {
+                return Err(Error::Mismatch("the previous layer's bytes changed while they were copied".into()));
+            }
+            self.note(*sha, size);
+            self.pos += size;
+            return Ok(true);
+        }
+        let held = off >= self.window_at && end <= self.window_at.saturating_add(self.window.len() as u64);
         if !held {
-            self.window.resize(len.max(WINDOW), 0);
+            sized(&mut self.window, len.max(WINDOW));
             let mut got = 0;
             while got < self.window.len() {
                 match prev.tar.read_at(&mut self.window[got..], off + got as u64) {
@@ -773,6 +805,30 @@ fn read_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Passes `[off, off + n)` of `f` to `each` in pieces of at most
+/// [`CHUNK`] bytes, read into `buf`; the caller has checked that
+/// `off + n` does not overflow.
+fn in_pieces(f: &File, buf: &mut Vec<u8>, off: u64, n: u64, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut done = 0;
+    while done < n {
+        let k = usize::try_from((n - done).min(CHUNK as u64)).unwrap_or(CHUNK);
+        sized(buf, k);
+        read_full(f, buf, off + done)?;
+        each(buf)?;
+        done += k as u64;
+    }
+    Ok(())
+}
+
+/// `buf` made `n` bytes long, its storage grown to exactly `n` if it must
+/// grow: never doubled past what is asked, so what the splicer holds of
+/// the previous tar stays within [`CHUNK`].
+fn sized(buf: &mut Vec<u8>, n: usize) {
+    buf.truncate(n);
+    buf.reserve_exact(n - buf.len());
+    buf.resize(n, 0);
+}
+
 /// A previous layer shorter than its record is a mismatch (the caller
 /// writes the layer whole); other read errors are what they are.
 fn short_is_mismatch(e: io::Error) -> Error {
@@ -848,6 +904,86 @@ impl<W: Write> Write for Counted<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `f` on a thread of its own and fails the test when it has not
+    /// finished within `secs`: a copy that loops fails, never hangs.
+    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("did not finish within {secs} s"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("failed (its panic is above)"),
+        }
+    }
+
+    /// `n` bytes made from `seed`.
+    fn bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// A header of `blocks` 512-byte blocks for `name` (the typeflag in
+    /// the last one, as in a tar): the splicer only hashes it.
+    fn head(name: &str, blocks: usize) -> Vec<u8> {
+        let mut h = vec![0u8; 512 * blocks];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[512 * (blocks - 1) + 156] = b'0';
+        h
+    }
+
+    /// A tar written through a splicer: each entry a header of so many
+    /// blocks, its body and padding. Its bytes and record.
+    fn tar_of(entries: &[(String, usize, Vec<u8>)]) -> (Vec<u8>, Bodies) {
+        let mut tar = Vec::new();
+        let mut s = Splicer::new(&mut tar, None);
+        for (name, blocks, body) in entries {
+            s.header(name.as_bytes(), &head(name, *blocks)).unwrap();
+            s.inline_body(body).unwrap();
+            s.raw(&[0u8; 512][..(512 - body.len() % 512) % 512]).unwrap();
+        }
+        s.end(&[0; 1024]).unwrap();
+        let (bodies, _) = s.finish().unwrap();
+        (tar, bodies)
+    }
+
+    /// `bytes` as an open file (already unlinked).
+    fn file_of(bytes: &[u8], tag: &str) -> File {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("kiri-splice-{tag}-{}-{n}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        let f = File::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        f
+    }
+
+    #[test]
+    fn a_big_body_from_the_previous_layer_is_held_a_piece_at_a_time() {
+        within(120, || {
+            let big = bytes(3 * CHUNK + 777, 1);
+            let (tar, bodies) = tar_of(&[("a".into(), 1, b"small".to_vec()), ("big".into(), 1, big.clone())]);
+            let f = file_of(&tar, "big-body");
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            s.header(b"big", &head("big", 1)).unwrap();
+            s.context_body(Path::new("/nowhere"), &Digest::of(&big), big.len() as u64).unwrap();
+            assert!(s.window.capacity() <= CHUNK, "{} bytes held", s.window.capacity());
+            let (_, st) = s.finish().unwrap();
+            assert_eq!((st.reused, st.read), (1, 0));
+            assert!(out[512..] == big[..]);
+        });
+    }
 
     #[test]
     fn bodies_round_trip() {

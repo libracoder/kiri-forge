@@ -336,3 +336,49 @@ fn a_run_holding_a_file_of_4_mib_or_more_is_carried_over() {
         assert!(s.carried >= 3, "the big files and z.txt are carried over: {s:?}");
     });
 }
+
+/// The piece of the previous tar a splice holds at once.
+const CHUNK: usize = 4 << 20;
+
+/// Writes `data` over a layer file of `store`, as a bad disk would.
+fn overwrite_layer(store: &DirStore, id: &LayerId, data: &[u8]) {
+    let path = store.layer_path_of(id);
+    let mode = fs::metadata(&path).unwrap().mode();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, data).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A body bigger than the piece, taken from the previous layer by its
+/// sha256 (no runs: a layer written from the previous one's bodies) is
+/// copied in pieces, and the layer is the full layer's bytes. When the
+/// previous layer's copy is damaged past its first piece, nothing of it
+/// is written: the file is read instead, as for a small body.
+#[test]
+fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_read_when_damaged() {
+    within(120, "the rebuild from bodies", || {
+        let dir = TempDir::new("splice-big-body");
+        let ctx = dir.path().join("ctx");
+        let big = noise(3 * CHUNK + 777, 3);
+        write(&ctx.join("a.txt"), b"a\n");
+        write(&ctx.join("big.bin"), &big);
+        let first = first_build(dir.path(), &ctx);
+        write(&ctx.join("a.txt"), b"a, edited\n");
+        let layer = copy_layer(&ctx);
+        let full = DirStore::open(&dir.path().join("full")).unwrap();
+        let (whole, whole_bodies, _) = full.copy_layer_spliced(layer.clone(), None).unwrap();
+        let (spl, spl_bodies, s) = first.store.copy_layer_spliced(layer.clone(), Some((&first.id, &first.bodies))).unwrap();
+        assert!(first.store.layer_bytes(&spl.id) == full.layer_bytes(&whole.id), "the spliced layer is not the full layer's bytes");
+        assert_eq!(spl.id, whole.id);
+        assert_eq!(spl_bodies, whole_bodies);
+        assert_eq!((s.reused, s.read), (1, 1), "{s:?}");
+
+        let mut tar = first.store.layer_bytes(&first.id);
+        let at = tar.windows(64).position(|w| w == &big[..64]).unwrap();
+        tar[at + 2 * CHUNK + 5] ^= 1;
+        overwrite_layer(&first.store, &first.id, &tar);
+        let (again, _, s) = first.store.copy_layer_spliced(layer, Some((&first.id, &first.bodies))).unwrap();
+        assert_eq!(again.id, whole.id);
+        assert_eq!((s.reused, s.read), (0, 2), "the damaged body is read from the context: {s:?}");
+    });
+}
