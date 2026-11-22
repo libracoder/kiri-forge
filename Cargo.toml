@@ -9,6 +9,11 @@ license = "Apache-2.0"
 repository = "https://github.com/libracoder/kiri-forge"
 publish = false
 
+[workspace]
+members = ["cli"]
+default-members = [".", "cli"]
+resolver = "3"
+
 [dependencies]
 # sha256 for cache keys, layer digests and content hashes of context files;
 # the same sha2 the engine already uses.

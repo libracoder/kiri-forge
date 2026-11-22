@@ -69,6 +69,15 @@ kiri-forge = { git = "https://github.com/libracoder/kiri-forge", tag = "v0.1.0" 
 
 It builds on Linux and macOS (it uses Unix file calls).
 
+## Command line
+
+`kiri-forge check [-f FILE] [CONTEXT]` parses a Dockerfile and runs the lint
+rules, printing what `docker buildx build --check` prints (`-f -` reads stdin;
+`--format json` prints a JSON list instead). It exits 0 when nothing is found,
+1 when there are warnings or an error in the Dockerfile, and 2 when the file
+cannot be read, is over the size limit or the arguments are wrong. Building
+comes in later phases.
+
 ## Tests
 
 ```sh
