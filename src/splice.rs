@@ -370,7 +370,8 @@ impl<'a> Splicer<'a> {
     /// caller found unchanged. Each entry's header and body are checked
     /// against the sha256s recorded when they were written, as a body
     /// taken from the previous layer always is, and the padding after a
-    /// body must be zeros, as a writer pads it; a mismatch fails the
+    /// body must be zeros up to the next 512-byte block, as a writer pads
+    /// it; a mismatch fails the
     /// layer (the caller then writes it whole), and so does a record
     /// whose offsets do not fit together or point past the tar's end.
     ///
@@ -385,13 +386,20 @@ impl<'a> Splicer<'a> {
         let recs = p.bodies.entries.get(prev..stop).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
         let Some(first) = recs.first() else { return Ok(()) };
         let end_of = |k: usize| p.bodies.entries.get(k + 1).map_or(p.bodies.end, |n| n.start);
-        // Each entry's header, then its body, then its padding, between
-        // its start and the next entry's: so the run's entries follow one
-        // another, every offset is at least the run's start, and nothing
-        // below is read or written out of place.
+        // Each entry is a tar's: a header of whole blocks, then its body,
+        // then exactly the padding to the next block, and the next entry
+        // (or the end blocks) right after. So the run's entries follow one
+        // another, every offset is at least the run's start, nothing below
+        // is read or written out of place, and the padding, which no
+        // sha256 covers, is the length a writer gives it.
         for (k, r) in (prev..stop).zip(recs) {
             let e = end_of(k);
-            let fits = r.start <= e && (!r.has_body() || (r.start <= r.body_at && r.body_at.checked_add(r.size).is_some_and(|b| b <= e)));
+            let fits = if r.has_body() {
+                let pad = (512 - r.size % 512) % 512;
+                r.start < r.body_at && (r.body_at - r.start) % 512 == 0 && r.body_at.checked_add(r.size).and_then(|b| b.checked_add(pad)) == Some(e)
+            } else {
+                r.start < e && (e - r.start) % 512 == 0
+            };
             if !fits {
                 return Err(Error::Mismatch(format!("the previous layer's record of {} does not fit together", String::from_utf8_lossy(&r.path))));
             }
@@ -1077,6 +1085,54 @@ mod tests {
             assert!(matches!(s.copy_run(1, usize::MAX), Err(Error::Mismatch(_))));
             assert!(matches!(s.copy_run(usize::MAX, 2), Err(Error::Mismatch(_))));
             s.copy_run(0, 3).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_record_whose_padding_is_not_the_tars_fails_the_run() {
+        within(60, || {
+            // A folder (no body), then files whose bodies need 24, 511 and
+            // 509 bytes of padding.
+            let mut tar = Vec::new();
+            let mut s = Splicer::new(&mut tar, None);
+            let mut h = head("d/", 1);
+            h[156] = b'5';
+            s.header(b"d/", &h).unwrap();
+            for (name, n) in [("a", 1000), ("b", CHUNK + 1), ("c", 3)] {
+                s.header(name.as_bytes(), &head(name, 1)).unwrap();
+                s.inline_body(&bytes(n, n as u64)).unwrap();
+                s.raw(&[0u8; 512][..(512 - n % 512) % 512]).unwrap();
+            }
+            s.end(&[0; 1024]).unwrap();
+            let (bodies, _) = s.finish().unwrap();
+            let f = file_of(&tar, "bad-padding");
+            // Each a run whose last padding is longer or shorter than the
+            // tar's: the bytes around it are zeros, so only its length
+            // tells. The last two end the run before an entry of the
+            // previous layer.
+            type Spoil = dyn Fn(&mut Bodies);
+            let bad: [(&Spoil, usize); 6] = [
+                (&|b| b.end -= 1, 4),
+                (&|b| b.end -= 509, 4),
+                (&|b| b.end += 512, 4),
+                (&|b| b.end += 1024, 4),
+                (&|b| b.entries[3].start -= 1, 3),
+                (&|b| b.entries[1].start += 512, 1),
+            ];
+            for (i, (spoil, len)) in bad.iter().enumerate() {
+                let mut b = bodies.clone();
+                spoil(&mut b);
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &b }));
+                let r = s.copy_run(0, *len);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "record {i}: {r:?}");
+            }
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            s.copy_run(0, 4).unwrap();
+            s.end(&[0; 1024]).unwrap();
+            s.finish().unwrap();
+            assert!(out == tar);
         });
     }
 
