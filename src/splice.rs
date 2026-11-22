@@ -414,7 +414,10 @@ impl<'a> Splicer<'a> {
             return Err(Error::Mismatch("the previous layer is shorter than its record".into()));
         }
         let base = self.pos;
-        let mv = |x: u64| base.checked_add(x - lo).ok_or_else(|| Error::Mismatch("a run past the largest offset".into()));
+        // Where the run ends in the new tar: every offset of it, and the
+        // position after each piece, is at most this.
+        base.checked_add(hi - lo).ok_or_else(|| Error::Mismatch("a run past the largest offset".into()))?;
+        let mv = |x: u64| base + (x - lo);
         let mut out = Vec::with_capacity(len);
         let mut buf = std::mem::take(&mut self.window);
         // The window no longer holds what window_at says, however this
@@ -446,7 +449,7 @@ impl<'a> Splicer<'a> {
                 if !same {
                     return Err(Error::Mismatch(format!("the previous layer's bytes for {} are not the ones recorded", String::from_utf8_lossy(&r.path))));
                 }
-                out.push(EntryRec { start: mv(r.start)?, body_at: if r.has_body() { mv(r.body_at)? } else { 0 }, ..r.clone() });
+                out.push(EntryRec { start: mv(r.start), body_at: if r.has_body() { mv(r.body_at) } else { 0 }, ..r.clone() });
                 k += 1;
             }
             self.out.write_all(&buf)?;
@@ -1167,6 +1170,24 @@ mod tests {
                 drop(s);
                 assert!(out.is_empty(), "{what}: {} bytes written", out.len());
             }
+        });
+    }
+
+    #[test]
+    fn a_run_that_would_pass_the_largest_offset_fails() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 1, bytes(3, 2))]);
+            let f = file_of(&tar, "largest");
+            let run = bodies.end - bodies.entries[0].start;
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            // Every entry's new offsets fit; the run's end does not.
+            s.pos = u64::MAX - run + 1;
+            let r = s.copy_run(0, 2);
+            assert!(matches!(r, Err(Error::Mismatch(_))), "{r:?}");
+            assert_eq!(s.pos, u64::MAX - run + 1);
+            drop(s);
+            assert!(out.is_empty(), "{} bytes written", out.len());
         });
     }
 
