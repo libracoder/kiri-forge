@@ -489,3 +489,70 @@ mod kill_points {
 fn sha256_hex(b: &[u8]) -> String {
     <sha2::Sha256 as sha2::Digest>::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
+
+fn entry(layer: &Digest) -> CacheEntry {
+    CacheEntry { layer: Some(layer.clone()), config_change: "x".into() }
+}
+
+#[test]
+fn by_default_every_write_syncs_the_file_and_its_folder() {
+    let dir = TempDir::new("cache-sync-default");
+    let (_store, layer) = store_with_layer(&dir);
+    let cache = StepCache::open(&dir.path().join("steps")).unwrap();
+    assert_eq!(cache.sync_count(), 0);
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 2);
+    cache.record(step_key(&base(), &other("ENV A=1")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 4);
+    // Nothing is left to flush in the default mode.
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 4);
+}
+
+#[test]
+fn deferred_writes_do_not_sync_and_flush_syncs_once() {
+    let dir = TempDir::new("cache-sync-deferred");
+    let (_store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+    for i in 0..5 {
+        cache.record(step_key(&base(), &other(&format!("ENV A={i}"))), entry(&layer)).unwrap();
+    }
+    assert_eq!(cache.sync_count(), 0, "no fsync per step");
+    // The file is whole and readable meanwhile.
+    assert_eq!(StepCache::open(&path).unwrap().len(), 5);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "one fsync of the file, one of its folder");
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "a second flush with nothing new does nothing");
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 4);
+}
+
+#[test]
+fn a_torn_deferred_record_resets_to_empty_and_a_hit_is_checked_against_the_store() {
+    let dir = TempDir::new("cache-deferred-torn");
+    let (store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let k = step_key(&base(), &run());
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+    cache.record(k, entry(&layer)).unwrap();
+    // A crash before the flush may leave a rename without its data: cut the file short.
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    drop(cache);
+    let cache = StepCache::open(&path).unwrap();
+    assert!(cache.is_empty(), "a torn record fails its sum and is an empty cache");
+    assert!(cache.take_open_note().is_some());
+    assert!(cache.lookup(&k, &store).unwrap().is_none());
+
+    // A whole record naming a layer the store lost is dropped, never used.
+    cache.set_deferred_durability(true);
+    cache.record(k, entry(&layer)).unwrap();
+    store.forget_layer(&layer);
+    assert!(matches!(cache.lookup_checked(&k, &store).unwrap(), Lookup::Dropped(_)));
+    assert!(cache.is_empty());
+}

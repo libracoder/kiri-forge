@@ -543,7 +543,9 @@ pub struct ImageRecord {
 ///   its data is durable: one syncfs of the folder's own file system, the
 ///   rename, an fsync of the store folder, then the record written as temp
 ///   file, fsync, rename, fsync of its folder. After a crash, a layer without its record is not a
-///   layer.
+///   layer. (The step cache's own record is separate: a caller may defer
+///   its fsync to one flush after the build, because every hit is checked
+///   against the store and a torn record is an empty cache.)
 /// - `record_image` is durable the same way, and only names layers that
 ///   exist and whose diff_ids are the config's `rootfs.diff_ids`.
 pub trait LayerStore: Send + Sync {
