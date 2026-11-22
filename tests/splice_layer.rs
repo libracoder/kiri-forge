@@ -487,3 +487,25 @@ fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
         splice_matches_full(dir.path(), &first, &after);
     });
 }
+
+/// Every other file edited: as many runs as edits, and enough files to
+/// read that they are read ahead. The files the runs carry over are not
+/// read, and the layer is the full layer's bytes.
+#[test]
+fn many_runs_between_files_read_ahead_are_the_full_layer() {
+    within(120, "the rebuild", || {
+        let dir = TempDir::new("splice-many-runs");
+        let ctx = dir.path().join("ctx");
+        for i in 0..80 {
+            write(&ctx.join(format!("f{i:03}.txt")), format!("file {i}\n").repeat(i + 1).as_bytes());
+        }
+        let first = first_build(dir.path(), &ctx);
+        for i in (0..80).step_by(2) {
+            write(&ctx.join(format!("f{i:03}.txt")), format!("file {i}, edited\n").as_bytes());
+        }
+        let after = copy_layer(&ctx);
+        assert_eq!(runs_of(&first.layer, &after).len(), 41);
+        let s = splice_matches_full(dir.path(), &first, &after);
+        assert_eq!((s.read, s.carried), (40, 41), "{s:?}");
+    });
+}

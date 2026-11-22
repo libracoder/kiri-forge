@@ -612,11 +612,17 @@ pub fn write_entries(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], r
     runs.sort_by_key(|r| r.new);
     // The context files this layer must read (not in the previous layer,
     // not held from the key's read), in the order they are written.
-    let in_run = |i: usize| runs.iter().any(|r| i >= r.new && i < r.new + r.len);
+    // One pass over the sorted runs, as over the entries: a run that ends
+    // before an entry ends before every later one.
+    let mut next_run = 0;
     let mut want = Vec::new();
     for (i, e) in entries.iter().enumerate() {
+        while runs.get(next_run).is_some_and(|r| r.new.saturating_add(r.len) <= i) {
+            next_run += 1;
+        }
+        let in_run = runs.get(next_run).is_some_and(|r| r.new <= i);
         if let crate::ports::CopyKind::File(crate::ports::Content::Context { path, sha256 }) = &e.kind
-            && !in_run(i)
+            && !in_run
             && let Ok(sha) = sha_bytes(sha256)
             && s.prev.as_ref().and_then(|p| p.bodies.get(&sha)).is_none()
             && crate::held::find(&sha).is_none()
