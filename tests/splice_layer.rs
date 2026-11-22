@@ -444,7 +444,8 @@ fn runs_of_entries_around_the_piece_size_are_the_full_layer() {
 /// A run whose previous bytes are not the recorded ones fails the layer
 /// (the driver then writes it whole), wherever the damage is in a big
 /// entry: in a header block before a piece's end or after it, deep in a
-/// body; and so does a previous layer cut short inside one.
+/// body, in the padding after it; and so does a previous layer cut short
+/// inside one.
 #[test]
 fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
     within(300, "the rebuilds", || {
@@ -471,16 +472,17 @@ fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
             ("the PAX block naming the file", h + 512 + 20),
             ("the main header, past the first piece", h + 1024 + 100),
             ("the body, three pieces on", h + 1536 + 2 * CHUNK),
+            ("the padding after the body", h + 1536 + 2 * CHUNK + 100),
         ] {
             let mut damaged = tar.clone();
             damaged[at] ^= 1;
             overwrite_layer(&first.store, &first.id, &damaged);
             let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
-            assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged byte in {what}: {r:?}");
+            assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged byte in {what}: {:?}", r.map(|_| ()));
         }
         overwrite_layer(&first.store, &first.id, &tar[..h + 1536 + CHUNK + 3]);
         let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
-        assert!(matches!(r, Err(Error::Mismatch(_))), "a previous layer cut short in a body: {r:?}");
+        assert!(matches!(r, Err(Error::Mismatch(_))), "a previous layer cut short in a body: {:?}", r.map(|_| ()));
         overwrite_layer(&first.store, &first.id, &tar);
         splice_matches_full(dir.path(), &first, &after);
     });

@@ -369,7 +369,8 @@ impl<'a> Splicer<'a> {
     /// tar as they are (headers, bodies and padding): the entries the
     /// caller found unchanged. Each entry's header and body are checked
     /// against the sha256s recorded when they were written, as a body
-    /// taken from the previous layer always is; a mismatch fails the
+    /// taken from the previous layer always is, and the padding after a
+    /// body must be zeros, as a writer pads it; a mismatch fails the
     /// layer (the caller then writes it whole), and so does a record
     /// whose offsets do not fit together or point past the tar's end.
     ///
@@ -404,7 +405,7 @@ impl<'a> Splicer<'a> {
         // The window no longer holds what window_at says, however this
         // ends.
         self.window_at = 0;
-        let (mut head, mut body) = (Sha256::new(), Sha256::new());
+        let (mut head, mut body, mut zeros) = (Sha256::new(), Sha256::new(), true);
         let mut k = prev;
         let mut at = lo;
         loop {
@@ -412,8 +413,8 @@ impl<'a> Splicer<'a> {
             sized(&mut buf, n);
             read_full(tar, &mut buf, at).map_err(short_is_mismatch)?;
             let to = at + n as u64;
-            // Each entry's header and body as far as this piece holds
-            // them; an entry that ends in it is checked.
+            // Each entry's header, body and padding as far as this piece
+            // holds them; an entry that ends in it is checked.
             while k < stop {
                 let r = &p.bodies.entries[k];
                 let e = end_of(k);
@@ -421,11 +422,12 @@ impl<'a> Splicer<'a> {
                 head.update(part(&buf, at, r.start, hend));
                 if r.has_body() {
                     body.update(part(&buf, at, r.body_at, r.body_at + r.size));
+                    zeros &= part(&buf, at, r.body_at + r.size, e).iter().all(|&b| b == 0);
                 }
                 if e > to {
                     break;
                 }
-                let same = head.finalize_reset().as_slice() == r.header && (!r.has_body() || body.finalize_reset().as_slice() == r.body);
+                let same = head.finalize_reset().as_slice() == r.header && (!r.has_body() || body.finalize_reset().as_slice() == r.body) && std::mem::replace(&mut zeros, true);
                 if !same {
                     return Err(Error::Mismatch(format!("the previous layer's bytes for {} are not the ones recorded", String::from_utf8_lossy(&r.path))));
                 }
