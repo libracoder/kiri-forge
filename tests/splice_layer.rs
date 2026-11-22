@@ -7,9 +7,12 @@ mod support;
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use kiri_forge::context::{Control, FilterOpt, Kind, walk};
-use kiri_forge::ports::{Content, CopyEntry, CopyKind, CopyLayer, Digest, Error};
+use kiri_forge::ports::{Content, CopyEntry, CopyKind, CopyLayer, Digest, Error, LayerId};
+use kiri_forge::splice::{Bodies, Spliced};
 use support::TempDir;
 use support::store::DirStore;
 
@@ -248,4 +251,88 @@ fn a_layer_written_from_runs_is_the_whole_layer_and_its_delta_the_same() {
     fs::set_permissions(&tar, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&tar, data).unwrap();
     assert!(matches!(c.spliced.copy_layer_runs(&after, Some((&first.id, &bodies)), &runs), Err(Error::Mismatch(_))));
+}
+
+/// Runs `f` on a thread of its own and fails the test when it has not
+/// finished within `secs`: a splice that loops is a failed test, not a
+/// hung run.
+fn within<T: Send + 'static>(secs: u64, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} did not finish within {secs} s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what} failed (its panic is above)"),
+    }
+}
+
+/// `n` bytes no two calls with another `seed` share: a file no other
+/// body of the layer is the same as.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// The layer of a context as it was, written by the store that writes the
+/// next one from it: the previous layer of a rebuild.
+struct First {
+    store: DirStore,
+    layer: CopyLayer,
+    id: LayerId,
+    bodies: Bodies,
+}
+
+fn first_build(dir: &Path, ctx: &Path) -> First {
+    let store = DirStore::open(&dir.join("spliced")).unwrap();
+    let layer = copy_layer(ctx);
+    let (made, bodies, _) = store.copy_layer_spliced(layer.clone(), None).unwrap();
+    First { store, layer, id: made.id, bodies }
+}
+
+/// The layer of `after` written from `first` with the runs of entries
+/// they share is the full layer of `after`, byte for byte, with the same
+/// record and delta; what the splice did.
+fn splice_matches_full(dir: &Path, first: &First, after: &CopyLayer) -> Spliced {
+    let full = DirStore::open(&dir.join("full")).unwrap();
+    let runs = runs_of(&first.layer, after);
+    assert!(!runs.is_empty());
+    let (from_runs, run_bodies, s) = first.store.copy_layer_runs(after, Some((&first.id, &first.bodies)), &runs).unwrap();
+    let (whole, whole_bodies, _) = full.copy_layer_spliced(after.clone(), None).unwrap();
+    assert!(first.store.layer_bytes(&from_runs.id) == full.layer_bytes(&whole.id), "the spliced layer is not the full layer's bytes");
+    assert_eq!(from_runs.id, whole.id);
+    assert_eq!(run_bodies, whole_bodies, "the same record");
+    assert_eq!(kiri_forge::splice::delta_runs(&first.bodies, &run_bodies, &runs), kiri_forge::splice::delta(&first.bodies, &whole_bodies));
+    s
+}
+
+/// The reported hang: `COPY . .` of a context with an unchanged file of
+/// 4 MiB or more, built again after a small file changed. The big file's
+/// entry is carried over in a run bigger than the piece a run is read in;
+/// it used to read the same 4 MiB again forever.
+#[test]
+fn a_run_holding_a_file_of_4_mib_or_more_is_carried_over() {
+    within(120, "the rebuild after a small edit", || {
+        let dir = TempDir::new("splice-big");
+        let ctx = dir.path().join("ctx");
+        write(&ctx.join("Dockerfile"), b"FROM scratch\nCOPY . .\n");
+        write(&ctx.join("a.txt"), b"a\n");
+        write(&ctx.join("big.bin"), &noise(6_000_000, 1));
+        write(&ctx.join("exact.bin"), &noise(4 << 20, 2));
+        write(&ctx.join("z.txt"), b"z\n");
+        let first = first_build(dir.path(), &ctx);
+        write(&ctx.join("a.txt"), b"a\nanother line\n");
+        let s = splice_matches_full(dir.path(), &first, &copy_layer(&ctx));
+        assert_eq!(s.read, 1, "only the edited file is read: {s:?}");
+        assert!(s.carried >= 3, "the big files and z.txt are carried over: {s:?}");
+    });
 }
