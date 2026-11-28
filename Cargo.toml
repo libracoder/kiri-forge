@@ -32,7 +32,7 @@ regex-lite = "0.1"
 # mknod and utimensat, which std does not offer; the same libc the engine uses.
 libc = "0.2"
 # flate2 and ruzstd: ADD unpacks gzip and zstd archives found by content.
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ruzstd = "0.9"
 
 [dev-dependencies]
@@ -42,7 +42,7 @@ serde_json = "1"
 # The local test implementation of the plug-in points writes layers as tar
 # files, reads gzip layers from an OCI layout and its JSON.
 tar = "0.4"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Masking temporary folder names in error texts of the copy vectors.
 regex-lite = "0.1"
 

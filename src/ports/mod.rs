@@ -558,6 +558,20 @@ pub struct PreviousLayer {
     pub bodies: std::sync::Arc<crate::splice::Bodies>,
 }
 
+/// How a finished `RUN` step's layer will be used by the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepLayerMode {
+    /// Normal cached build: ingest tar and record in step cache synchronously.
+    #[default]
+    Persistent,
+    /// Exported `--no-cache` stage: adopt `upper` immediately so the next step
+    /// starts at once while the tar digest & blob are materialized in background.
+    Pipelined,
+    /// Unexported `--no-cache` builder stage: adopt `upper` in place without
+    /// reading file bodies or writing a tar blob, cleaning up on build end.
+    Ephemeral,
+}
+
 /// A layer the store has just taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewLayer {
@@ -641,6 +655,17 @@ pub trait LayerStore: Send + Sync {
     /// (the step's root layers, needed to expand opaque directories).
     fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId])
     -> Result<NewLayer, Error>;
+
+    /// [`LayerStore::take_step_layer`] with a [`StepLayerMode`] hint.
+    fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: StepLayerMode,
+    ) -> Result<NewLayer, Error> {
+        let _ = mode;
+        self.take_step_layer(folder, lower)
+    }
 
     /// Makes a new layer from the files of a COPY or ADD.
     fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error>;

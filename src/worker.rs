@@ -24,7 +24,8 @@ use crate::isolate::Planner;
 use crate::ports::{
     Cancel, CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob,
     LayerId, LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals,
-    ResolvedImage, Sharing, StepOutcome, StepRequest, StepRunner, Stream, Ulimit, WritableFolder,
+    ResolvedImage, RootView, Sharing, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream,
+    Ulimit, WritableFolder,
 };
 use crate::rpc::{self, PROTOCOL_VERSION, RpcChannel, b64};
 use crate::splice::{Bodies, Previous, Run};
@@ -902,7 +903,7 @@ fn tree_dockerfile(tree: &crate::copy::Tree, ask: &mut BuildAsk) -> Result<Vec<u
 fn fetch_url_context(
     ask: &mut BuildAsk,
     url: &str,
-    ports: &RpcPorts<'_>,
+    ports: &RpcPorts,
     emit: &mut dyn FnMut(Event<'_>),
 ) -> Result<(), String> {
     let v = usize::MAX;
@@ -969,20 +970,27 @@ fn fetch_url_context(
     r
 }
 
+fn finish_arc(chan: Arc<RpcChannel>, done_frame: &Value) -> io::Result<()> {
+    match Arc::try_unwrap(chan) {
+        Ok(c) => c.finish(done_frame),
+        Err(_) => Err(io::Error::other("RpcChannel still referenced at finish")),
+    }
+}
+
 fn run_build_op(
     state: &WorkerState,
     sock: UnixStream,
     op_req: &Value,
     cancel_fd: Option<OwnedFd>,
 ) -> io::Result<()> {
-    let chan = RpcChannel::start(sock)?;
+    let chan = Arc::new(RpcChannel::start(sock)?);
     if let Some(reason) = git_fallback(&op_req["ask"]) {
-        return chan.finish(&json!({"done": "fallback", "reason": reason}));
+        return finish_arc(chan, &json!({"done": "fallback", "reason": reason}));
     }
     let mut ask = match parse_build_ask(op_req) {
         Ok(a) => a,
         Err(m) => {
-            return chan.finish(&json!({"done": "error", "message": m, "source": ""}));
+            return finish_arc(chan, &json!({"done": "error", "message": m, "source": ""}));
         }
     };
     let caller = parse_caller(&op_req["caller"]);
@@ -991,11 +999,14 @@ fn run_build_op(
         && caller.is_none()
         && op_req.get("caller").is_some_and(Value::is_null)
     {
-        return chan.finish(&json!({
-            "done": "error",
-            "message": "the engine cannot tell which user asked for this build",
-            "source": "",
-        }));
+        return finish_arc(
+            chan,
+            &json!({
+                "done": "error",
+                "message": "the engine cannot tell which user asked for this build",
+                "source": "",
+            }),
+        );
     }
     let extra_platforms: Vec<Platform> = op_req["extra_platforms"]
         .as_array()
@@ -1024,11 +1035,14 @@ fn run_build_op(
                 url_dir = Some(d);
             }
             Err(e) => {
-                return chan.finish(&json!({
-                    "done": "error",
-                    "message": e.to_string(),
-                    "source": "",
-                }));
+                return finish_arc(
+                    chan,
+                    &json!({
+                        "done": "error",
+                        "message": e.to_string(),
+                        "source": "",
+                    }),
+                );
             }
         }
     }
@@ -1039,18 +1053,23 @@ fn run_build_op(
         if let Some(d) = &url_dir {
             let _ = fs::remove_dir_all(d);
         }
-        return chan.finish(&json!({
-            "done": "error",
-            "message": format!("{} cannot be a build context", p.display()),
-            "source": "",
-        }));
+        return finish_arc(
+            chan,
+            &json!({
+                "done": "error",
+                "message": format!("{} cannot be a build context", p.display()),
+                "source": "",
+            }),
+        );
     }
 
     let ports = RpcPorts {
-        chan: &chan,
+        chan: Arc::clone(&chan),
         extra_platforms,
+        diff_ids: Mutex::new(HashMap::new()),
     };
     let done = execute_build(state, &mut ask, caller, &refused, &ports);
+    drop(ports);
     if let Some(d) = &url_dir {
         let _ = fs::remove_dir_all(d);
     }
@@ -1061,7 +1080,7 @@ fn run_build_op(
             json!({"done": "error", "message": message, "source": source})
         }
     };
-    chan.finish(&final_frame)
+    finish_arc(chan, &final_frame)
 }
 
 fn execute_build(
@@ -1069,7 +1088,7 @@ fn execute_build(
     ask: &mut BuildAsk,
     caller: Option<Caller>,
     refused: &[PathBuf],
-    ports: &RpcPorts<'_>,
+    ports: &RpcPorts,
 ) -> Result<Outcome, Failed> {
     let began = Instant::now();
     let mut plain = Plain::new();
@@ -1169,7 +1188,7 @@ fn run_golden_op(
     op_req: &Value,
     cancel_fd: Option<OwnedFd>,
 ) -> io::Result<()> {
-    let chan = RpcChannel::start(sock)?;
+    let chan = Arc::new(RpcChannel::start(sock)?);
     let v = &op_req["ask"];
     let host = parse_platform(&op_req["host"]);
     let caller = parse_caller(&op_req["caller"]);
@@ -1183,14 +1202,14 @@ fn run_golden_op(
     let work = match crate::private::dir(&state.state_dir.join("tmp"), "kiri-golden") {
         Ok(w) => w,
         Err(e) => {
-            return chan.finish(&json!({"done": "error", "message": e.to_string(), "source": ""}));
+            return finish_arc(chan, &json!({"done": "error", "message": e.to_string(), "source": ""}));
         }
     };
     let cache = match StepCache::open(&work.join("cache.json")) {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&work);
-            return chan.finish(&json!({"done": "error", "message": e.to_string(), "source": ""}));
+            return finish_arc(chan, &json!({"done": "error", "message": e.to_string(), "source": ""}));
         }
     };
     let opts = build::Options {
@@ -1218,8 +1237,9 @@ fn run_golden_op(
         .as_bytes()
         .to_vec();
     let ports = RpcPorts {
-        chan: &chan,
+        chan: Arc::clone(&chan),
         extra_platforms,
+        diff_ids: Mutex::new(HashMap::new()),
     };
     let mut names: HashMap<usize, String> = HashMap::new();
     let mut steps: BTreeMap<String, Value> = BTreeMap::new();
@@ -1268,6 +1288,7 @@ fn run_golden_op(
         },
         &mut on_event,
     );
+    drop(ports);
     let _ = fs::remove_dir_all(&work);
     let steps_vec: Vec<Value> = steps.into_values().collect();
     let payload = match result {
@@ -1275,17 +1296,37 @@ fn run_golden_op(
         Ok(Outcome::Unsupported(why)) => json!({"steps": steps_vec, "unsupported": why}),
         Ok(Outcome::Built(b)) => json!({"steps": steps_vec, "image": b.id.as_str()}),
     };
-    chan.finish(&json!({"done": "golden", "result": payload}))
+    finish_arc(chan, &json!({"done": "golden", "result": payload}))
 }
 
 // ---- Port implementations over `RpcChannel` ----
 
-struct RpcPorts<'a> {
-    chan: &'a RpcChannel,
-    extra_platforms: Vec<Platform>,
+struct HashingOut<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
 }
 
-impl RpcPorts<'_> {
+impl<W: io::Write> io::Write for HashingOut<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct RpcPorts {
+    chan: Arc<RpcChannel>,
+    extra_platforms: Vec<Platform>,
+    diff_ids: Mutex<HashMap<String, Digest>>,
+}
+
+impl RpcPorts {
     fn copy_layer(
         &self,
         copy: &CopyLayer,
@@ -1314,17 +1355,28 @@ impl RpcPorts<'_> {
 
         let t = crate::timing::span("tar+digest");
         let spliced = {
-            let mut out = ingest_file;
+            let mut out = HashingOut {
+                inner: BufWriter::with_capacity(256 << 10, ingest_file),
+                hasher: Sha256::new(),
+                written: 0,
+            };
             let prev_ref = prev_pair
                 .as_ref()
                 .map(|(tar, bodies)| Previous { tar, bodies });
             let r = crate::layertar::write_spliced(copy, &mut out, prev_ref, effective_runs);
             let flush_r = out.flush();
-            r.and_then(|v| flush_r.map(|()| v).map_err(Error::Io))
+            r.and_then(|v| {
+                flush_r
+                    .map(|()| {
+                        let digest = Digest::from_hash(&out.hasher.finalize());
+                        (v, digest, out.written)
+                    })
+                    .map_err(Error::Io)
+            })
         };
         drop(t);
 
-        let (bodies, stats) = match spliced {
+        let ((bodies, stats), computed_digest, computed_size) = match spliced {
             Ok(done) => done,
             Err(e) => {
                 drop(prev_pair);
@@ -1360,6 +1412,8 @@ impl RpcPorts<'_> {
             "finish_copy_layer",
             json!({
                 "ingest_token": ingest_token,
+                "computed_digest": computed_digest.as_str(),
+                "computed_size": computed_size,
                 "base": base_id,
                 "delta_ranges": delta_ranges,
                 "delta_removed": delta_removed,
@@ -1371,6 +1425,12 @@ impl RpcPorts<'_> {
             .as_str()
             .ok_or_else(|| Error::Io(io::Error::other("finish_copy_layer missing layer")))?
             .to_owned();
+        if let Ok(d) = Digest::parse(&layer) {
+            self.diff_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(layer.clone(), d);
+        }
         Ok((NewLayer::new(LayerId(layer)), Some(bodies)))
     }
 
@@ -1407,7 +1467,7 @@ impl RpcPorts<'_> {
     }
 }
 
-impl StepRunner for RpcPorts<'_> {
+impl StepRunner for RpcPorts {
     fn platforms(&self) -> Vec<Platform> {
         self.extra_platforms.clone()
     }
@@ -1567,7 +1627,7 @@ impl StepRunner for RpcPorts<'_> {
     }
 }
 
-impl LayerStore for RpcPorts<'_> {
+impl LayerStore for RpcPorts {
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
         let (ok, _) = self
             .chan
@@ -1576,8 +1636,22 @@ impl LayerStore for RpcPorts<'_> {
     }
 
     fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
+        if let Some(d) = self
+            .diff_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&layer.0)
+            .cloned()
+        {
+            return Ok(d);
+        }
         let (ok, _) = self.chan.call("diff_id", json!({"layer": layer.0}), &[])?;
-        Digest::parse(ok["diff_id"].as_str().unwrap_or_default())
+        let d = Digest::parse(ok["diff_id"].as_str().unwrap_or_default())?;
+        self.diff_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(layer.0.clone(), d.clone());
+        Ok(d)
     }
 
     fn layer_file(&self, layer: &LayerId) -> Option<PathBuf> {
@@ -1641,9 +1715,23 @@ impl LayerStore for RpcPorts<'_> {
         folder: WritableFolder,
         lower: &[LayerId],
     ) -> Result<NewLayer, Error> {
+        self.take_step_layer_mode(folder, lower, StepLayerMode::Persistent)
+    }
+
+    fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: StepLayerMode,
+    ) -> Result<NewLayer, Error> {
         let removals = match &folder.removals {
             Removals::Overlay => json!("overlay"),
             Removals::Listed { removed, opaque } => json!({"removed": removed, "opaque": opaque}),
+        };
+        let mode_str = match mode {
+            StepLayerMode::Persistent => "persistent",
+            StepLayerMode::Pipelined => "pipelined",
+            StepLayerMode::Ephemeral => "ephemeral",
         };
         let (ok, _) = self.chan.call(
             "take_step_layer",
@@ -1651,6 +1739,7 @@ impl LayerStore for RpcPorts<'_> {
                 "folder": folder.path.to_string_lossy(),
                 "removals": removals,
                 "lower": lower.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
+                "mode": mode_str,
             }),
             &[],
         )?;
@@ -1673,6 +1762,44 @@ impl LayerStore for RpcPorts<'_> {
             id: LayerId(id),
             folder_times,
         })
+    }
+
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[FolderTime]],
+        work: &Path,
+    ) -> Result<RootView, Error> {
+        #[cfg(target_os = "linux")]
+        {
+            let timed_layers: Vec<&str> = layers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| times.get(*i).is_some_and(|t| !t.is_empty()))
+                .map(|(_, l)| l.0.as_str())
+                .collect();
+            if let Ok((ok, _)) = self.chan.call(
+                "mount_view",
+                json!({
+                    "layers": layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
+                    "timed_layers": timed_layers,
+                }),
+                &[],
+            ) && let Some(path) = ok["path"].as_str()
+            {
+                let token = ok["token"].as_u64();
+                let chan = Arc::clone(&self.chan);
+                return Ok(RootView::new(
+                    PathBuf::from(path),
+                    Box::new(move || {
+                        if let Some(t) = token {
+                            let _ = chan.call("release_view", json!({"token": t}), &[]);
+                        }
+                    }),
+                ));
+            }
+        }
+        crate::ports::tree_view(self, layers, times, work)
     }
 
     fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error> {
@@ -1714,22 +1841,35 @@ impl LayerStore for RpcPorts<'_> {
             )));
         };
         let filled = {
-            let mut w = BufWriter::with_capacity(256 << 10, File::from(fd));
+            let mut w = HashingOut {
+                inner: BufWriter::with_capacity(256 << 10, File::from(fd)),
+                hasher: Sha256::new(),
+                written: 0,
+            };
             let r = fill(&mut w);
             let flush_r = w.flush();
-            r.and_then(|()| flush_r.map_err(Error::Io))
+            r.and_then(|()| {
+                flush_r
+                    .map(|()| (Digest::from_hash(&w.hasher.finalize()), w.written))
+                    .map_err(Error::Io)
+            })
         };
-        if let Err(e) = filled {
-            let _ = self
-                .chan
-                .call("abort_ingest", json!({"ingest_token": ingest_token}), &[]);
-            return Err(e);
-        }
+        let (computed_digest, computed_size) = match filled {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self
+                    .chan
+                    .call("abort_ingest", json!({"ingest_token": ingest_token}), &[]);
+                return Err(e);
+            }
+        };
         let (fin, _) = self.chan.call(
             "finish_import_layer",
             json!({
                 "ingest_token": ingest_token,
                 "diff_id": diff_id.as_str(),
+                "computed_digest": computed_digest.as_str(),
+                "computed_size": computed_size,
             }),
             &[],
         )?;
@@ -1737,6 +1877,10 @@ impl LayerStore for RpcPorts<'_> {
             .as_str()
             .ok_or_else(|| Error::Io(io::Error::other("finish_import_layer missing layer")))?
             .to_owned();
+        self.diff_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(layer.clone(), diff_id.clone());
         Ok(LayerId(layer))
     }
 
@@ -1792,7 +1936,7 @@ fn resolved_from_json(v: &Value) -> Result<ResolvedImage, Error> {
     })
 }
 
-impl ImageSource for RpcPorts<'_> {
+impl ImageSource for RpcPorts {
     fn resolve(&self, reference: &str, platform: &Platform) -> Result<ResolvedImage, Error> {
         let (ok, _) = self.chan.call(
             "resolve_image",
@@ -1806,7 +1950,14 @@ impl ImageSource for RpcPorts<'_> {
             }),
             &[],
         )?;
-        resolved_from_json(&ok)
+        let img = resolved_from_json(&ok)?;
+        {
+            let mut cache = self.diff_ids.lock().unwrap_or_else(|e| e.into_inner());
+            for l in &img.layers {
+                cache.insert(l.digest.as_str().to_owned(), l.diff_id.clone());
+            }
+        }
+        Ok(img)
     }
 
     fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
