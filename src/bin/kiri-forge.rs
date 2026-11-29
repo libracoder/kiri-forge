@@ -14,9 +14,11 @@ use kiri_forge::cache::StepCache;
 use kiri_forge::isolate::{Planner, SERVE_ARG};
 use kiri_forge::ports::{Network, Platform, Ulimit};
 use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
+use kiri_forge::sandbox::SANDBOX_ARG;
 use kiri_forge::standalone::{
     LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient,
     discover_engine_socket, export_docker_tar, export_local_dir, export_oci_dir, export_oci_tar,
+    resolve_ssh_specs,
 };
 use kiri_forge::worker::{self, BUILD_STACK};
 
@@ -84,6 +86,9 @@ Options:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(SANDBOX_ARG) {
+        kiri_forge::sandbox::serve();
+    }
     if matches!(
         args.first().map(String::as_str),
         Some(SERVE_ARG | "__kiri_plan_dockerfile")
@@ -1020,6 +1025,19 @@ fn run_standalone_build(
         None
     };
 
+    let ssh_sockets = if cli.ssh.is_empty() {
+        BTreeMap::new()
+    } else {
+        match resolve_ssh_specs(&cli.ssh) {
+            Ok(s) => s,
+            Err(m) => {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+        }
+    };
+    let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
+
     let host = host_platform_for_standalone(daemon_client.is_some());
     let images = StandaloneImageSource::new(cli.oci_dir.clone(), daemon_client.clone());
     let runner = StandaloneStepRunner::new(
@@ -1027,7 +1045,9 @@ fn run_standalone_build(
         Arc::clone(&store),
         daemon_client.clone(),
         host.clone(),
-    );
+    )
+    .with_shm_size(cli.shm_size)
+    .with_ssh_sockets(ssh_sockets);
     let planner = Planner::this_binary().ok();
 
     let mut entitlements = BTreeSet::new();
@@ -1046,6 +1066,7 @@ fn run_standalone_build(
         work: work.join("driver"),
         entitlements,
         secrets: cli.secrets.clone(),
+        ssh_ids,
         named_contexts: cli.named_contexts.clone(),
         rewrite_timestamp: cli.rewrite_timestamp,
         exporter_epoch: cli.exporter_epoch.clone(),
@@ -1059,6 +1080,8 @@ fn run_standalone_build(
     if !cli.quiet && io::stderr().is_terminal() {
         eprintln!("building with Forge");
     }
+
+    let _sig_cancel = StandaloneSignalCancel::arm(opts.cancel.clone());
 
     let mut plain = Plain::new();
     let mut warnings = Vec::new();
@@ -1176,4 +1199,59 @@ fn run_standalone_build(
         println!("{}", built.id);
     }
     Ok(())
+}
+
+static SIGNAL_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_build_signal(_sig: libc::c_int) {
+    SIGNAL_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct StandaloneSignalCancel {
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StandaloneSignalCancel {
+    fn arm(cancel: kiri_forge::ports::Cancel) -> Self {
+        SIGNAL_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `on_build_signal` only performs a lock-free atomic store.
+        unsafe {
+            libc::signal(libc::SIGINT, on_build_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_build_signal as *const () as libc::sighandler_t);
+        }
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let thread = std::thread::Builder::new()
+            .name("kiri-forge-sig".into())
+            .spawn(move || {
+                let mut g = done_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*g {
+                    if SIGNAL_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+                        cancel.cancel();
+                        return;
+                    }
+                    g = done_bg
+                        .1
+                        .wait_timeout(g, std::time::Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })
+            .ok();
+        StandaloneSignalCancel { done, thread }
+    }
+}
+
+impl Drop for StandaloneSignalCancel {
+    fn drop(&mut self) {
+        {
+            let mut g = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            self.done.1.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }

@@ -4,7 +4,8 @@
 //! 1. Standalone file/directory export (`-o type=oci,dest=...`, `-o type=tar,dest=...`,
 //!    `--oci-dir`, `--standalone`) using [`LocalStore`], local OCI layouts or an
 //!    available Docker/Kiri socket for base images, and either a container socket
-//!    or a local subprocess for `RUN` steps.
+//!    or the Linux namespace + `pivot_root` + `overlayfs` sandbox (`crate::sandbox`)
+//!    for `RUN` steps (refusing unsandboxed execution on non-Linux).
 //! 2. Native Kiri daemon build (`POST /kiri/build` with `"builder": "forge"` and
 //!    optional `/kiri/build/ssh` agent forwarding).
 //! 3. Standard `dockerd` build when the socket returns 404 on `/kiri/build`:
@@ -18,11 +19,9 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
@@ -31,9 +30,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::layertar::{self, Entry, Kind};
 use crate::ports::{
-    CopyLayer, Digest, Error, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId, LayerStore,
-    MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage, StepOutcome,
-    StepRequest, StepRunner, Stream, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId,
+    LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage,
+    RootView, StepOutcome, StepRequest, StepRunner, Stream, WritableFolder,
 };
 use crate::splice::{Bodies, Previous, Run};
 
@@ -59,9 +58,10 @@ pub struct LocalStore {
 impl LocalStore {
     /// Opens or initializes a [`LocalStore`] at `root`.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
-        for sub in ["layers", "images", "tmp"] {
+        for sub in ["layers", "images", "tmp", "unpacked", "cache-mounts"] {
             fs::create_dir_all(root.join(sub))?;
         }
+        sweep_stale_sandboxes(&root.join("sandboxes"));
         let mut index = BTreeSet::new();
         match fs::read_to_string(root.join("layers.index")) {
             Ok(text) => {
@@ -80,6 +80,18 @@ impl LocalStore {
             images: Mutex::new(HashMap::new()),
             tmp_n: AtomicU64::new(0),
         })
+    }
+
+    /// Root directory of this [`LocalStore`].
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Mounts a read-only `overlayfs` view of `layers` backed by `<store>/unpacked/`
+    /// on Linux when running as root.
+    #[cfg(target_os = "linux")]
+    pub fn mount_view(&self, layers: &[LayerId], work: &Path) -> Result<RootView, Error> {
+        crate::sandbox::mount_readonly_view(self, layers, work)
     }
 
     /// Retrieves a recorded image by its config digest.
@@ -317,10 +329,39 @@ impl LayerStore for LocalStore {
         folder: WritableFolder,
         lower: &[LayerId],
     ) -> Result<NewLayer, Error> {
-        let Removals::Listed { removed, opaque } = &folder.removals else {
-            return Err(Error::Unsupported(
-                "overlay uppers are only supported by the engine daemon".into(),
-            ));
+        let (removed, opaque) = match &folder.removals {
+            Removals::Overlay => {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some((prebuilt_tar, d)) =
+                        crate::sandbox::take_prebuilt_step_tar(&folder.path)
+                    {
+                        let dst_tmp = self.root.join("tmp").join(format!(
+                            "{}-{}.tar",
+                            std::process::id(),
+                            self.tmp_n.fetch_add(1, Ordering::Relaxed)
+                        ));
+                        if fs::rename(&prebuilt_tar, &dst_tmp).is_err() {
+                            fs::copy(&prebuilt_tar, &dst_tmp)?;
+                            File::open(&dst_tmp)?.sync_all()?;
+                        }
+                        self.publish(&dst_tmp, &d)?;
+                        crate::sandbox::force_remove_all(&folder.path);
+                        return Ok(NewLayer::new(LayerId(d.to_string())));
+                    }
+                    let d =
+                        self.commit(|f| crate::sandbox::write_overlay_upper_tar(&folder.path, f))?;
+                    crate::sandbox::adopt_upper_into_unpacked(&self.root, &d, &folder.path);
+                    return Ok(NewLayer::new(LayerId(d.to_string())));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(Error::Unsupported(
+                        "overlay uppers require Linux".into(),
+                    ));
+                }
+            }
+            Removals::Listed { removed, opaque } => (removed, opaque),
         };
         let mut items: BTreeMap<Vec<Vec<u8>>, StepItem> = BTreeMap::new();
         walk_step_upper(&folder.path, "", &mut items)?;
@@ -450,6 +491,53 @@ impl LayerStore for LocalStore {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), image);
         Ok(id)
+    }
+
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[FolderTime]],
+        work: &Path,
+    ) -> Result<RootView, Error> {
+        #[cfg(target_os = "linux")]
+        if !layers.is_empty()
+            && times.iter().all(|t| t.is_empty())
+            && let Ok(v) = crate::sandbox::mount_readonly_view(self, layers, work)
+        {
+            return Ok(v);
+        }
+        crate::ports::tree_view(self, layers, times, work)
+    }
+}
+
+fn sweep_stale_sandboxes(sandboxes_dir: &Path) {
+    let Ok(rd) = fs::read_dir(sandboxes_dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("step-") else {
+            continue;
+        };
+        let Some((pid_s, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if dead {
+            #[cfg(target_os = "linux")]
+            crate::sandbox::force_remove_all(&e.path());
+            #[cfg(not(target_os = "linux"))]
+            let _ = fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -1096,7 +1184,7 @@ pub fn export_local_dir(
         let p = store
             .layer_file(l)
             .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-        unpack_layer_file(&p, dest_dir)?;
+        crate::ports::apply_layer(dest_dir, File::open(&p)?)?;
     }
     Ok(())
 }
@@ -1418,16 +1506,22 @@ pub fn fetch_http_url(url: &str, out: &mut dyn Write) -> Result<HttpReply, Error
     Err(Error::Io(io::Error::other("stopped after 10 redirects")))
 }
 
-// ---- 4. Step runners: Docker/Kiri container API runner & local subprocess runner ----
+// ---- 4. Step runners: Docker/Kiri container API runner & Linux namespace sandbox ----
 
 /// Runs `RUN` steps either via a Docker/Kiri daemon socket's `/containers/*` API
-/// or locally as a child process when no socket is used.
+/// or, when running standalone without a daemon socket, inside the self-contained
+/// Linux namespace + `pivot_root` + `overlayfs` container sandbox (`crate::sandbox`).
+///
+/// On non-Linux hosts without an active Kiri or Docker socket, `RUN` steps are
+/// cleanly refused (`Error::Refused`) and never executed on the host.
 #[derive(Debug)]
 pub struct StandaloneStepRunner {
     work: PathBuf,
     store: Arc<LocalStore>,
     daemon: Option<UnixHttpClient>,
     host: Platform,
+    shm_size: i64,
+    ssh_sockets: BTreeMap<String, PathBuf>,
     step_n: AtomicU64,
 }
 
@@ -1443,8 +1537,20 @@ impl StandaloneStepRunner {
             store,
             daemon,
             host,
+            shm_size: 0,
+            ssh_sockets: BTreeMap::new(),
             step_n: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_shm_size(mut self, shm_size: i64) -> Self {
+        self.shm_size = shm_size;
+        self
+    }
+
+    pub fn with_ssh_sockets(mut self, ssh_sockets: BTreeMap<String, PathBuf>) -> Self {
+        self.ssh_sockets = ssh_sockets;
+        self
     }
 }
 
@@ -1458,250 +1564,27 @@ impl StepRunner for StandaloneStepRunner {
         if let Some(daemon) = &self.daemon {
             return daemon.run_step_container(&self.work, &self.store, &self.host, n, step, output);
         }
-        run_local_subprocess(&self.work, &self.store, n, step, output)
-    }
-}
-
-fn unpack_layer_file(tar_path: &Path, dst_root: &Path) -> Result<(), Error> {
-    let f = File::open(tar_path)?;
-    let mut archive = tar::Archive::new(f);
-    for e in archive.entries()? {
-        let mut e = e?;
-        let raw_path = String::from_utf8_lossy(&e.path_bytes())
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .to_owned();
-        if raw_path.is_empty() {
-            continue;
-        }
-        let (dir, name) = raw_path.rsplit_once('/').unwrap_or(("", &raw_path));
-        if name == ".wh..wh..opq" {
-            let target_dir = dst_root.join(dir);
-            if let Ok(rd) = fs::read_dir(&target_dir) {
-                for child in rd.flatten() {
-                    let p = child.path();
-                    if p.is_dir() {
-                        fs::remove_dir_all(p)?;
-                    } else {
-                        fs::remove_file(p)?;
-                    }
-                }
-            }
-        } else if let Some(gone) = name.strip_prefix(".wh.") {
-            let p = dst_root.join(dir).join(gone);
-            match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
-                Ok(_) => fs::remove_file(p)?,
-                Err(_) => {}
-            }
-        } else {
-            e.unpack_in(dst_root)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    kind: u32,
-    size: u64,
-    mtime: (i64, i64),
-    mode: u32,
-    link: Option<PathBuf>,
-}
-
-fn snapshot_tree(
-    root: &Path,
-    rel: &str,
-    out: &mut BTreeMap<String, FileStamp>,
-) -> Result<(), Error> {
-    for e in fs::read_dir(root.join(rel))? {
-        let e = e?;
-        let name = e
-            .file_name()
-            .into_string()
-            .map_err(|_| Error::Unsupported("non-UTF-8 name".into()))?;
-        let path = if rel.is_empty() {
-            name
-        } else {
-            format!("{rel}/{name}")
-        };
-        let m = fs::symlink_metadata(e.path())?;
-        let link = m
-            .file_type()
-            .is_symlink()
-            .then(|| fs::read_link(e.path()))
-            .transpose()?;
-        out.insert(
-            path.clone(),
-            FileStamp {
-                kind: m.mode() & 0o170000,
-                size: m.len(),
-                mtime: (m.mtime(), m.mtime_nsec()),
-                mode: m.mode(),
-                link,
-            },
-        );
-        if m.is_dir() {
-            snapshot_tree(root, &path, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_up_entry(root: &Path, upper: &Path, path: &str) -> Result<(), Error> {
-    let (src, dst) = (root.join(path), upper.join(path));
-    if let Some(parent) = Path::new(path)
-        .parent()
-        .and_then(Path::to_str)
-        .filter(|p| !p.is_empty())
-        && !upper.join(parent).exists()
-    {
-        copy_up_entry(root, upper, parent)?;
-    }
-    let m = fs::symlink_metadata(&src)?;
-    if m.is_dir() {
-        fs::create_dir_all(&dst)?;
-    } else if m.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
-        return Ok(());
-    } else {
-        fs::copy(&src, &dst)?;
-    }
-    fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
-    Ok(())
-}
-
-fn run_local_subprocess(
-    work: &Path,
-    store: &LocalStore,
-    n: u64,
-    step: StepRequest,
-    output: &mut dyn FnMut(Stream, &[u8]),
-) -> Result<StepOutcome, Error> {
-    let base = work.join(format!("local-step-{n}"));
-    let (root, upper) = (base.join("root"), base.join("upper"));
-    fs::create_dir_all(&root)?;
-    for l in &step.root_layers {
-        let p = store
-            .layer_file(l)
-            .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-        unpack_layer_file(&p, &root)?;
-    }
-    let mut before = BTreeMap::new();
-    snapshot_tree(&root, "", &mut before)?;
-
-    let cwd = root.join(step.workdir.trim_start_matches('/'));
-    fs::create_dir_all(&cwd)?;
-    let (prog, args) = step
-        .argv
-        .split_first()
-        .ok_or_else(|| Error::Refused("empty step argv".into()))?;
-    let mut child = Command::new(prog)
-        .args(args)
-        .env_clear()
-        .envs(step.env.iter().filter_map(|kv| kv.split_once('=')))
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let pid = child.id();
-    let cancel = step.cancel.clone();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_k = Arc::clone(&done);
-    let killer = std::thread::spawn(move || {
-        while !done_k.load(Ordering::Relaxed) {
-            if cancel.is_cancelled() {
-                // SAFETY: `pid` is our un-reaped child process until `done` is set before `wait()`.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    });
-
-    let (tx, rx) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(k) = stdout.read(&mut buf) {
-                if k == 0 || tx.send((Stream::Stdout, buf[..k].to_vec())).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(k) = stderr.read(&mut buf) {
-                if k == 0 || tx.send((Stream::Stderr, buf[..k].to_vec())).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(tx);
-    for (s, bytes) in rx {
-        output(s, &bytes);
-    }
-    done.store(true, Ordering::Relaxed);
-    let _ = killer.join();
-
-    let status = child.wait()?;
-    let exit_code = status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(9));
-    if exit_code != 0 {
-        let _ = fs::remove_dir_all(&base);
-        return Ok(StepOutcome {
-            exit_code,
-            changes: None,
-            failure: None,
-        });
-    }
-
-    let mut after = BTreeMap::new();
-    snapshot_tree(&root, "", &mut after)?;
-    fs::create_dir_all(&upper)?;
-    for (path, stamp) in &after {
-        if before.get(path) != Some(stamp) {
-            copy_up_entry(&root, &upper, path)?;
-        }
-    }
-    let mut removed: Vec<String> = Vec::new();
-    for path in before.keys().filter(|p| !after.contains_key(*p)) {
-        if removed.iter().any(|r| path.starts_with(&format!("{r}/"))) {
-            continue;
-        }
-        if let Some(parent) = Path::new(path)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|p| !p.is_empty())
-            && !upper.join(parent).exists()
+        #[cfg(target_os = "linux")]
         {
-            copy_up_entry(&root, &upper, parent)?;
+            crate::sandbox::run_step(
+                &self.work,
+                &self.store,
+                n,
+                self.shm_size,
+                &self.ssh_sockets,
+                step,
+                output,
+            )
         }
-        removed.push(path.clone());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.shm_size, &self.ssh_sockets, n, step, output);
+            Err(Error::Refused(
+                "running RUN steps without a Kiri or Docker engine requires Linux namespaces"
+                    .into(),
+            ))
+        }
     }
-    let upper_out = base.with_extension("upper");
-    fs::rename(&upper, &upper_out)?;
-    let _ = fs::remove_dir_all(&base);
-    Ok(StepOutcome {
-        exit_code: 0,
-        changes: Some(WritableFolder {
-            path: upper_out,
-            removals: Removals::Listed {
-                removed,
-                opaque: Vec::new(),
-            },
-        }),
-        failure: None,
-    })
 }
 
 // ---- 5. Unix Socket HTTP/1.1 Client for Kiri & Docker Engine ----
@@ -2294,31 +2177,7 @@ impl UnixHttpClient {
     /// Opens an SSH agent forwarding session on Kiri's `/kiri/build/ssh` endpoint
     /// for `--ssh` socket specs (`default` or `id=/path/to/agent.sock`).
     pub fn open_ssh_session(&self, specs: &[(String, Vec<PathBuf>)]) -> Result<String, String> {
-        let auth_sock = std::env::var("SSH_AUTH_SOCK").ok();
-        let mut sockets: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for (id, paths) in specs {
-            if paths.is_empty() {
-                let s = auth_sock
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "invalid empty ssh agent socket: make sure SSH_AUTH_SOCK is set".to_owned()
-                    })?;
-                sockets.insert(id.clone(), PathBuf::from(s));
-            } else if paths.len() == 1 {
-                let m = fs::metadata(&paths[0])
-                    .map_err(|e| format!("failed to stat {}: {e}", paths[0].display()))?;
-                if !m.file_type().is_socket() {
-                    return Err(format!(
-                        "{}: standalone ssh forwarding requires an SSH agent socket",
-                        paths[0].display()
-                    ));
-                }
-                sockets.insert(id.clone(), paths[0].clone());
-            } else {
-                return Err("a socket path can not be combined with other paths".into());
-            }
-        }
+        let sockets = resolve_ssh_specs(specs)?;
 
         let mut s = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
         let body = json!({ "ids": sockets.keys().collect::<Vec<_>>() }).to_string();
@@ -2343,6 +2202,48 @@ impl UnixHttpClient {
             .map_err(|e| e.to_string())?;
         Ok(token)
     }
+}
+
+/// Resolves `--ssh` specs (`default` or `id=/path/to/agent.sock`) into validated
+/// local Unix domain socket paths.
+pub fn resolve_ssh_specs(
+    specs: &[(String, Vec<PathBuf>)],
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let auth_sock = std::env::var("SSH_AUTH_SOCK").ok();
+    let mut sockets: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (id, paths) in specs {
+        if paths.is_empty() {
+            let s = auth_sock
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "invalid empty ssh agent socket: make sure SSH_AUTH_SOCK is set".to_owned()
+                })?;
+            let p = PathBuf::from(s);
+            let m = fs::metadata(&p)
+                .map_err(|e| format!("failed to stat {}: {e}", p.display()))?;
+            if !m.file_type().is_socket() {
+                return Err(format!(
+                    "{}: standalone ssh forwarding requires an SSH agent socket",
+                    p.display()
+                ));
+            }
+            sockets.insert(id.clone(), p);
+        } else if paths.len() == 1 {
+            let m = fs::metadata(&paths[0])
+                .map_err(|e| format!("failed to stat {}: {e}", paths[0].display()))?;
+            if !m.file_type().is_socket() {
+                return Err(format!(
+                    "{}: standalone ssh forwarding requires an SSH agent socket",
+                    paths[0].display()
+                ));
+            }
+            sockets.insert(id.clone(), paths[0].clone());
+        } else {
+            return Err("a socket path can not be combined with other paths".into());
+        }
+    }
+    Ok(sockets)
 }
 
 fn serve_ssh_session(mut r: impl BufRead, s: UnixStream, sockets: &BTreeMap<String, PathBuf>) {

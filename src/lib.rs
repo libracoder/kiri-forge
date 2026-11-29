@@ -33,6 +33,7 @@ pub mod layertar;
 pub mod ports;
 mod private;
 pub mod rpc;
+pub mod sandbox;
 pub mod splice;
 pub mod standalone;
 pub mod timing;
