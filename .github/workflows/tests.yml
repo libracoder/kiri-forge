@@ -2,7 +2,7 @@
 #
 # - linux: clippy (default and fault-inject), unit and integration tests,
 #   step-cache kill-point tests, and a standalone Linux sandbox RUN + COPY
-#   smoke build against public.ecr.aws/docker/library/alpine:3.21.
+#   smoke build against mirror.gcr.io/library/alpine:3.21.
 # - mac: clippy and unit/integration tests on Apple silicon.
 # - checks: shell scripts (sh -n, shellcheck) and dependency licences against
 #   deny.toml.
@@ -107,7 +107,7 @@ jobs:
           mkdir -p "$ctx"
           echo "v1" > "$ctx/msg.txt"
           cat > "$ctx/Dockerfile" <<'EOF'
-          FROM public.ecr.aws/docker/library/alpine:3.21
+          FROM mirror.gcr.io/library/alpine:3.21
           RUN apk --version >/tmp/apk-ver && cp /tmp/apk-ver /apk-ver
           COPY msg.txt /msg.txt
           CMD ["cat", "/msg.txt"]
