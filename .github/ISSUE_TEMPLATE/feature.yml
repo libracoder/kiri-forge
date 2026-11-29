@@ -1,0 +1,28 @@
+name: Feature request
+description: Something Kiri Forge should do, or a change you would like to make.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+      description: The task, not the solution. What are you building, and where does Kiri Forge get in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like Kiri Forge to do
+      description: If BuildKit or `docker buildx` already supports this, say how.
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Would you like to build it?
+      description: If so, wait until we have agreed on the approach here before opening a pull request.
+      options:
+        - "No, just suggesting it"
+        - "Yes, once we have agreed on the approach"
+    validations:
+      required: true

@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in Kiri Forge does not work as it should.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Kiri Forge version and system
+      description: Output of `kfg version` and your OS / architecture.
+      placeholder: "kfg 0.1.0 (linux/x86_64) on Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: dockerfile
+    attributes:
+      label: Dockerfile and command
+      description: Minimal Dockerfile and exact `kfg` command that reproduce the problem.
+      placeholder: |
+        FROM alpine:3.21
+        RUN echo hello
+      render: dockerfile
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What happened
+      description: The full output or error, pasted as text.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+      description: For a BuildKit / Docker difference, what `docker buildx build` produces on the same Dockerfile.
+    validations:
+      required: true

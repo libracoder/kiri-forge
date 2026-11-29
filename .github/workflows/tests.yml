@@ -1,0 +1,138 @@
+# Kiri Forge's CI on pull requests and pushes to main.
+#
+# - linux: clippy (default and fault-inject), unit and integration tests,
+#   step-cache kill-point tests, and a standalone Linux sandbox RUN + COPY
+#   smoke build against public.ecr.aws/docker/library/alpine:3.21.
+# - mac: clippy and unit/integration tests on Apple silicon.
+# - checks: shell scripts (sh -n, shellcheck) and dependency licences against
+#   deny.toml.
+#
+# Safe for pull requests from forks: uses pull_request with a read-only token
+# and no secrets.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Scripts and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell scripts
+        run: |
+          for f in scripts/*.sh; do
+            echo "sh -n $f"
+            sh -n "$f"
+            if command -v shellcheck >/dev/null; then
+              shellcheck -S warning "$f"
+            fi
+          done
+      - name: Dependency licences match deny.toml
+        run: |
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/meta.json"
+          python3 - "$RUNNER_TEMP/meta.json" deny.toml <<'EOF'
+          import json, re, sys, tomllib
+          meta = json.load(open(sys.argv[1]))
+          allowed = set(tomllib.load(open(sys.argv[2], "rb"))["licenses"]["allow"])
+          bad = []
+          for pkg in meta["packages"]:
+              if pkg["name"] == "kiri-forge":
+                  continue
+              expr = pkg.get("license") or ""
+              # Accept if every SPDX clause in an AND expression has at least one allowed OR branch.
+              clauses = [c.strip(" ()") for c in re.split(r"\bAND\b", expr)]
+              ok = bool(expr) and all(
+                  any(opt.strip(" ()") in allowed for opt in re.split(r"\bOR\b|/", clause))
+                  for clause in clauses
+              )
+              if not ok:
+                  bad.append(f"{pkg['name']} {pkg['version']}: {expr!r}")
+          if bad:
+              print("Disallowed or missing dependency licences:\n  " + "\n  ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print(f"Checked {len(meta['packages'])} packages against {len(allowed)} allowed licences.")
+          EOF
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-${{ runner.os }}-
+      - name: Allow rootless user namespaces on Ubuntu 24.04
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --features fault-inject --locked -- -D warnings
+      - name: Unit and integration tests
+        run: cargo test --locked
+      - name: Step-cache kill-point tests
+        run: cargo test --test step_cache --features fault-inject --locked
+      - name: Standalone Linux sandbox smoke test
+        run: |
+          dir=$(mktemp -d)
+          state="$dir/state"
+          ctx="$dir/ctx"
+          out="$dir/out"
+          mkdir -p "$ctx"
+          echo "v1" > "$ctx/msg.txt"
+          cat > "$ctx/Dockerfile" <<'EOF'
+          FROM public.ecr.aws/docker/library/alpine:3.21
+          RUN apk --version >/tmp/apk-ver && cp /tmp/apk-ver /apk-ver
+          COPY msg.txt /msg.txt
+          CMD ["cat", "/msg.txt"]
+          EOF
+          KIRI_FORGE_STATE="$state" target/debug/kfg build --standalone -t ci-smoke:1 "$ctx"
+          echo "v2" > "$ctx/msg.txt"
+          KIRI_FORGE_STATE="$state" target/debug/kfg build --standalone -t ci-smoke:2 -o "type=local,dest=$out" "$ctx"
+          grep -qx "v2" "$out/msg.txt"
+          test -s "$out/apk-ver"
+          KIRI_FORGE_STATE="$state" target/debug/kfg images | grep -q "ci-smoke:2"
+          KIRI_FORGE_STATE="$state" target/debug/kfg prune -a -f
+          rm -rf "$dir"
+
+  mac:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mac-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mac-${{ runner.os }}-
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit and integration tests
+        run: cargo test --locked
