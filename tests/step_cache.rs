@@ -11,7 +11,10 @@ use support::TempDir;
 use support::store::DirStore;
 
 fn base() -> CacheKey {
-    stage_key(&StageBase::Image { config_digest: Digest::of(b"config") })
+    stage_key(&StageBase::Image {
+        config_digest: Digest::of(b"config"),
+        platform: "linux/amd64".into(),
+    })
 }
 
 fn run_step() -> RunStep {
@@ -66,11 +69,21 @@ fn every_run_input_changes_the_key() {
 
 #[test]
 fn the_parent_and_the_base_change_the_key() {
-    let a = stage_key(&StageBase::Image { config_digest: Digest::of(b"a") });
-    let b = stage_key(&StageBase::Image { config_digest: Digest::of(b"b") });
+    let a = stage_key(&StageBase::Image {
+        config_digest: Digest::of(b"a"),
+        platform: "linux/amd64".into(),
+    });
+    let b = stage_key(&StageBase::Image {
+        config_digest: Digest::of(b"b"),
+        platform: "linux/amd64".into(),
+    });
+    let a_arm = stage_key(&StageBase::Image {
+        config_digest: Digest::of(b"a"),
+        platform: "linux/arm64".into(),
+    });
     let s1 = stage_key(&StageBase::Scratch { platform: "linux/amd64".into() });
     let s2 = stage_key(&StageBase::Scratch { platform: "linux/arm64".into() });
-    let all = [a, b, s1, s2];
+    let all = [a, b, a_arm, s1, s2];
     for (i, x) in all.iter().enumerate() {
         for y in &all[i + 1..] {
             assert_ne!(x, y);
@@ -123,7 +136,16 @@ fn what_must_not_change_the_key_does_not() {
     // The base is its config digest: two references to the same config
     // (a tag and a digest, or another index) are one base.
     let d = Digest::of(b"same config");
-    assert_eq!(stage_key(&StageBase::Image { config_digest: d.clone() }), stage_key(&StageBase::Image { config_digest: d }));
+    assert_eq!(
+        stage_key(&StageBase::Image {
+            config_digest: d.clone(),
+            platform: "linux/amd64".into(),
+        }),
+        stage_key(&StageBase::Image {
+            config_digest: d,
+            platform: "linux/amd64".into(),
+        })
+    );
 }
 
 #[test]

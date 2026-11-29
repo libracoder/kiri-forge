@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use kiri_forge::ports::{
-    Content, CopyKind, CopyLayer, Digest, Error, ImageRecord, LayerId, LayerStore, NewLayer, PreviousLayer, Removals, WritableFolder,
+    Content, CopyKind, CopyLayer, Digest, Error, ImageRecord, LayerId, LayerStore, NewLayer,
+    PreviousLayer, Removals, WritableFolder,
 };
 use kiri_forge::splice::{Bodies, Previous, Run, Spliced, Splicer};
 use sha2::{Digest as _, Sha256};
@@ -53,7 +54,13 @@ impl DirStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(DirStore { root: root.to_owned(), index: Mutex::new(index), tmp_n: AtomicU64::new(0), spliced: Mutex::new(Vec::new()), views: AtomicU64::new(0) })
+        Ok(DirStore {
+            root: root.to_owned(),
+            index: Mutex::new(index),
+            tmp_n: AtomicU64::new(0),
+            spliced: Mutex::new(Vec::new()),
+            views: AtomicU64::new(0),
+        })
     }
 
     /// Forgets a layer, as a store that lost it would.
@@ -98,16 +105,31 @@ impl DirStore {
     }
 
     fn id_digest(&self, layer: &LayerId) -> Result<Digest, Error> {
-        let d = Digest::parse(&layer.0).map_err(|_| Error::NotFound(format!("layer {}", layer.0)))?;
-        if self.lock().contains(&d) { Ok(d) } else { Err(Error::NotFound(format!("layer {d}"))) }
+        let d =
+            Digest::parse(&layer.0).map_err(|_| Error::NotFound(format!("layer {}", layer.0)))?;
+        if self.lock().contains(&d) {
+            Ok(d)
+        } else {
+            Err(Error::NotFound(format!("layer {d}")))
+        }
     }
 
     /// Writes a layer through `write`, then makes it a layer: the file is
     /// synced and renamed, the folder synced, and only then the index
     /// names it.
-    fn commit(&self, write: impl FnOnce(&mut HashingFile) -> Result<(), Error>) -> Result<Digest, Error> {
-        let tmp = self.root.join("tmp").join(format!("{}-{}.tar", std::process::id(), self.tmp_n.fetch_add(1, Ordering::Relaxed)));
-        let mut f = HashingFile { file: File::create(&tmp)?, hash: Sha256::new() };
+    fn commit(
+        &self,
+        write: impl FnOnce(&mut HashingFile) -> Result<(), Error>,
+    ) -> Result<Digest, Error> {
+        let tmp = self.root.join("tmp").join(format!(
+            "{}-{}.tar",
+            std::process::id(),
+            self.tmp_n.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = HashingFile {
+            file: File::create(&tmp)?,
+            hash: Sha256::new(),
+        };
         let result = write(&mut f).and_then(|()| {
             f.file.sync_all()?;
             Ok(Digest::from_hash(&f.hash.finalize_reset()))
@@ -144,8 +166,12 @@ impl DirStore {
             let mut archive = tar::Archive::new(bytes.as_slice());
             for e in archive.entries()? {
                 let e = e?;
-                let path = String::from_utf8_lossy(&e.path_bytes()).trim_end_matches('/').to_owned();
-                let Some(rest) = path.strip_prefix(&prefix) else { continue };
+                let path = String::from_utf8_lossy(&e.path_bytes())
+                    .trim_end_matches('/')
+                    .to_owned();
+                let Some(rest) = path.strip_prefix(&prefix) else {
+                    continue;
+                };
                 let child = rest.split('/').next().unwrap_or_default();
                 if child == ".wh..wh..opq" {
                     names.clear();
@@ -161,7 +187,12 @@ impl DirStore {
 }
 
 impl LayerStore for DirStore {
-    fn root_view(&self, layers: &[LayerId], times: &[&[kiri_forge::ports::FolderTime]], work: &Path) -> Result<kiri_forge::ports::RootView, Error> {
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[kiri_forge::ports::FolderTime]],
+        work: &Path,
+    ) -> Result<kiri_forge::ports::RootView, Error> {
         self.views.fetch_add(1, Ordering::Relaxed);
         kiri_forge::ports::tree_view(self, layers, times, work)
     }
@@ -209,9 +240,15 @@ impl LayerStore for DirStore {
         Ok(n)
     }
 
-    fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId]) -> Result<NewLayer, Error> {
+    fn take_step_layer(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+    ) -> Result<NewLayer, Error> {
         let Removals::Listed { removed, opaque } = &folder.removals else {
-            return Err(Error::Unsupported("overlay uppers: this store reads listed removals only".into()));
+            return Err(Error::Unsupported(
+                "overlay uppers: this store reads listed removals only".into(),
+            ));
         };
         let mut items = BTreeMap::new();
         walk(&folder.path, "", &mut items)?;
@@ -242,25 +279,55 @@ impl LayerStore for DirStore {
         Ok(self.copy_layer_spliced(copy, None)?.0)
     }
 
-    fn take_copy_layer_from(&self, copy: CopyLayer, previous: Option<PreviousLayer>) -> Result<(NewLayer, Option<Bodies>), Error> {
-        let (layer, bodies, stats) = self.copy_layer_spliced(copy, previous.as_ref().map(|p| (&p.layer, &*p.bodies)))?;
-        self.spliced.lock().unwrap_or_else(|e| e.into_inner()).push(stats);
+    fn take_copy_layer_from(
+        &self,
+        copy: CopyLayer,
+        previous: Option<PreviousLayer>,
+    ) -> Result<(NewLayer, Option<Bodies>), Error> {
+        let (layer, bodies, stats) =
+            self.copy_layer_spliced(copy, previous.as_ref().map(|p| (&p.layer, &*p.bodies)))?;
+        self.spliced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stats);
         Ok((layer, Some(bodies)))
     }
 
-    fn take_copy_layer_patched(&self, copy: &CopyLayer, previous: PreviousLayer, runs: &[Run]) -> Result<(NewLayer, Option<Bodies>), Error> {
-        let (layer, bodies, stats) = self.copy_layer_runs(copy, Some((&previous.layer, &previous.bodies)), runs)?;
-        self.spliced.lock().unwrap_or_else(|e| e.into_inner()).push(stats);
+    fn take_copy_layer_patched(
+        &self,
+        copy: &CopyLayer,
+        previous: PreviousLayer,
+        runs: &[Run],
+    ) -> Result<(NewLayer, Option<Bodies>), Error> {
+        let (layer, bodies, stats) =
+            self.copy_layer_runs(copy, Some((&previous.layer, &previous.bodies)), runs)?;
+        self.spliced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stats);
         Ok((layer, Some(bodies)))
     }
 
-    fn import_layer(&self, diff_id: &Digest, fill: &mut dyn FnMut(&mut dyn Write) -> Result<(), Error>) -> Result<LayerId, Error> {
-        let tmp = self.root.join("tmp").join(format!("{}-{}.tar", std::process::id(), self.tmp_n.fetch_add(1, Ordering::Relaxed)));
-        let mut f = HashingFile { file: File::create(&tmp)?, hash: Sha256::new() };
+    fn import_layer(
+        &self,
+        diff_id: &Digest,
+        fill: &mut dyn FnMut(&mut dyn Write) -> Result<(), Error>,
+    ) -> Result<LayerId, Error> {
+        let tmp = self.root.join("tmp").join(format!(
+            "{}-{}.tar",
+            std::process::id(),
+            self.tmp_n.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = HashingFile {
+            file: File::create(&tmp)?,
+            hash: Sha256::new(),
+        };
         let checked = fill(&mut f).and_then(|()| {
             let got = Digest::from_hash(&f.hash.finalize_reset());
             if &got != diff_id {
-                return Err(Error::Mismatch(format!("layer said to be {diff_id} is {got}")));
+                return Err(Error::Mismatch(format!(
+                    "layer said to be {diff_id} is {got}"
+                )));
             }
             Ok(f.file.sync_all()?)
         });
@@ -277,14 +344,20 @@ impl LayerStore for DirStore {
         for l in &image.layers {
             diff_ids.push(self.id_digest(l)?.to_string());
         }
-        let config: serde_json::Value =
-            serde_json::from_slice(&image.config).map_err(|e| Error::Refused(format!("image config: {e}")))?;
+        let config: serde_json::Value = serde_json::from_slice(&image.config)
+            .map_err(|e| Error::Refused(format!("image config: {e}")))?;
         let in_config: Vec<String> = config["rootfs"]["diff_ids"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default();
         if in_config != diff_ids {
-            return Err(Error::Mismatch("the config's diff_ids are not the image's layers".into()));
+            return Err(Error::Mismatch(
+                "the config's diff_ids are not the image's layers".into(),
+            ));
         }
         let id = Digest::of(&image.config);
         let record = serde_json::json!({
@@ -293,7 +366,10 @@ impl LayerStore for DirStore {
             "layers": image.layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
             "names": image.names,
         });
-        write_durably(&self.root.join("images").join(format!("{}.json", id.hex())), record.to_string().as_bytes())?;
+        write_durably(
+            &self.root.join("images").join(format!("{}.json", id.hex())),
+            record.to_string().as_bytes(),
+        )?;
         Ok(id)
     }
 }
@@ -301,13 +377,22 @@ impl LayerStore for DirStore {
 impl DirStore {
     /// A COPY's layer, its bodies taken from `previous` (a layer of this
     /// store and where its bodies sit) wherever it has the same ones.
-    pub fn copy_layer_spliced(&self, copy: CopyLayer, previous: Option<(&LayerId, &Bodies)>) -> Result<(NewLayer, Bodies, Spliced), Error> {
+    pub fn copy_layer_spliced(
+        &self,
+        copy: CopyLayer,
+        previous: Option<(&LayerId, &Bodies)>,
+    ) -> Result<(NewLayer, Bodies, Spliced), Error> {
         self.copy_layer_runs(&copy, previous, &[])
     }
 
     /// [`DirStore::copy_layer_spliced`] with `runs` of entries copied from
     /// the previous layer whole.
-    pub fn copy_layer_runs(&self, copy: &CopyLayer, previous: Option<(&LayerId, &Bodies)>, runs: &[Run]) -> Result<(NewLayer, Bodies, Spliced), Error> {
+    pub fn copy_layer_runs(
+        &self,
+        copy: &CopyLayer,
+        previous: Option<(&LayerId, &Bodies)>,
+        runs: &[Run],
+    ) -> Result<(NewLayer, Bodies, Spliced), Error> {
         for e in &copy.entries {
             check_path(&e.path)?;
         }
@@ -317,16 +402,46 @@ impl DirStore {
         };
         let mut done = None;
         let d = self.commit(|f| {
-            let prev = prev_file.as_ref().zip(previous).map(|(tar, (_, bodies))| Previous { tar, bodies });
+            let prev = prev_file
+                .as_ref()
+                .zip(previous)
+                .map(|(tar, (_, bodies))| Previous { tar, bodies });
             let mut s = Splicer::new(f, prev);
             kiri_forge::splice::write_entries(&mut s, &copy.entries, runs, &mut |s, e| {
-                let h = Header { path: e.path.clone(), mode: e.mode, uid: e.uid, gid: e.gid, mtime: e.mtime, ..Header::default() };
+                let h = Header {
+                    path: e.path.clone(),
+                    mode: e.mode,
+                    uid: e.uid,
+                    gid: e.gid,
+                    mtime: e.mtime,
+                    ..Header::default()
+                };
                 let (h, size) = match &e.kind {
                     CopyKind::Dir => (h.dir(), 0),
-                    CopyKind::Symlink { target } => (Header { kind: b'2', link: target.clone(), ..h }, 0),
-                    CopyKind::Hardlink { target } => (Header { kind: b'1', link: target.clone(), ..h }, 0),
+                    CopyKind::Symlink { target } => (
+                        Header {
+                            kind: b'2',
+                            link: target.clone(),
+                            ..h
+                        },
+                        0,
+                    ),
+                    CopyKind::Hardlink { target } => (
+                        Header {
+                            kind: b'1',
+                            link: target.clone(),
+                            ..h
+                        },
+                        0,
+                    ),
                     // The device numbers are not kept by this test store.
-                    CopyKind::Device { block, .. } => (Header { kind: if *block { b'4' } else { b'3' }, ..h }, 0),
+                    CopyKind::Device { block, .. } => (
+                        Header {
+                            kind: if *block { b'4' } else { b'3' },
+                            ..h
+                        },
+                        0,
+                    ),
                     CopyKind::Fifo => (Header { kind: b'6', ..h }, 0),
                     CopyKind::File(Content::Inline(bytes)) => (h, bytes.len() as u64),
                     // The engine's own lstat of the file, counted as the engine's is.
@@ -334,8 +449,22 @@ impl DirStore {
                         h,
                         s.known_size(sha256).map_or_else(
                             || {
-                                let _p = kiri_forge::context::probe::call(kiri_forge::context::probe::Op::Stat);
+                                let _p = kiri_forge::context::probe::call(
+                                    kiri_forge::context::probe::Op::Stat,
+                                );
                                 fs::symlink_metadata(path).map(|m| m.len())
+                            },
+                            Ok,
+                        )?,
+                    ),
+                    CopyKind::File(Content::InContext { root, rel, sha256 }) => (
+                        h,
+                        s.known_size(sha256).map_or_else(
+                            || {
+                                use std::os::unix::ffi::OsStrExt as _;
+                                #[allow(clippy::unnecessary_cast)]
+                                root.lstat(rel.as_os_str().as_bytes())
+                                    .map(|st| st.st_size as u64)
                             },
                             Ok,
                         )?,
@@ -346,7 +475,12 @@ impl DirStore {
                     CopyKind::File(Content::Inline(bytes)) => s.inline_body(bytes)?,
                     // One read: the bytes hashed are the bytes written, or
                     // checked bytes of the previous layer.
-                    CopyKind::File(Content::Context { path, sha256 }) => s.context_body(path, sha256, size)?,
+                    CopyKind::File(Content::Context { path, sha256 }) => {
+                        s.context_body(path, sha256, size)?
+                    }
+                    CopyKind::File(Content::InContext { root, rel, sha256 }) => {
+                        s.in_context_body(root, rel, sha256, size)?
+                    }
                     _ => {}
                 }
                 s.raw(&[0u8; 512][..((512 - size % 512) % 512) as usize])?;
@@ -368,7 +502,10 @@ impl DirStore {
     }
 
     pub fn spliced(&self) -> Vec<Spliced> {
-        self.spliced.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.spliced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Where this store keeps the layer's tar.
@@ -425,7 +562,9 @@ fn check_path(p: &str) -> Result<(), Error> {
             return Err(Error::Refused(format!("path {p:?}")));
         }
         if part.starts_with(".wh.") {
-            return Err(Error::Refused(format!("{p:?}: a `.wh.` name in content would read as a whiteout")));
+            return Err(Error::Refused(format!(
+                "{p:?}: a `.wh.` name in content would read as a whiteout"
+            )));
         }
     }
     Ok(())
@@ -449,19 +588,38 @@ impl Item {
             Item::Entry(h, Some(file)) => h.write(f, &fs::read(file)?),
             Item::Whiteout(p) => {
                 let (dir, name) = p.rsplit_once('/').map_or(("", p.as_str()), |(d, n)| (d, n));
-                let path = if dir.is_empty() { format!(".wh.{name}") } else { format!("{dir}/.wh.{name}") };
+                let path = if dir.is_empty() {
+                    format!(".wh.{name}")
+                } else {
+                    format!("{dir}/.wh.{name}")
+                };
                 // Mode, owner and time all 0.
-                Header { path, ..Header::default() }.write(f, &[])
+                Header {
+                    path,
+                    ..Header::default()
+                }
+                .write(f, &[])
             }
         }
     }
 }
 
 fn walk(root: &Path, rel: &str, items: &mut BTreeMap<Vec<Vec<u8>>, Item>) -> Result<(), Error> {
-    for e in fs::read_dir(if rel.is_empty() { root.to_owned() } else { root.join(rel) })? {
+    for e in fs::read_dir(if rel.is_empty() {
+        root.to_owned()
+    } else {
+        root.join(rel)
+    })? {
         let e = e?;
-        let name = e.file_name().into_string().map_err(|n| Error::Unsupported(format!("non-UTF-8 name {n:?}")))?;
-        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        let name = e
+            .file_name()
+            .into_string()
+            .map_err(|n| Error::Unsupported(format!("non-UTF-8 name {n:?}")))?;
+        let path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
         check_path(&path)?;
         let m = fs::symlink_metadata(e.path())?;
         let h = Header {
@@ -477,8 +635,21 @@ fn walk(root: &Path, rel: &str, items: &mut BTreeMap<Vec<Vec<u8>>, Item>) -> Res
             items.insert(sort_key(&path), Item::Entry(h.dir(), None));
             walk(root, &path, items)?;
         } else if t.is_symlink() {
-            let target = fs::read_link(e.path())?.into_os_string().into_string().map_err(|_| Error::Unsupported("non-UTF-8 link".into()))?;
-            items.insert(sort_key(&path), Item::Entry(Header { kind: b'2', link: target, ..h }, None));
+            let target = fs::read_link(e.path())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Error::Unsupported("non-UTF-8 link".into()))?;
+            items.insert(
+                sort_key(&path),
+                Item::Entry(
+                    Header {
+                        kind: b'2',
+                        link: target,
+                        ..h
+                    },
+                    None,
+                ),
+            );
         } else if t.is_file() {
             items.insert(sort_key(&path), Item::Entry(h, Some(e.path())));
         } else {
@@ -506,7 +677,11 @@ struct Header {
 
 impl Header {
     fn dir(self) -> Header {
-        Header { kind: b'5', path: format!("{}/", self.path), ..self }
+        Header {
+            kind: b'5',
+            path: format!("{}/", self.path),
+            ..self
+        }
     }
 
     fn write(&self, out: &mut dyn Write, body: &[u8]) -> Result<(), Error> {
@@ -545,14 +720,29 @@ impl Header {
         let short = |p: &str| -> String {
             let p = p.trim_end_matches('/');
             let tail = &p[p.len().saturating_sub(99)..];
-            tail.trim_start_matches(|c| c != '/').trim_start_matches('/').to_owned()
+            tail.trim_start_matches(|c| c != '/')
+                .trim_start_matches('/')
+                .to_owned()
         };
-        let pax = Header { kind: b'x', path: format!("PaxHeaders.0/{}", short(&self.path)), link: String::new(), ..self.clone() };
+        let pax = Header {
+            kind: b'x',
+            path: format!("PaxHeaders.0/{}", short(&self.path)),
+            link: String::new(),
+            ..self.clone()
+        };
         let mut out = pax.ustar(body.len() as u64, &pax.path, "")?.to_vec();
         out.extend_from_slice(&body);
         out.extend_from_slice(&[0u8; 512][..(512 - body.len() % 512) % 512]);
-        let name = if name_fits { self.path.clone() } else { short(&self.path) };
-        let link = if self.link.len() > 100 { String::new() } else { self.link.clone() };
+        let name = if name_fits {
+            self.path.clone()
+        } else {
+            short(&self.path)
+        };
+        let link = if self.link.len() > 100 {
+            String::new()
+        } else {
+            self.link.clone()
+        };
         out.extend_from_slice(&self.ustar(size, &name, &link)?);
         Ok(out)
     }
@@ -562,7 +752,9 @@ impl Header {
         let mut b = [0u8; 512];
         let (prefix, name) = split_name(path)?;
         if link.len() > 100 {
-            return Err(Error::Unsupported(format!("link target of {path} needs PAX")));
+            return Err(Error::Unsupported(format!(
+                "link target of {path} needs PAX"
+            )));
         }
         b[..name.len()].copy_from_slice(name.as_bytes());
         octal(&mut b[100..108], u64::from(self.mode));

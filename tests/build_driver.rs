@@ -388,6 +388,27 @@ fn stages_that_do_not_need_each_other_build_at_once() {
     assert_eq!(e.1.first().and_then(|r| r.first()).map(|r| r.start.line), Some(4), "{e:?}");
 }
 
+#[test]
+fn a_stages_prefix_before_copy_from_runs_at_once_with_its_source_stage() {
+    let b = app_bench();
+    b.script("meet builder", &[("built.txt", b"artifact")]);
+    b.script("meet runtime-deps", &[("deps.txt", b"installed")]);
+    let runner = Meeting { inner: &b.runner, n: 2, here: Default::default(), all: Default::default() };
+    let cache = StepCache::open(&b.dir.path().join("steps")).unwrap();
+    let ports = Ports { runner: &runner, store: &b.store, images: &b.source, cache: &cache };
+    let df = "FROM base:1 AS builder\nRUN meet builder\nFROM base:1\nRUN meet runtime-deps\nCOPY a.txt /cfg\nCOPY --from=builder /built.txt /app/built.txt\n";
+    let mut opts = b.opts();
+    opts.no_cache = true;
+    let built = match build::build(df.as_bytes(), &b.ctx(), &opts, ports, &mut |_| {}) {
+        Ok(Outcome::Built(built)) => built,
+        other => panic!("{other:?}"),
+    };
+    let files: Vec<_> = (0..3).flat_map(|i| b.layer_files(&built.id, 2 + i)).collect();
+    assert!(files.contains(&("deps.txt".to_string(), b"installed".to_vec())), "{files:?}");
+    assert!(files.contains(&("cfg".to_string(), b"A\n".to_vec())), "{files:?}");
+    assert!(files.contains(&("app/built.txt".to_string(), b"artifact".to_vec())), "{files:?}");
+}
+
 /// Steps named `hang` run until their build is cancelled (at most 10 s);
 /// the rest go to the fake runner. `started` is set when one starts.
 struct Hanging<'a>(&'a FakeRunner, std::sync::atomic::AtomicBool);

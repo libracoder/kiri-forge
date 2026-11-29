@@ -365,7 +365,10 @@ fn build(
         };
         layers.push(id);
     }
-    let mut key = stage_key(&StageBase::Image { config_digest: base.config_digest.clone() });
+    let mut key = stage_key(&StageBase::Image {
+        config_digest: base.config_digest.clone(),
+        platform: "linux/amd64".into(),
+    });
     let mut changes = Vec::new();
     let mut hits = 0;
     for step in steps {

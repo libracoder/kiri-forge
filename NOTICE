@@ -226,6 +226,8 @@ Source: https://go.dev (https://github.com/golang/go, go1.26.5)
 Translated from it:
 - src/copy/tar.rs: archive/tar (reader.go, format.go,
   strconv.go)
+- src/layertar.rs: archive/tar (writer.go, common.go,
+  format.go)
 - src/copy/gopath.rs, src/context/gostr.rs
   and pattern.rs: path/filepath (Clean, Split, Rel, Match), strings, unicode/utf8
 - src/convert/gofmt.rs: time.Duration.String

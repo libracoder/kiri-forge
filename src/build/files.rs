@@ -16,11 +16,11 @@ use std::sync::Arc;
 use sha2::{Digest as _, Sha256};
 
 use crate::context;
-use crate::copyindex::{self, CopyIndex, CopyKey};
-use crate::walksum;
 use crate::convert::plan;
 use crate::copy::{self, ChownOpt, HashCache, TreeKind, User, UserOpt, sys};
+use crate::copyindex::{self, CopyIndex, CopyKey};
 use crate::ports::{Content, CopyEntry, CopyKind, CopyLayer, Digest, Error, ImageSource};
+use crate::walksum;
 
 /// The context as the build sees it: the folder and what `.dockerignore`
 /// (and the plan's follow paths) leave visible.
@@ -58,8 +58,13 @@ pub(super) struct ContextView {
 
 impl Drop for ContextView {
     fn drop(&mut self) {
+        self.root.release_build();
         let Some(index) = &self.index else { return };
-        index.put_memo(&self.walk_key, self.walked.clone(), 2 * self.walked.entries.len());
+        index.put_memo(
+            &self.walk_key,
+            self.walked.clone(),
+            2 * self.walked.entries.len(),
+        );
         for (k, t) in self.trees.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             let n = t.len();
             index.put_memo(&k, t, n);
@@ -70,9 +75,20 @@ impl Drop for ContextView {
 impl ContextView {
     /// Walks the context once, with the patterns of `<dockerfile>.dockerignore`
     /// if there is one, else `.dockerignore`.
-    pub fn open(path: &Path, dockerfile_name: &str, follow_paths: &[String], caller: Option<context::Caller>, refused: &[PathBuf], index: Option<&CopyIndex>) -> Result<ContextView, Error> {
+    pub fn open(
+        path: &Path,
+        dockerfile_name: &str,
+        follow_paths: &[String],
+        caller: Option<context::Caller>,
+        refused: &[PathBuf],
+        index: Option<&CopyIndex>,
+    ) -> Result<ContextView, Error> {
         let root = context::Root::open(path, caller, refused).map_err(|e| match e {
-            context::ContextError::Io(p, e) => Error::Refused(format!("unable to prepare context: {}: {}", p.display(), go_errno(&e))),
+            context::ContextError::Io(p, e) => Error::Refused(format!(
+                "unable to prepare context: {}: {}",
+                p.display(),
+                go_errno(&e)
+            )),
             e => Error::Refused(e.to_string()),
         })?;
         // A .dockerignore that is a link is read through it, inside the
@@ -84,14 +100,17 @@ impl ContextView {
         // should have left out.
         let data = match read(&own) {
             Ok(d) => d,
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(sender("open", own.as_bytes(), &e)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(sender("open", own.as_bytes(), &e));
+            }
             Err(_) => match read(".dockerignore") {
                 Ok(d) => d,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => return Err(sender("open", b".dockerignore", &e)),
             },
         };
-        let excludes = context::read_all(&data).map_err(|e| Error::Refused(format!("failed to parse dockerignore: {e}")))?;
+        let excludes = context::read_all(&data)
+            .map_err(|e| Error::Refused(format!("failed to parse dockerignore: {e}")))?;
         let ignores = !excludes.is_empty();
         let opt = context::FilterOpt {
             exclude_patterns: excludes,
@@ -103,7 +122,16 @@ impl ContextView {
         let st = root.lstat(b"")?;
         #[allow(clippy::unnecessary_cast)]
         let md = (st.st_dev as u64, st.st_ino as u64);
-        let walk_key = CopyKey::new(root.path(), md.0, md.1, "", &copy::ChecksumOpts::default(), b"walk", &[]);
+        let walk_key = CopyKey::new(
+            root.path(),
+            md.0,
+            md.1,
+            root.caller(),
+            "",
+            &copy::ChecksumOpts::default(),
+            b"walk",
+            &[],
+        );
         // The last build's walk, kept in memory: only what changed since
         // is read. Else what the last walk on disk read beyond the stat:
         // an entry whose stat is the same again is not read again (no
@@ -121,28 +149,37 @@ impl ContextView {
         root.hold_bodies(crate::held::Held::new());
         // What the walk reads is what the key and the copies see after it.
         let began = std::time::Instant::now();
-        let (walked, changes) = context::walk_warm(&root, &opt, prev, known.as_ref(), taken_ns).map_err(|e| match e {
-            // the client's walk fails the same way, naming the entry
-            // relative to the context
-            context::WalkError::Io { op, path, err } => {
-                let rel = path.strip_prefix(root.path()).unwrap_or(&path);
-                sender(op, rel.as_os_str().as_encoded_bytes(), &err)
-            }
-            // the client's walk failed: BuildKit names its sender
-            e => as_is(format!("error from sender: {e}")),
-        })?;
+        let (walked, changes) = context::walk_warm(&root, &opt, prev, known.as_ref(), taken_ns)
+            .map_err(|e| match e {
+                // the client's walk fails the same way, naming the entry
+                // relative to the context
+                context::WalkError::Io { op, path, err } => {
+                    let rel = path.strip_prefix(root.path()).unwrap_or(&path);
+                    sender(op, rel.as_os_str().as_encoded_bytes(), &err)
+                }
+                // the client's walk failed: BuildKit names its sender
+                e => as_is(format!("error from sender: {e}")),
+            })?;
         // The copy rules name files as text; a name that is not UTF-8
         // goes to BuildKit with the whole build. A walk made from the last
         // one looks at what changed: the rest passed when it was made.
-        let not_text = |e: &context::Entry| std::str::from_utf8(&e.path).is_err() || std::str::from_utf8(&e.linkname).is_err();
+        let not_text = |e: &context::Entry| {
+            std::str::from_utf8(&e.path).is_err() || std::str::from_utf8(&e.linkname).is_err()
+        };
         let bad = match changes.from {
             None => walked.entries.iter().any(not_text),
             Some(_) => changes.changed.iter().chain(&changes.added).any(|p| {
-                walked.entries.binary_search_by(|e| context::walk_cmp(&e.path, p)).is_ok_and(|i| not_text(&walked.entries[i])) || std::str::from_utf8(p).is_err()
+                walked
+                    .entries
+                    .binary_search_by(|e| context::walk_cmp(&e.path, p))
+                    .is_ok_and(|i| not_text(&walked.entries[i]))
+                    || std::str::from_utf8(p).is_err()
             }),
         };
         if bad {
-            return Err(Error::Unsupported("a context file name that is not UTF-8".into()));
+            return Err(Error::Unsupported(
+                "a context file name that is not UTF-8".into(),
+            ));
         }
         // A whole walk is kept on disk for an engine that starts again;
         // a walk made from the last one leaves the file as it is (older,
@@ -156,7 +193,10 @@ impl ContextView {
         }
         let io_threads = io_threads(began.elapsed(), walked.entries.len());
         crate::timing::count("walk-entries", walked.entries.len() as u64);
-        crate::timing::count("walk-changed", (changes.changed.len() + changes.added.len() + changes.removed.len()) as u64);
+        crate::timing::count(
+            "walk-changed",
+            (changes.changed.len() + changes.added.len() + changes.removed.len()) as u64,
+        );
         Ok(ContextView {
             root,
             ignores,
@@ -189,15 +229,35 @@ impl ContextView {
     /// The digest of what `a` selects in the context, from the per-COPY index when the walk is the one it
     /// was made from, else from the walk with only changed entries read, else
     /// the port's.
-    pub fn checksum(&self, a: &copy::CopyAction, index: Option<&CopyIndex>, filter: &copy::SourceFilter) -> Result<String, Error> {
-        let src = Source { root: self.root.path(), ctx: Some(&self.root), filter: Some(filter) };
-        let Some(index) = index else { return checksum(&src, a, None) };
+    pub fn checksum(
+        &self,
+        a: &copy::CopyAction,
+        index: Option<&CopyIndex>,
+        filter: &copy::SourceFilter,
+    ) -> Result<String, Error> {
+        let src = Source {
+            root: self.root.path(),
+            ctx: Some(&self.root),
+            filter: Some(filter),
+        };
+        let Some(index) = index else {
+            return checksum(&src, a, None);
+        };
         let (sel, opts) = copy::checksum_selector(a);
         let key = self.copy_key(a);
-        if let Some(d) = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(d) = self
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(d.clone());
         }
-        let at = walksum::WalkTime { taken_ns: self.taken_ns, tick_ns: copyindex::TICK_NS, threads: self.io_threads };
+        let at = walksum::WalkTime {
+            taken_ns: self.taken_ns,
+            tick_ns: copyindex::TICK_NS,
+            threads: self.io_threads,
+        };
         let entries = &self.walked.entries;
         // The last build's tree, brought up to this walk: only the
         // entries the walk found changed (and those read too recently to
@@ -212,14 +272,29 @@ impl ContextView {
                 None
             };
             if let Some(changes) = changes
-                && let Some(n) = tree.update(self.root.path(), Some(&self.root), entries, changes, at, self.walked.id).map_err(|e| src.err(e))?
+                && let Some(n) = tree
+                    .update(
+                        self.root.path(),
+                        Some(&self.root),
+                        entries,
+                        changes,
+                        at,
+                        self.walked.id,
+                    )
+                    .map_err(|e| src.err(e))?
             {
                 crate::timing::count("key-from-memory", 1);
                 crate::timing::count("key-entries-read", n.read as u64);
                 crate::timing::count("key-dirs", n.dirs as u64);
                 let digest = tree.digest.clone();
-                self.trees.lock().unwrap_or_else(|e| e.into_inner()).insert(key, tree);
-                self.made.lock().unwrap_or_else(|e| e.into_inner()).insert(key, digest.clone());
+                self.trees
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, tree);
+                self.made
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, digest.clone());
                 return Ok(digest);
             }
         }
@@ -231,7 +306,18 @@ impl ContextView {
             let _t = crate::timing::span("index-load");
             index.sums(&key)
         };
-        let digest = match walksum::KeyTree::build(self.root.path(), Some(&self.root), entries, &sel, &opts, &kept, at, self.walked.id).map_err(|e| src.err(e))? {
+        let digest = match walksum::KeyTree::build(
+            self.root.path(),
+            Some(&self.root),
+            entries,
+            &sel,
+            &opts,
+            &kept,
+            at,
+            self.walked.id,
+        )
+        .map_err(|e| src.err(e))?
+        {
             Some((tree, n)) => {
                 crate::timing::count("key-entries-read", n.read as u64);
                 crate::timing::count("key-entries-kept", n.reused as u64);
@@ -244,14 +330,20 @@ impl ContextView {
                     let _ = index.save_sums(&key, &keep);
                 }
                 let digest = tree.digest.clone();
-                self.trees.lock().unwrap_or_else(|e| e.into_inner()).insert(key, tree);
+                self.trees
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, tree);
                 digest
             }
             None => checksum(&src, a, None)?,
         };
         let _t = crate::timing::span("index-save");
         let _ = index.save_stamp(&key, self.stamp(), &digest);
-        self.made.lock().unwrap_or_else(|e| e.into_inner()).insert(key, digest.clone());
+        self.made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, digest.clone());
         Ok(digest)
     }
 
@@ -260,7 +352,12 @@ impl ContextView {
     /// takes it by path without reading it.
     pub fn copy_hashes(&self, a: &copy::CopyAction) -> HashCache {
         let hashes = HashCache::new();
-        if let Some(tree) = self.trees.lock().unwrap_or_else(|e| e.into_inner()).get(&self.copy_key(a)) {
+        if let Some(tree) = self
+            .trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.copy_key(a))
+        {
             let root = self.root.path().to_string_lossy();
             for (p, k, d, sha) in tree.files(&root) {
                 hashes.vouch(p, k, d, sha);
@@ -279,14 +376,23 @@ impl ContextView {
         let root = format!("{}/", self.root.path().to_string_lossy());
         let held = hashes.held();
         crate::timing::count("copy-rechecked", held.len() as u64);
-        Some(held.iter().all(|(p, _, d)| p.strip_prefix(&root).and_then(|rel| tree.file(rel.as_bytes())).is_some_and(|(_, w, _)| &w == d)))
+        Some(held.iter().all(|(p, _, d)| {
+            p.strip_prefix(&root)
+                .and_then(|rel| tree.file(rel.as_bytes()))
+                .is_some_and(|(_, w, _)| &w == d)
+        }))
     }
 
     /// The hash cache for a copy of `paths` only (relative, in the
     /// context): those files vouched for at the stat the key read them.
     pub fn copy_hashes_for(&self, a: &copy::CopyAction, paths: &[Vec<u8>]) -> HashCache {
         let hashes = HashCache::new();
-        if let Some(tree) = self.trees.lock().unwrap_or_else(|e| e.into_inner()).get(&self.copy_key(a)) {
+        if let Some(tree) = self
+            .trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.copy_key(a))
+        {
             let root = self.root.path().to_string_lossy();
             for p in paths {
                 if let Some((k, d, sha)) = tree.file(p) {
@@ -311,10 +417,24 @@ impl ContextView {
         }
         let read = tree.read_since(from)?;
         let inside = |p: &&Vec<u8>| context::within(p, target) && p.as_slice() != target;
-        let mut place: Vec<Vec<u8>> = self.changes.changed.iter().chain(&self.changes.added).chain(read).filter(inside).cloned().collect();
+        let mut place: Vec<Vec<u8>> = self
+            .changes
+            .changed
+            .iter()
+            .chain(&self.changes.added)
+            .chain(read)
+            .filter(inside)
+            .cloned()
+            .collect();
         place.sort_by(|x, y| context::walk_cmp(x, y));
         place.dedup();
-        let removed = self.changes.removed.iter().filter(inside).cloned().collect();
+        let removed = self
+            .changes
+            .removed
+            .iter()
+            .filter(inside)
+            .cloned()
+            .collect();
         Some((target.to_vec(), place, removed))
     }
 
@@ -327,7 +447,12 @@ impl ContextView {
         use std::os::unix::ffi::OsStrExt as _;
         let base = self.filter();
         let mut want: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let target = self.trees.lock().unwrap_or_else(|e| e.into_inner()).get(&self.copy_key(a)).map(|t| t.target().0.to_vec());
+        let target = self
+            .trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.copy_key(a))
+            .map(|t| t.target().0.to_vec());
         for p in target.iter().chain(paths) {
             let mut q = p.as_slice();
             want.insert(q.to_vec());
@@ -347,7 +472,8 @@ impl ContextView {
     /// The name of the placement a copy of `a` onto the stage whose key
     /// is `stage` keeps for the next build (`Placed`).
     pub fn placed_key(&self, a: &copy::CopyAction, stage: &str, link: bool) -> CopyKey {
-        self.copy_key(a).derive(format!("placed|{stage}|{link}|{a:?}").as_bytes())
+        self.copy_key(a)
+            .derive(format!("placed|{stage}|{link}|{a:?}").as_bytes())
     }
 
     /// The walk this view was made from (`context::Walked::id`).
@@ -361,7 +487,12 @@ impl ContextView {
     /// below that place: then a later copy of the same source can be made
     /// from this layer and the entries that changed. One pass over the
     /// layer, made by a whole copy only.
-    pub fn placed_dest(&self, a: &copy::CopyAction, layer: &CopyLayer, lower_root: &Path) -> Option<String> {
+    pub fn placed_dest(
+        &self,
+        a: &copy::CopyAction,
+        layer: &CopyLayer,
+        lower_root: &Path,
+    ) -> Option<String> {
         let trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
         let (target, dir) = trees.get(&self.copy_key(a))?.target();
         let dest = clean_parts(&a.dest).join("/");
@@ -376,9 +507,14 @@ impl ContextView {
         }
         let prefix = format!("{dest}/");
         let mut under = layer.entries.iter().filter(|e| e.path.starts_with(&prefix));
-        for e in self.walked.entries[context::subtree(&self.walked.entries, |e| &e.path, target)].iter().filter(|e| e.path != target) {
+        for e in self.walked.entries[context::subtree(&self.walked.entries, |e| &e.path, target)]
+            .iter()
+            .filter(|e| e.path != target)
+        {
             let l = under.next()?;
-            if l.path.as_bytes() != map_path(&dest, target, &e.path).as_bytes() || matches!(l.kind, CopyKind::Hardlink { .. }) {
+            if l.path.as_bytes() != map_path(&dest, target, &e.path).as_bytes()
+                || matches!(l.kind, CopyKind::Hardlink { .. })
+            {
                 return None;
             }
         }
@@ -405,7 +541,11 @@ pub(super) struct Placed {
 /// The layer path of the source entry `src` (relative to the context) of
 /// a copy of the folder `target` into `dest`.
 pub(super) fn map_path(dest: &str, target: &[u8], src: &[u8]) -> String {
-    let rest = if target.is_empty() { src } else { src.get(target.len() + 1..).unwrap_or_default() };
+    let rest = if target.is_empty() {
+        src
+    } else {
+        src.get(target.len() + 1..).unwrap_or_default()
+    };
     format!("{dest}/{}", String::from_utf8_lossy(rest))
 }
 
@@ -413,19 +553,28 @@ pub(super) fn map_path(dest: &str, target: &[u8], src: &[u8]) -> String {
 /// changed paths placed) in place and `removed` (layer paths) taken out,
 /// in tar order; and the runs of entries carried over unchanged, by their
 /// index in the kept layer. The kept entries are moved, not copied.
-pub(super) fn merge(prev: Vec<CopyEntry>, patch: Vec<CopyEntry>, removed: &[String]) -> (Vec<CopyEntry>, Vec<crate::splice::Run>) {
+pub(super) fn merge(
+    prev: Vec<CopyEntry>,
+    patch: Vec<CopyEntry>,
+    removed: &[String],
+) -> (Vec<CopyEntry>, Vec<crate::splice::Run>) {
     use std::cmp::Ordering;
     let cmp = |a: &str, b: &str| context::walk_cmp(a.as_bytes(), b.as_bytes());
     let gone = |p: &str| removed.binary_search_by(|r| cmp(r, p)).is_ok();
     let mut out = Vec::with_capacity(prev.len() + patch.len());
     let mut runs: Vec<crate::splice::Run> = Vec::new();
-    let keep = |out: &mut Vec<CopyEntry>, runs: &mut Vec<crate::splice::Run>, j: usize, e: CopyEntry| {
-        match runs.last_mut() {
-            Some(r) if r.new + r.len == out.len() && r.prev + r.len == j => r.len += 1,
-            _ => runs.push(crate::splice::Run { new: out.len(), prev: j, len: 1 }),
-        }
-        out.push(e);
-    };
+    let keep =
+        |out: &mut Vec<CopyEntry>, runs: &mut Vec<crate::splice::Run>, j: usize, e: CopyEntry| {
+            match runs.last_mut() {
+                Some(r) if r.new + r.len == out.len() && r.prev + r.len == j => r.len += 1,
+                _ => runs.push(crate::splice::Run {
+                    new: out.len(),
+                    prev: j,
+                    len: 1,
+                }),
+            }
+            out.push(e);
+        };
     let mut patch = patch.into_iter().peekable();
     for (j, e) in prev.into_iter().enumerate() {
         while let Some(p) = patch.next_if(|p| cmp(&p.path, &e.path) == Ordering::Less) {
@@ -446,7 +595,16 @@ impl ContextView {
     /// The name of `a`'s source in the per-COPY index.
     pub fn copy_key(&self, a: &copy::CopyAction) -> CopyKey {
         let (sel, opts) = copy::checksum_selector(a);
-        CopyKey::new(self.root.path(), self.root_id.0, self.root_id.1, &sel, &opts, &self.ignore_bytes, &self.follow)
+        CopyKey::new(
+            self.root.path(),
+            self.root_id.0,
+            self.root_id.1,
+            self.root.caller(),
+            &sel,
+            &opts,
+            &self.ignore_bytes,
+            &self.follow,
+        )
     }
 
     /// The bytes of the files the walk saw, as a client would send them.
@@ -466,18 +624,26 @@ impl ContextView {
     /// as the caller first: what the mount shows the caller's own client
     /// would have had to read and send, so a folder or file the caller may
     /// not read fails the build here, as a copy of it would.
-    pub fn host_path(&self, selector: &str) -> Result<Option<(PathBuf, crate::ports::BindHandle)>, Error> {
+    pub fn host_path(
+        &self,
+        selector: &str,
+    ) -> Result<Option<(PathBuf, crate::ports::BindHandle)>, Error> {
         if self.ignores {
             return Ok(None);
         }
-        let Some(rel) = resolve_in(&self.root, selector) else { return Ok(None) };
+        let Some(rel) = resolve_in(&self.root, selector) else {
+            return Ok(None);
+        };
         let st = match self.root.lstat(rel.as_bytes()) {
             Ok(st) => st,
             Err(_) => return Ok(None),
         };
         // The handle is opened first and checked through: what is checked
         // is what is mounted.
-        let handle = self.root.open_handle(rel.as_bytes()).map_err(|e| sender("open", rel.as_bytes(), &e))?;
+        let handle = self
+            .root
+            .open_handle(rel.as_bytes())
+            .map_err(|e| sender("open", rel.as_bytes(), &e))?;
         #[allow(clippy::unnecessary_cast)]
         if (st.st_mode as u32) & 0o170000 == 0o040000 {
             let below = self.root.below(handle.try_clone()?, rel.as_bytes());
@@ -485,10 +651,13 @@ impl ContextView {
         } else {
             readable(&self.root, &rel, "")?;
         }
-        let path = if rel.is_empty() { self.root.path().to_path_buf() } else { self.root.path().join(&rel) };
+        let path = if rel.is_empty() {
+            self.root.path().to_path_buf()
+        } else {
+            self.root.path().join(&rel)
+        };
         Ok(Some((path, crate::ports::BindHandle(Arc::new(handle)))))
     }
-
 
     /// The owner of what a bind of `selector` shows in place (see
     /// [`ContextView::host_path`]), or None where the bind is the filtered
@@ -516,14 +685,19 @@ impl ContextView {
     pub fn filter(&self) -> Box<copy::SourceFilter> {
         use std::os::unix::ffi::OsStrExt as _;
         let entries = Arc::clone(&self.walked.entries);
-        let visible = move |b: &[u8]| entries.binary_search_by(|e| context::walk_cmp(&e.path, b)).is_ok();
+        let visible = move |b: &[u8]| {
+            entries
+                .binary_search_by(|e| context::walk_cmp(&e.path, b))
+                .is_ok()
+        };
         let root = self.root.clone();
         Box::new(move |rel: &Path, _is_dir: bool| {
             let b = rel.as_os_str().as_bytes();
             if b.is_empty() || b == b"." || visible(b) {
                 return true;
             }
-            resolve_in(&root, &String::from_utf8_lossy(b)).is_some_and(|r| r.is_empty() || visible(r.as_bytes()))
+            resolve_in(&root, &String::from_utf8_lossy(b))
+                .is_some_and(|r| r.is_empty() || visible(r.as_bytes()))
         })
     }
 }
@@ -541,7 +715,9 @@ fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>
     let mut d = Vec::new();
     f.take(MAX_IGNORE_FILE + 1).read_to_end(&mut d)?;
     if d.len() as u64 > MAX_IGNORE_FILE {
-        return Err(std::io::Error::other(format!("exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes")));
+        return Err(std::io::Error::other(format!(
+            "exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"
+        )));
     }
     Ok(d)
 }
@@ -550,15 +726,30 @@ fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>
 /// the caller, for the converter's CopyIgnoredFile check. A file that
 /// cannot be read or parsed gives none here; the copy that reads the
 /// context reports it.
-pub(super) fn dockerignore_patterns(path: &Path, dockerfile_name: &str, caller: Option<context::Caller>, refused: &[PathBuf]) -> Vec<String> {
-    let Ok(root) = context::Root::open(path, caller, refused) else { return Vec::new() };
+pub(super) fn dockerignore_patterns(
+    path: &Path,
+    dockerfile_name: &str,
+    caller: Option<context::Caller>,
+    refused: &[PathBuf],
+) -> Vec<String> {
+    let Ok(root) = context::Root::open(path, caller, refused) else {
+        return Vec::new();
+    };
     let read = |name: &str| read_ignore_file(&root, name);
     let data = match read(&format!("{dockerfile_name}.dockerignore")) {
         Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => read(".dockerignore").unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            read(".dockerignore").unwrap_or_default()
+        }
         Err(_) => Vec::new(),
     };
-    context::read_all(&data).map(|p| p.into_iter().map(|p| String::from_utf8_lossy(&p).into_owned()).collect()).unwrap_or_default()
+    context::read_all(&data)
+        .map(|p| {
+            p.into_iter()
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// BuildKit's limit on a `.dockerignore` (GHSA-mgqf-486f-49vp).
@@ -567,13 +758,23 @@ const MAX_IGNORE_FILE: u64 = 16 << 20;
 /// The error for a `.dockerignore` (or `<Dockerfile>.dockerignore`) over
 /// BuildKit's limit, as its readfile.go words it. Looked at as the caller;
 /// a file that cannot be looked at is reported when it is read.
-pub(super) fn dockerignore_too_big(path: &Path, dockerfile_name: &str, caller: Option<context::Caller>, refused: &[PathBuf]) -> Option<String> {
+pub(super) fn dockerignore_too_big(
+    path: &Path,
+    dockerfile_name: &str,
+    caller: Option<context::Caller>,
+    refused: &[PathBuf],
+) -> Option<String> {
     let root = context::Root::open(path, caller, refused).ok()?;
     let own = format!("{dockerfile_name}.dockerignore");
-    let name = if root.lstat(own.as_bytes()).is_ok() { own } else { ".dockerignore".to_owned() };
+    let name = if root.lstat(own.as_bytes()).is_ok() {
+        own
+    } else {
+        ".dockerignore".to_owned()
+    };
     #[allow(clippy::unnecessary_cast)]
     let len = root.lstat(name.as_bytes()).ok()?.st_size as u64;
-    (len > MAX_IGNORE_FILE).then(|| format!("{name} exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"))
+    (len > MAX_IGNORE_FILE)
+        .then(|| format!("{name} exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"))
 }
 
 /// Every entry at and under `rel` read as the caller would read it to
@@ -593,11 +794,21 @@ fn readable(root: &context::Root, rel: &str, shown: &str) -> Result<(), Error> {
     // a name in a folder and whether it is a folder
     type Child = (Vec<u8>, bool);
     let read = |rel: &str| -> Result<Option<Vec<Child>>, Error> {
-        let st = root.lstat(rel.as_bytes()).map_err(|e| fail("lstat", rel, e))?;
+        let st = root
+            .lstat(rel.as_bytes())
+            .map_err(|e| fail("lstat", rel, e))?;
         #[allow(clippy::unnecessary_cast)]
         match (st.st_mode as u32) & 0o170000 {
-            0o040000 => return Ok(Some(root.read_dir(rel.as_bytes()).map_err(|e| fail("open", rel, e))?)),
-            0o100000 => drop(root.open_file(Path::new(rel)).map_err(|e| fail("open", rel, e))?),
+            0o040000 => {
+                return Ok(Some(
+                    root.read_dir(rel.as_bytes())
+                        .map_err(|e| fail("open", rel, e))?,
+                ));
+            }
+            0o100000 => drop(
+                root.open_file(Path::new(rel))
+                    .map_err(|e| fail("open", rel, e))?,
+            ),
             _ => {}
         }
         Ok(None)
@@ -612,7 +823,11 @@ fn readable(root: &context::Root, rel: &str, shown: &str) -> Result<(), Error> {
             continue;
         };
         let name = String::from_utf8_lossy(&name);
-        let child = if dir.is_empty() { name.into_owned() } else { format!("{dir}/{name}") };
+        let child = if dir.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{dir}/{name}")
+        };
         if let Some(names) = read(&child)? {
             stack.push((child, names.into_iter()));
         }
@@ -624,9 +839,16 @@ fn readable(root: &context::Root, rel: &str, shown: &str) -> Result<(), Error> {
 /// the client that sends it: `error from sender: open d: permission denied`.
 fn sender(op: &str, rel: &[u8], e: &std::io::Error) -> Error {
     if e.raw_os_error() == Some(libc::ENAMETOOLONG) {
-        return as_is(format!("error from sender: {}", crate::context::name_too_long(rel)));
+        return as_is(format!(
+            "error from sender: {}",
+            crate::context::name_too_long(rel)
+        ));
     }
-    as_is(format!("error from sender: {op} {}: {}", String::from_utf8_lossy(rel), go_errno(e)))
+    as_is(format!(
+        "error from sender: {op} {}: {}",
+        String::from_utf8_lossy(rel),
+        go_errno(e)
+    ))
 }
 
 /// An error printed exactly as given, with no prefix of its own.
@@ -704,7 +926,10 @@ pub(super) fn chown_opt(s: &str) -> Option<ChownOpt> {
         Some("") => Some(UserOpt::ById(0)),
         g => g.and_then(one),
     };
-    Some(ChownOpt { user: one(u), group })
+    Some(ChownOpt {
+        user: one(u),
+        group,
+    })
 }
 
 /// A `--chown` that names a user or group rather than giving its id.
@@ -713,7 +938,11 @@ pub(super) fn by_name(c: &ChownOpt) -> bool {
 }
 
 /// The content digest of what an action selects.
-pub(super) fn checksum(src: &Source<'_>, a: &copy::CopyAction, hashes: Option<&HashCache>) -> Result<String, Error> {
+pub(super) fn checksum(
+    src: &Source<'_>,
+    a: &copy::CopyAction,
+    hashes: Option<&HashCache>,
+) -> Result<String, Error> {
     let (sel, opts) = copy::checksum_selector(a);
     let plan = match src.ctx {
         Some(c) => copy::plan_checksum_in(c, &sel, &opts, src.filter),
@@ -723,7 +952,13 @@ pub(super) fn checksum(src: &Source<'_>, a: &copy::CopyAction, hashes: Option<&H
 }
 
 /// Copies what an action selects from `src` into `dest`.
-pub(super) fn copy_from(src: &Source<'_>, dest: &Path, a: &copy::CopyAction, user: Option<User>, hashes: &HashCache) -> Result<(), Error> {
+pub(super) fn copy_from(
+    src: &Source<'_>,
+    dest: &Path,
+    a: &copy::CopyAction,
+    user: Option<User>,
+    hashes: &HashCache,
+) -> Result<(), Error> {
     match src.ctx {
         Some(c) => copy::copy_in_context(c, dest, a, user, Some(hashes), src.filter),
         None => copy::copy_filtered(src.root, dest, a, user, Some(hashes), src.filter),
@@ -745,7 +980,10 @@ impl Source<'_> {
         // one that went away under the build) reads as the client's own.
         if let Some((op, path, errno)) = e.path_error() {
             let root = c.path().to_string_lossy();
-            let rel = path.strip_prefix(root.as_ref()).unwrap_or(path).trim_start_matches('/');
+            let rel = path
+                .strip_prefix(root.as_ref())
+                .unwrap_or(path)
+                .trim_start_matches('/');
             return as_is(format!("error from sender: {op} {rel}: {errno}"));
         }
         match copy_err(e) {
@@ -777,7 +1015,10 @@ pub(super) fn fresh_root_time(a: &copy::CopyAction, scratch: &Path, now: i64) ->
     }
     let dest = at(scratch, a.dest.trim_start_matches('/'));
     if sys::stat(&dest).is_ok_and(|st| st.is_dir()) {
-        let t = libc::timespec { tv_sec: now.max(0) as _, tv_nsec: 0 };
+        let t = libc::timespec {
+            tv_sec: now.max(0) as _,
+            tv_nsec: 0,
+        };
         sys::utimes(&dest, t, t).map_err(|e| errno_err("utimes", &dest, e))?;
     }
     Ok(())
@@ -788,11 +1029,18 @@ pub(super) fn fresh_root_time(a: &copy::CopyAction, scratch: &Path, now: i64) ->
 fn at(root: &Path, rel: &str) -> String {
     let r = root.to_string_lossy();
     let rel = rel.trim_matches('/');
-    if rel.is_empty() { r.into_owned() } else { format!("{r}/{rel}") }
+    if rel.is_empty() {
+        r.into_owned()
+    } else {
+        format!("{r}/{rel}")
+    }
 }
 
 fn errno_err(op: &str, p: &str, e: i32) -> Error {
-    Error::Io(std::io::Error::new(std::io::Error::from_raw_os_error(e).kind(), format!("{op} {p}: {}", std::io::Error::from_raw_os_error(e))))
+    Error::Io(std::io::Error::new(
+        std::io::Error::from_raw_os_error(e).kind(),
+        format!("{op} {p}: {}", std::io::Error::from_raw_os_error(e)),
+    ))
 }
 
 /// Makes the missing folders of `rel` inside `root`, 0755 and root's.
@@ -822,7 +1070,12 @@ pub(super) fn prepare(dir: &Path, actions: &[plan::FileAction]) -> Result<(), Er
                 sys::create(&p, 0o644, false)?.write_all(data)?;
                 sys::chmod(&p, *mode & 0o7777).map_err(|e| errno_err("chmod", &p, e))?;
             }
-            plan::FileAction::Mkdir { path, mode, uid, gid } => {
+            plan::FileAction::Mkdir {
+                path,
+                mode,
+                uid,
+                gid,
+            } => {
                 mkdir_parents(dir, path)?;
                 let p = at(dir, path);
                 sys::chmod(&p, *mode & 0o7777).map_err(|e| errno_err("chmod", &p, e))?;
@@ -842,25 +1095,48 @@ pub(super) fn prepare(dir: &Path, actions: &[plan::FileAction]) -> Result<(), Er
 /// against its sha256. Returns the header as sent, for the step's key.
 /// The body goes straight to the file, within the build's download
 /// bounds (`fetch::Limits::download`, `download_time`) and its cancel.
-pub(super) fn download(dir: &Path, filename: &str, url: &str, checksum: &str, source: &dyn ImageSource, limits: &crate::fetch::Limits, cancel: &crate::ports::Cancel) -> Result<Option<String>, Error> {
+pub(super) fn download(
+    dir: &Path,
+    filename: &str,
+    url: &str,
+    checksum: &str,
+    source: &dyn ImageSource,
+    limits: &crate::fetch::Limits,
+    cancel: &crate::ports::Cancel,
+) -> Result<Option<String>, Error> {
     let p = at(dir, &safe_file_name(filename));
     let file = sys::create(&p, 0o600, false)?;
-    let mut out = Hashing { inner: file, sha: Sha256::new() };
-    let reply = crate::fetch::fetch_bounded(source, url, &mut out, limits, cancel).map_err(|e| match e {
-        Error::Unsupported(m) => Error::Unsupported(m),
-        e => as_is(e.to_string()),
-    })?;
+    let mut out = Hashing {
+        inner: file,
+        sha: Sha256::new(),
+    };
+    let reply = crate::fetch::fetch_bounded(source, url, &mut out, limits, cancel).map_err(
+        |e| match e {
+            Error::Unsupported(m) => Error::Unsupported(m),
+            e => as_is(e.to_string()),
+        },
+    )?;
     if !(200..400).contains(&reply.status) {
         return Err(as_is(format!("invalid response status {}", reply.status)));
     }
     out.inner.flush()?;
     let got = Digest::from_hash(&out.sha.finalize());
     if !checksum.is_empty() && got.as_str() != checksum {
-        return Err(as_is(format!("digest mismatch for {}: {got} (expected: {checksum})", redact(url))));
+        return Err(as_is(format!(
+            "digest mismatch for {}: {got} (expected: {checksum})",
+            redact(url)
+        )));
     }
     sys::chmod(&p, 0o600).map_err(|e| errno_err("chmod", &p, e))?;
-    let secs = reply.last_modified.as_deref().and_then(http_time).unwrap_or(0);
-    let t = libc::timespec { tv_sec: secs as _, tv_nsec: 0 };
+    let secs = reply
+        .last_modified
+        .as_deref()
+        .and_then(http_time)
+        .unwrap_or(0);
+    let t = libc::timespec {
+        tv_sec: secs as _,
+        tv_nsec: 0,
+    };
     sys::lutimes(&p, t, t).map_err(|e| errno_err("utimes", &p, e))?;
     Ok(reply.last_modified)
 }
@@ -888,8 +1164,19 @@ pub(super) fn safe_file_name(s: &str) -> String {
     let t = s.trim();
     let base = t.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     // filepath.Base of "" or all slashes
-    let name = if t.is_empty() { "." } else if base.is_empty() { "/" } else { base };
-    if name.is_empty() || name == "." || name == ".." || name == "/" || name.chars().any(|c| c == '\0' || c.is_control()) {
+    let name = if t.is_empty() {
+        "."
+    } else if base.is_empty() {
+        "/"
+    } else {
+        base
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name == "/"
+        || name.chars().any(|c| c == '\0' || c.is_control())
+    {
         return "download".into();
     }
     name.to_owned()
@@ -897,7 +1184,9 @@ pub(super) fn safe_file_name(s: &str) -> String {
 
 /// `urlutil.RedactCredentials`: a password in the URL shown as `xxxxx`.
 pub(crate) fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..end].rsplit_once('@') {
         Some((user, host)) => {
@@ -915,7 +1204,9 @@ pub(crate) fn redact(url: &str) -> String {
 /// 850 (`Monday, 02-Jan-06 15:04:05 GMT`) or ANSI C (`Mon Jan  2 15:04:05
 /// 2006`), as seconds since the epoch.
 pub fn http_time(s: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let month = |m: &str| MONTHS.iter().position(|x| *x == m).map(|i| i as u32 + 1);
     let clock = |t: &str| -> Option<(u32, u32, u32)> {
         let mut it = t.split(':');
@@ -928,7 +1219,12 @@ pub fn http_time(s: &str) -> Option<i64> {
     let parts: Vec<&str> = s.split(' ').collect();
     let (y, mo, d, hms) = match parts.as_slice() {
         // RFC 1123
-        [wd, d, mo, y, t, "GMT"] if wd.ends_with(',') && d.len() == 2 && y.len() == 4 => (y.parse::<i64>().ok()?, month(mo)?, d.parse::<u32>().ok()?, clock(t)?),
+        [wd, d, mo, y, t, "GMT"] if wd.ends_with(',') && d.len() == 2 && y.len() == 4 => (
+            y.parse::<i64>().ok()?,
+            month(mo)?,
+            d.parse::<u32>().ok()?,
+            clock(t)?,
+        ),
         // RFC 850
         [wd, date, t, "GMT"] if wd.ends_with(',') => {
             let mut it = date.split('-');
@@ -938,19 +1234,49 @@ pub fn http_time(s: &str) -> Option<i64> {
             }
             let y: i64 = y.parse().ok()?;
             // Go's two-digit years: 69..99 are 19xx, else 20xx
-            (if y >= 69 { 1900 + y } else { 2000 + y }, month(mo)?, d.parse().ok()?, clock(t)?)
+            (
+                if y >= 69 { 1900 + y } else { 2000 + y },
+                month(mo)?,
+                d.parse().ok()?,
+                clock(t)?,
+            )
         }
         // ANSI C, with a space-padded day
-        [_, mo, "", d, t, y] if d.len() == 1 => (y.parse().ok()?, month(mo)?, d.parse().ok()?, clock(t)?),
-        [_, mo, d, t, y] if d.len() == 2 => (y.parse().ok()?, month(mo)?, d.parse().ok()?, clock(t)?),
+        [_, mo, "", d, t, y] if d.len() == 1 => {
+            (y.parse().ok()?, month(mo)?, d.parse().ok()?, clock(t)?)
+        }
+        [_, mo, d, t, y] if d.len() == 2 => {
+            (y.parse().ok()?, month(mo)?, d.parse().ok()?, clock(t)?)
+        }
         _ => return None,
     };
-    let days_in = [31, if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in = [
+        31,
+        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+            29
+        } else {
+            28
+        },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if d == 0 || d > days_in[mo as usize - 1] || hms.0 > 23 || hms.1 > 59 || hms.2 > 59 {
         return None;
     }
     // days from the civil date (Howard Hinnant's algorithm)
-    let (yy, m) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let (yy, m) = if mo <= 2 {
+        (y - 1, mo + 9)
+    } else {
+        (y, mo - 3)
+    };
     let era = yy.div_euclid(400);
     let yoe = yy - era * 400;
     let doy = (153 * m as i64 + 2) / 5 + d as i64 - 1;
@@ -999,13 +1325,19 @@ impl Lower {
         let mut made = Vec::new();
         while !parts.is_empty() {
             let part = parts.remove(0);
-            let rel = if done.is_empty() { part.clone() } else { format!("{}/{part}", done.join("/")) };
+            let rel = if done.is_empty() {
+                part.clone()
+            } else {
+                format!("{}/{part}", done.join("/"))
+            };
             let below = at(root, &rel);
             match sys::lstat(&below) {
                 Ok(md) if md.is_symlink() => {
                     links += 1;
                     if links > 40 {
-                        return Err(Error::Refused(format!("{dest}: too many levels of symbolic links")));
+                        return Err(Error::Refused(format!(
+                            "{dest}: too many levels of symbolic links"
+                        )));
                     }
                     let t = sys::readlink(&below).map_err(|e| errno_err("readlink", &below, e))?;
                     let p = at(scratch, &rel);
@@ -1014,7 +1346,10 @@ impl Lower {
                         // Making the link is not a change to its folder.
                         if let Some(&(_, _, _, mtime)) = self.dirs.get(&done.join("/")) {
                             let d = at(scratch, &done.join("/"));
-                            let t = libc::timespec { tv_sec: mtime as _, tv_nsec: 0 };
+                            let t = libc::timespec {
+                                tv_sec: mtime as _,
+                                tv_nsec: 0,
+                            };
                             sys::utimes(&d, t, t).map_err(|e| errno_err("utimes", &d, e))?;
                         }
                     }
@@ -1022,7 +1357,11 @@ impl Lower {
                     // Resolved as the kernel would inside the root: absolute
                     // from the root, relative from the link's folder, `..`
                     // stopping at the root.
-                    let base = if t.starts_with('/') { String::new() } else { done.join("/") };
+                    let base = if t.starts_with('/') {
+                        String::new()
+                    } else {
+                        done.join("/")
+                    };
                     let mut next = clean_parts(&format!("{base}/{t}"));
                     next.extend(parts);
                     parts = next;
@@ -1036,11 +1375,16 @@ impl Lower {
                     if sys::stat(&p).is_err() {
                         mkdir_parents(scratch, &rel)?;
                         sys::chmod(&p, md.perm()).map_err(|e| errno_err("chmod", &p, e))?;
-                        sys::lchown(&p, md.uid(), md.gid()).map_err(|e| errno_err("lchown", &p, e))?;
-                        sys::lutimes(&p, md.atime(), md.mtime()).map_err(|e| errno_err("utimes", &p, e))?;
+                        sys::lchown(&p, md.uid(), md.gid())
+                            .map_err(|e| errno_err("lchown", &p, e))?;
+                        sys::lutimes(&p, md.atime(), md.mtime())
+                            .map_err(|e| errno_err("utimes", &p, e))?;
                         made.push((p, md.atime(), md.mtime()));
                     }
-                    self.dirs.insert(rel.clone(), (md.perm(), md.uid(), md.gid(), md.mtime().tv_sec));
+                    self.dirs.insert(
+                        rel.clone(),
+                        (md.perm(), md.uid(), md.gid(), md.mtime().tv_sec),
+                    );
                     done.push(part);
                 }
                 _ => break,
@@ -1066,14 +1410,20 @@ impl Lower {
         let mut stack = vec![start];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
-            let Ok(names) = sys::read_dir(&at(root, &dir)) else { continue };
+            let Ok(names) = sys::read_dir(&at(root, &dir)) else {
+                continue;
+            };
             for name in names {
                 seen += 1;
                 // A huge tree is not walked whole; copies into it are rare.
                 if seen > 200_000 {
                     return Ok(());
                 }
-                let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+                let rel = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
                 match sys::lstat(&at(root, &rel)) {
                     Ok(t) if t.is_symlink() => links.push(rel),
                     Ok(t) if t.is_dir() => stack.push(rel),
@@ -1104,7 +1454,11 @@ pub(super) fn resolve_in(root: &context::Root, rel: &str) -> Option<String> {
     let mut links = 0;
     while !parts.is_empty() {
         let part = parts.remove(0);
-        let here = if done.is_empty() { part.clone() } else { format!("{}/{part}", done.join("/")) };
+        let here = if done.is_empty() {
+            part.clone()
+        } else {
+            format!("{}/{part}", done.join("/"))
+        };
         match root.readlink(here.as_bytes()) {
             Ok(t) => {
                 links += 1;
@@ -1112,7 +1466,11 @@ pub(super) fn resolve_in(root: &context::Root, rel: &str) -> Option<String> {
                     return None;
                 }
                 let t = String::from_utf8_lossy(&t).into_owned();
-                let base = if t.starts_with('/') { String::new() } else { done.join("/") };
+                let base = if t.starts_with('/') {
+                    String::new()
+                } else {
+                    done.join("/")
+                };
                 let mut next = clean_parts(&format!("{base}/{t}"));
                 next.extend(parts);
                 parts = next;
@@ -1149,13 +1507,18 @@ pub(super) fn conflicts(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> 
         if e.path.is_empty() || lower.dirs.contains_key(&e.path) {
             continue;
         }
-        let Ok(below) = sys::lstat(&at(lower_root, &e.path)) else { continue };
+        let Ok(below) = sys::lstat(&at(lower_root, &e.path)) else {
+            continue;
+        };
         let is_dir = matches!(e.kind, TreeKind::Dir);
         if is_dir && !below.is_dir() && !below.is_symlink() {
             return Err(as_is(format!("cannot copy to non-directory: /{}", e.path)));
         }
         if !is_dir && below.is_dir() {
-            return Err(as_is(format!("cannot replace to directory /{} with file", e.path)));
+            return Err(as_is(format!(
+                "cannot replace to directory /{} with file",
+                e.path
+            )));
         }
     }
     Ok(())
@@ -1164,7 +1527,11 @@ pub(super) fn conflicts(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> 
 /// The tree's entries as a layer, parents before children, in byte order.
 /// Each file's sha256 is the one its copy read gave (a context file) or
 /// is read from the tree's own body once.
-pub(super) fn layer_of(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> Result<CopyLayer, Error> {
+pub(super) fn layer_of(
+    scratch: &Scratch,
+    lower: &Lower,
+    lower_root: &Path,
+) -> Result<CopyLayer, Error> {
     let tree = &scratch.0;
     let mut entries = Vec::new();
     let mut placed = 0u64;
@@ -1176,23 +1543,55 @@ pub(super) fn layer_of(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> R
         let kind = match &e.kind {
             TreeKind::Dir => CopyKind::Dir,
             TreeKind::Symlink { target } if lower.unchanged_link(&e.path, target) => continue,
-            TreeKind::Symlink { target } => CopyKind::Symlink { target: target.clone() },
-            TreeKind::Hardlink { target } => CopyKind::Hardlink { target: target.clone() },
+            TreeKind::Symlink { target } => CopyKind::Symlink {
+                target: target.clone(),
+            },
+            TreeKind::Hardlink { target } => CopyKind::Hardlink {
+                target: target.clone(),
+            },
             TreeKind::File(b) => match b.as_inline() {
                 Some(bytes) => CopyKind::File(Content::Inline(bytes.to_vec())),
-                None => {
-                    let (path, sha) = tree.body_file(b)?;
-                    CopyKind::File(Content::Context { path, sha256: Digest::from_hash(&sha) })
-                }
+                None => match b.in_context() {
+                    Some((root, rel, sha)) => CopyKind::File(Content::InContext {
+                        root: root.clone(),
+                        rel: rel.to_path_buf(),
+                        sha256: Digest::from_hash(&sha),
+                    }),
+                    None => {
+                        let (path, sha) = tree.body_file(b)?;
+                        CopyKind::File(Content::Context {
+                            path,
+                            sha256: Digest::from_hash(&sha),
+                        })
+                    }
+                },
             },
-            TreeKind::Char { major, minor } => CopyKind::Device { block: false, major: *major, minor: *minor },
-            TreeKind::Block { major, minor } => CopyKind::Device { block: true, major: *major, minor: *minor },
+            TreeKind::Char { major, minor } => CopyKind::Device {
+                block: false,
+                major: *major,
+                minor: *minor,
+            },
+            TreeKind::Block { major, minor } => CopyKind::Device {
+                block: true,
+                major: *major,
+                minor: *minor,
+            },
             TreeKind::Fifo => CopyKind::Fifo,
-            TreeKind::Socket => return Err(Error::Unsupported(format!("COPY of a socket ({})", e.path))),
+            TreeKind::Socket => {
+                return Err(Error::Unsupported(format!("COPY of a socket ({})", e.path)));
+            }
         };
         // All of them, as the port takes them; the layer writer keeps only
         // the capability.
-        entries.push(CopyEntry { path: e.path.clone(), mode: e.mode, uid: e.uid, gid: e.gid, mtime: i64::try_from(e.mtime.div_euclid(1_000_000_000)).unwrap_or(i64::MAX), kind, xattrs: e.xattrs.clone() });
+        entries.push(CopyEntry {
+            path: e.path.clone(),
+            mode: e.mode,
+            uid: e.uid,
+            gid: e.gid,
+            mtime: i64::try_from(e.mtime.div_euclid(1_000_000_000)).unwrap_or(i64::MAX),
+            kind,
+            xattrs: e.xattrs.clone(),
+        });
     }
     // What BuildKit's differ leaves out: an entry the same as the one below
     // (a file copied again over itself), and a folder from below whose
@@ -1202,11 +1601,17 @@ pub(super) fn layer_of(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> R
     for i in (0..entries.len()).rev() {
         let e = &entries[i];
         let below_path = at(lower_root, &e.path);
-        let Ok(below) = sys::lstat(&below_path) else { continue };
+        let Ok(below) = sys::lstat(&below_path) else {
+            continue;
+        };
         keep[i] = match &e.kind {
             CopyKind::Dir if below.is_dir() => {
                 let prefix = format!("{}/", e.path);
-                let holds = entries.iter().zip(&keep).skip(i + 1).any(|(c, k)| *k && c.path.starts_with(&prefix));
+                let holds = entries
+                    .iter()
+                    .zip(&keep)
+                    .skip(i + 1)
+                    .any(|(c, k)| *k && c.path.starts_with(&prefix));
                 holds || (e.mode, e.uid, e.gid) != (below.perm(), below.uid(), below.gid())
             }
             kind => !same_as_below(e, kind, &below, &below_path),
@@ -1220,7 +1625,9 @@ pub(super) fn layer_of(scratch: &Scratch, lower: &Lower, lower_root: &Path) -> R
 
 /// Same type, mode, owner, time and contents as the entry below.
 fn same_as_below(e: &CopyEntry, kind: &CopyKind, below: &sys::Stat, below_path: &str) -> bool {
-    if (e.mode, e.uid, e.gid, e.mtime) != (below.perm(), below.uid(), below.gid(), below.mtime().tv_sec) {
+    if (e.mode, e.uid, e.gid, e.mtime)
+        != (below.perm(), below.uid(), below.gid(), below.mtime().tv_sec)
+    {
         return false;
     }
     let read = |r: std::io::Result<Box<dyn std::io::Read + Send>>| -> Option<Vec<u8>> {
@@ -1229,21 +1636,41 @@ fn same_as_below(e: &CopyEntry, kind: &CopyKind, below: &sys::Stat, below_path: 
         Some(v)
     };
     match kind {
-        CopyKind::Symlink { target } => below.is_symlink() && sys::readlink(below_path).is_ok_and(|t| t == *target),
+        CopyKind::Symlink { target } => {
+            below.is_symlink() && sys::readlink(below_path).is_ok_and(|t| t == *target)
+        }
+        CopyKind::File(Content::InContext { root, rel, .. }) => {
+            let Ok(f) = root.open_file(rel) else {
+                return false;
+            };
+            below.is_reg()
+                && f.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == below.size() as u64)
+                && read(Ok(
+                    Box::new(f.take(below.size() as u64)) as Box<dyn std::io::Read + Send>
+                )) == read(sys::open_read(below_path).map(|(_, r)| r))
+        }
         CopyKind::File(Content::Context { path, .. }) => {
             // The context file by its real path, no link on the way, a
             // regular file of the same size only (never a fifo waited on).
-            let Ok(f) = context::open_real(path) else { return false };
+            let Ok(f) = context::open_real(path) else {
+                return false;
+            };
             below.is_reg()
-                && f.metadata().is_ok_and(|m| m.is_file() && m.len() == below.size() as u64)
-                && read(Ok(Box::new(f.take(below.size() as u64)) as Box<dyn std::io::Read + Send>)) == read(sys::open_read(below_path).map(|(_, r)| r))
+                && f.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == below.size() as u64)
+                && read(Ok(
+                    Box::new(f.take(below.size() as u64)) as Box<dyn std::io::Read + Send>
+                )) == read(sys::open_read(below_path).map(|(_, r)| r))
         }
         _ => false,
     }
 }
 
 fn now_ns() -> i64 {
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }
 
@@ -1255,9 +1682,12 @@ fn now_ns() -> i64 {
 /// [`context::SLOW_THREADS`] read at once.
 fn io_threads(walk: std::time::Duration, entries: usize) -> usize {
     let fast = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    if entries >= 64 && walk >= context::SLOW_ENTRY * u32::try_from(entries).unwrap_or(u32::MAX) { context::SLOW_THREADS } else { fast }
+    if entries >= 64 && walk >= context::SLOW_ENTRY * u32::try_from(entries).unwrap_or(u32::MAX) {
+        context::SLOW_THREADS
+    } else {
+        fast
+    }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1267,8 +1697,18 @@ mod tests {
     #[test]
     fn a_name_too_long_from_the_sender_is_said_short() {
         let rel = format!("{}f", "d/".repeat(3000));
-        let s = sender("lstat", rel.as_bytes(), &std::io::Error::from_raw_os_error(libc::ENAMETOOLONG)).to_string();
-        assert!(s.len() < 400 && s.contains("error from sender: the path is too deep: d/d/") && s.ends_with("file name too long"), "{s}");
+        let s = sender(
+            "lstat",
+            rel.as_bytes(),
+            &std::io::Error::from_raw_os_error(libc::ENAMETOOLONG),
+        )
+        .to_string();
+        assert!(
+            s.len() < 400
+                && s.contains("error from sender: the path is too deep: d/d/")
+                && s.ends_with("file name too long"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -1280,16 +1720,34 @@ mod tests {
         assert!(matches!(id("-1"), Some(UserOpt::ById(u32::MAX))));
         assert!(matches!(id("root"), Some(UserOpt::ById(0))));
         assert!(matches!(id("app"), Some(UserOpt::ByName(n)) if n == "app"));
-        assert!(matches!(chown_opt("1000:").and_then(|c| c.group), Some(UserOpt::ById(0))));
+        assert!(matches!(
+            chown_opt("1000:").and_then(|c| c.group),
+            Some(UserOpt::ById(0))
+        ));
     }
 
     #[test]
     fn http_times_as_go_parses_them() {
-        assert_eq!(http_time("Thu, 02 Jan 2020 03:04:05 GMT"), Some(1_577_934_245));
-        assert_eq!(http_time("Thursday, 02-Jan-20 03:04:05 GMT"), Some(1_577_934_245));
+        assert_eq!(
+            http_time("Thu, 02 Jan 2020 03:04:05 GMT"),
+            Some(1_577_934_245)
+        );
+        assert_eq!(
+            http_time("Thursday, 02-Jan-20 03:04:05 GMT"),
+            Some(1_577_934_245)
+        );
         assert_eq!(http_time("Thu Jan  2 03:04:05 2020"), Some(1_577_934_245));
-        assert_eq!(http_time("Mon, 06 May 2019 07:08:09 GMT"), Some(1_557_126_489));
-        for bad in ["", "yesterday", "Thu, 02 Jan 2020 03:04:05 UTC", "Thu, 31 Feb 2020 03:04:05 GMT", "Thu, 2 Jan 2020 03:04:05 GMT"] {
+        assert_eq!(
+            http_time("Mon, 06 May 2019 07:08:09 GMT"),
+            Some(1_557_126_489)
+        );
+        for bad in [
+            "",
+            "yesterday",
+            "Thu, 02 Jan 2020 03:04:05 UTC",
+            "Thu, 31 Feb 2020 03:04:05 GMT",
+            "Thu, 2 Jan 2020 03:04:05 GMT",
+        ] {
             assert_eq!(http_time(bad), None, "{bad}");
         }
     }

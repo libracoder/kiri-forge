@@ -46,6 +46,19 @@ use crate::ports::{Digest, Error, LayerId, LayerStore};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CacheKey(pub [u8; 32]);
 
+impl CacheKey {
+    /// Parses a 64-character lowercase/uppercase hex string into a [`CacheKey`].
+    pub fn from_hex(s: &str) -> Option<CacheKey> {
+        let bytes = unhex(s)?;
+        Some(CacheKey(bytes.try_into().ok()?))
+    }
+
+    /// Raw 32-byte key digest.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 impl fmt::Display for CacheKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&crate::ports::hex(&self.0))
@@ -58,10 +71,10 @@ pub enum StageBase {
     /// `FROM scratch`. The platform is in the key because scratch's config
     /// carries it.
     Scratch { platform: String },
-    /// `FROM image`: the resolved config digest. The config names every
-    /// layer by diff_id, so equal configs are equal roots, whatever the
-    /// reference was called or which index it came through.
-    Image { config_digest: Digest },
+    /// `FROM image`: the resolved config digest and target platform. The config
+    /// names every layer by diff_id; including `platform` prevents multi-platform
+    /// builds from colliding on empty or shared base configs.
+    Image { config_digest: Digest, platform: String },
 }
 
 /// One step's own inputs, after expansion.
@@ -120,9 +133,10 @@ pub fn stage_key(base: &StageBase) -> CacheKey {
             h.tag(1);
             h.field(platform.as_bytes());
         }
-        StageBase::Image { config_digest } => {
+        StageBase::Image { config_digest, platform } => {
             h.tag(2);
             h.field(config_digest.as_str().as_bytes());
+            h.field(platform.as_bytes());
         }
     }
     h.finish()
@@ -376,6 +390,11 @@ impl StepCache {
         self.path.parent()
     }
 
+    /// The path to the step cache file itself.
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
     /// Opens the cache kept in `path`. A missing or unreadable file is an
     /// empty cache; a temp file left by a write that never finished is
     /// removed.
@@ -540,6 +559,64 @@ impl StepCache {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Imports a batch of external cache entries (for `--cache-from`) atomically.
+    /// Existing keys whose layers are still present in `store` are preserved;
+    /// returns the number of newly recorded entries.
+    pub fn record_imported(
+        &self,
+        items: &[(CacheKey, CacheEntry, Option<u64>)],
+        store: &dyn LayerStore,
+    ) -> Result<usize, Error> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        // Snapshot existing keys & layers without holding the lock across `store.find_layer`.
+        let existing: HashMap<CacheKey, Option<Digest>> = {
+            let book = self.lock();
+            items
+                .iter()
+                .filter_map(|(k, _, _)| book.entries.get(k).map(|e| (*k, e.layer.clone())))
+                .collect()
+        };
+        let mut keep_existing = BTreeSet::new();
+        for (k, layer) in existing {
+            let valid = match layer {
+                None => true,
+                Some(ref d) => store.find_layer(d)?.is_some(),
+            };
+            if valid {
+                keep_existing.insert(k);
+            }
+        }
+        let now = now_secs();
+        let mut book = self.lock();
+        let before = book.clone();
+        let mut added = 0usize;
+        for (key, entry, last_used) in items {
+            if keep_existing.contains(key) {
+                continue;
+            }
+            if let Some(old) = book.entries.get(key) {
+                let valid = match &old.layer {
+                    None => true,
+                    Some(d) => book.names(d),
+                };
+                if valid && old == entry {
+                    continue;
+                }
+            }
+            book.put(*key, entry.clone(), last_used.unwrap_or(now));
+            added += 1;
+        }
+        if added > 0
+            && let Err(e) = self.write(&book)
+        {
+            *book = before;
+            return Err(e);
+        }
+        Ok(added)
     }
 
     /// Every entry, with when it was last used.
