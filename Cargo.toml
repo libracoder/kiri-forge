@@ -6,6 +6,15 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/libracoder/kiri-forge"
 publish = false
+default-run = "kfg"
+
+# One program under two names. `kfg` is the name people type. `kiri-forge` is
+# the long name, which Kiri's engine finds and runs the builder under.
+[[bin]]
+name = "kfg"
+path = "src/bin/kfg.rs"
+# The same source as `kiri-forge`: its unit tests run once, under that target.
+test = false
 
 [[bin]]
 name = "kiri-forge"

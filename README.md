@@ -36,7 +36,7 @@ How we measured: Dockerfiles from 10 well-known open-source repositories
 (nginx-proxy, Harbor, Grafana, Selenium, the OpenTelemetry demo, Apache
 Airflow, Confluent Platform, Debezium, docker-elk and Awesome Compose), each
 build timed three times and the median taken, on a Linux x86_64 machine with 4
-CPUs. The engines were kiri-forge 0.1.0, BuildKit 0.35.1 and docker buildx
+CPUs. The engines were Kiri Forge 0.1.0, BuildKit 0.35.1 and docker buildx
 0.39.1 on Docker Engine 29.10.1. The one-file row covers the 7 projects that
 copy local files, and the averages in the middle two rows are geometric means.
 The last row is one project, nginx-proxy, with every image and cache wiped
@@ -53,7 +53,7 @@ dominated by one long `RUN` gains little.
 Time it on your own project:
 
 ```sh
-time kiri-forge build --standalone --no-cache -t bench:forge .
+time kfg build --standalone --no-cache -t bench:forge .
 time docker buildx build --no-cache -t bench:buildx --load .
 ```
 
@@ -65,7 +65,7 @@ Run each a second time without `--no-cache` to compare rebuilds.
   already done, down to the single file, so a rebuild finishes in
   milliseconds.
 - **One binary, no daemon.** Nothing to start, nothing to keep running,
-  no builder image to pull. `kiri-forge build` is one process that exits when
+  no builder image to pull. `kfg build` is one process that exits when
   the image is done.
 - **Your Dockerfiles and your flags.** `-t`, `-f`, `--build-arg`, `--target`,
   `--platform`, `--secret`, `--ssh`, `--cache-from`, `--cache-to` and `--push`
@@ -97,30 +97,25 @@ sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check -
 tar -xzf "$FILE" kiri-forge
 sudo mkdir -p /usr/local/bin
 sudo install -m 0755 kiri-forge /usr/local/bin/kiri-forge
-kiri-forge version
+sudo ln -sf kiri-forge /usr/local/bin/kfg
+kfg version
 ```
 
-The last line prints something like `kiri-forge 0.1.0 (linux/amd64)`. The
-macOS binaries are signed with a Developer ID and notarised by Apple. To
-install without `sudo`, copy the file to any folder on your `PATH`, such as
+The last line prints the version and your platform. The macOS binaries are
+signed with a Developer ID and notarised by Apple. To install without `sudo`,
+put the file and the link in any folder on your `PATH`, such as
 `~/.local/bin`.
 
-### A shorter name (optional)
+### Two names, one program
 
-If you would rather type `forge`:
+`kfg` is the command you type. `kiri-forge` is the same program under its
+long name: it is what the release file holds, and what Kiri's engine looks
+for. Each shows its own name in its help and messages, and they share one
+store. In 0.1.0 the help still says `kiri-forge` under either name.
 
-```sh
-alias forge=kiri-forge        # add this line to ~/.bashrc or ~/.zshrc
-```
-
-or, so that scripts see it too:
-
-```sh
-sudo ln -s /usr/local/bin/kiri-forge /usr/local/bin/forge
-```
-
-Skip this if you use Foundry, whose command is also called `forge`. The rest
-of this page uses `kiri-forge`.
+If you would rather type `forge`, `alias forge=kfg` in your `~/.bashrc` or
+`~/.zshrc` does it. Skip that if you use Foundry, whose command is also called
+`forge`.
 
 ### Build from source
 
@@ -130,7 +125,7 @@ With Rust 1.88 or newer:
 git clone https://github.com/libracoder/kiri-forge
 cd kiri-forge
 cargo build --release
-sudo install -m 0755 target/release/kiri-forge /usr/local/bin/kiri-forge
+sudo install -m 0755 target/release/kfg target/release/kiri-forge /usr/local/bin/
 ```
 
 ### Where it runs
@@ -150,7 +145,7 @@ sudo tee /etc/apparmor.d/kiri-forge >/dev/null <<'EOF'
 abi <abi/4.0>,
 include <tunables/global>
 
-profile kiri-forge /usr/local/bin/kiri-forge flags=(unconfined) {
+profile kiri-forge /usr/local/bin/{kiri-forge,kfg} flags=(unconfined) {
   userns,
   include if exists <local/kiri-forge>
 }
@@ -184,7 +179,7 @@ EOF
 Build it:
 
 ```sh
-kiri-forge build --standalone -t hello:latest .
+kfg build --standalone -t hello:latest .
 ```
 
 ```text
@@ -218,7 +213,7 @@ The second took 5 ms and the one after the edit took 10 ms.
 The image is in Forge's store:
 
 ```sh
-kiri-forge images
+kfg images
 ```
 
 ```text
@@ -230,15 +225,15 @@ To run it, hand it to something that runs containers:
 
 ```sh
 # Docker on this machine: build and load in one go, then run
-kiri-forge build --standalone --load -t hello:latest .
+kfg build --standalone --load -t hello:latest .
 docker run --rm hello:latest          # prints: Built with Kiri Forge
 
 # or write a file that docker load reads
-kiri-forge build --standalone -t hello:latest -o type=docker,dest=hello.tar .
+kfg build --standalone -t hello:latest -o type=docker,dest=hello.tar .
 docker load -i hello.tar
 
 # or push it to a registry
-kiri-forge build --standalone -t registry.example.com/you/hello:latest --push .
+kfg build --standalone -t registry.example.com/you/hello:latest --push .
 ```
 
 ## Everyday use
@@ -247,10 +242,10 @@ kiri-forge build --standalone -t registry.example.com/you/hello:latest --push .
 
 | You run | What happens |
 |---|---|
-| `kiri-forge build --standalone ...` | Forge does everything itself, as above. The same on every machine. |
-| `kiri-forge build ...`, no engine on the machine | The same as `--standalone`. |
-| `kiri-forge build ...`, Kiri running | The build is sent to Kiri's engine, which builds it with Forge. |
-| `kiri-forge build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. See [Known issues](#known-issues-and-limits) first. |
+| `kfg build --standalone ...` | Forge does everything itself, as above. The same on every machine. |
+| `kfg build ...`, no engine on the machine | The same as `--standalone`. |
+| `kfg build ...`, Kiri running | The build is sent to Kiri's engine, which builds it with Forge. |
+| `kfg build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. See [Known issues](#known-issues-and-limits) first. |
 
 Forge looks for an engine at `DOCKER_HOST`, then `KIRI_SOCKET`, then Kiri's
 socket, then Docker's. Pass `--standalone` whenever you want the build to
@@ -260,7 +255,7 @@ behave the same way everywhere, which is what you want in scripts and CI.
 
 ```sh
 docker login ghcr.io
-kiri-forge build --standalone -t ghcr.io/you/app:1.0 --push .
+kfg build --standalone -t ghcr.io/you/app:1.0 --push .
 ```
 
 Forge reads your logins from `~/.docker/config.json` (or `$DOCKER_CONFIG`),
@@ -273,7 +268,7 @@ on plain HTTP or with a self-signed certificate, add
 Keep the cache in a registry, next to the image:
 
 ```sh
-kiri-forge build --standalone -t ghcr.io/you/app:1.0 \
+kfg build --standalone -t ghcr.io/you/app:1.0 \
   --cache-from type=registry,ref=ghcr.io/you/app:cache,ignore-error=true \
   --cache-to type=registry,ref=ghcr.io/you/app:cache,mode=max \
   --push .
@@ -282,7 +277,7 @@ kiri-forge build --standalone -t ghcr.io/you/app:1.0 \
 or in a folder:
 
 ```sh
-kiri-forge build --standalone -t app:1.0 \
+kfg build --standalone -t app:1.0 \
   --cache-from type=local,src=.forge-cache \
   --cache-to type=local,dest=.forge-cache,mode=max .
 ```
@@ -294,7 +289,7 @@ cannot be read, for example before the first build has written it.
 ### Build for more than one platform
 
 ```sh
-kiri-forge build --standalone -t ghcr.io/you/app:1.0 \
+kfg build --standalone -t ghcr.io/you/app:1.0 \
   --platform linux/amd64,linux/arm64 --push .
 ```
 
@@ -318,9 +313,9 @@ the machine's own need an emulator: see
 ### Secrets and SSH
 
 ```sh
-kiri-forge build --standalone --secret id=token,src="$HOME/.token" -t app .
-kiri-forge build --standalone --secret id=token,env=API_TOKEN -t app .
-kiri-forge build --standalone --ssh default -t app .
+kfg build --standalone --secret id=token,src="$HOME/.token" -t app .
+kfg build --standalone --secret id=token,env=API_TOKEN -t app .
+kfg build --standalone --ssh default -t app .
 ```
 
 In the Dockerfile, a step asks for them with
@@ -332,16 +327,16 @@ there for that step only and never end up in a layer.
 `-f`, `--build-arg`, `--label`, `--target`, `--no-cache`, `--no-cache-filter`,
 `--pull`, `--network`, `--shm-size`, `--ulimit`, `--build-context`,
 `--iidfile`, `--progress` and `-q` work as they do in `docker buildx build`.
-`kiri-forge build --help` lists them all.
+`kfg build --help` lists them all.
 
 ### Look after the store
 
 ```sh
-kiri-forge images             # the images you have built
-kiri-forge du                 # disk used by layers, caches and images
-kiri-forge prune              # remove what nothing uses any more
-kiri-forge prune -a           # also empty the build cache
-kiri-forge rmi hello:latest   # remove an image
+kfg images             # the images you have built
+kfg du                 # disk used by layers, caches and images
+kfg prune              # remove what nothing uses any more
+kfg prune -a           # also empty the build cache
+kfg rmi hello:latest   # remove an image
 ```
 
 The store is in `/var/lib/kiri-forge` for root and in
@@ -358,7 +353,7 @@ to BuildKit with a line saying why.
 kiri builder status                       # which builder kiri build uses
 kiri builder use buildkit                 # switch; "use forge" switches back
 kiri build --builder buildkit -t app .    # for one build only
-kiri builder update                       # fetch the newest kiri-forge
+kiri builder update                       # fetch the newest Kiri Forge
 ```
 
 Kiri runs `kiri-forge worker`, a long-lived process that keeps the step cache
@@ -411,6 +406,7 @@ jobs:
           sha256sum --check --ignore-missing SHA256SUMS
           tar -xzf "$FILE" kiri-forge
           sudo install -m 0755 kiri-forge /usr/local/bin/kiri-forge
+          sudo ln -sf kiri-forge /usr/local/bin/kfg
           # Ubuntu stops ordinary users creating the namespaces the build sandbox needs.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -419,7 +415,7 @@ jobs:
 
       - name: Build and push
         run: |
-          kiri-forge build --standalone \
+          kfg build --standalone \
             -t "$IMAGE:${{ github.sha }}" \
             --cache-from type=registry,ref="$IMAGE:cache",ignore-error=true \
             --cache-to type=registry,ref="$IMAGE:cache",mode=max \
@@ -546,7 +542,7 @@ Where Forge does not yet do what BuildKit does:
 Two things to expect:
 
 - **Disk.** The store keeps layers unpacked beside the layer files so that
-  `RUN` steps mount at once. That costs extra disk until `kiri-forge prune`.
+  `RUN` steps mount at once. That costs extra disk until `kfg prune`.
 - **Long steps.** Forge removes the engine's overhead, not the work inside a
   step. A long compile or download in a `RUN` step that is not cached takes
   about as long as it does with BuildKit.

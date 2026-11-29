@@ -1,10 +1,14 @@
 //! `kiri-forge`: standalone Dockerfile build engine and persistent RPC worker.
+//!
+//! The same program is also built as `kfg`, the name people type (see
+//! `src/bin/kfg.rs`). Help and messages show whichever name it was run under;
+//! everything else is identical.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
@@ -159,7 +163,25 @@ Options:
   -h, --help             Print help
 ";
 
-fn main() {
+/// The name to show in help and messages. `kiri-forge` when the program was
+/// run under that name, which is how Kiri's engine and older scripts run it;
+/// `kfg`, the name people type, in every other case.
+fn prog() -> &'static str {
+    static PROG: OnceLock<&'static str> = OnceLock::new();
+    PROG.get_or_init(|| {
+        let long_name = std::env::args_os()
+            .next()
+            .is_some_and(|a| Path::new(&a).file_name().is_some_and(|n| n == "kiri-forge"));
+        if long_name { "kiri-forge" } else { "kfg" }
+    })
+}
+
+/// A help text with the name it was run under filled in.
+fn help(text: &str) -> String {
+    text.replace("kiri-forge", prog())
+}
+
+pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(SANDBOX_ARG) {
         kiri_forge::sandbox::serve();
@@ -180,13 +202,13 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
     match args.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => {
             match args.get(1).map(String::as_str) {
-                Some("build") => print!("{HELP_BUILD}"),
-                Some("du") => print!("{HELP_DU}"),
-                Some("prune") => print!("{HELP_PRUNE}"),
-                Some("images") => print!("{HELP_IMAGES}"),
-                Some("rmi") => print!("{HELP_RMI}"),
-                Some("worker") => print!("{HELP_WORKER}"),
-                _ => print!("{HELP_MAIN}"),
+                Some("build") => print!("{}", help(HELP_BUILD)),
+                Some("du") => print!("{}", help(HELP_DU)),
+                Some("prune") => print!("{}", help(HELP_PRUNE)),
+                Some("images") => print!("{}", help(HELP_IMAGES)),
+                Some("rmi") => print!("{}", help(HELP_RMI)),
+                Some("worker") => print!("{}", help(HELP_WORKER)),
+                _ => print!("{}", help(HELP_MAIN)),
             }
             Ok(())
         }
@@ -197,7 +219,7 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
         Some("version") => {
             let json_out = args[1..].iter().any(|a| a == "--json");
             if args[1..].iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage:  kiri-forge version [--json]");
+                println!("Usage:  {prog} version [--json]", prog = prog());
                 return Ok(());
             }
             print_version(json_out);
@@ -210,7 +232,7 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
         Some("worker") => run_worker_cmd(&args[1..]),
         Some("build") => run_build_on_large_stack(&args[1..]),
         Some(other) => {
-            eprintln!("kiri-forge: unknown command {other:?}\nRun 'kiri-forge --help' for usage.");
+            eprintln!("{prog}: unknown command {other:?}\nRun '{prog} --help' for usage.", prog = prog());
             Err(1)
         }
     }
@@ -245,7 +267,7 @@ fn print_version(as_json: bool) {
             })
         );
     } else {
-        println!("kiri-forge {ver} ({os}/{arch})");
+        println!("{prog} {ver} ({os}/{arch})", prog = prog());
     }
 }
 
@@ -257,13 +279,13 @@ fn run_worker_cmd(args: &[String]) -> Result<(), i32> {
         let a = &args[i];
         i += 1;
         if a == "-h" || a == "--help" {
-            print!("{HELP_WORKER}");
+            print!("{}", help(HELP_WORKER));
             return Ok(());
         } else if let Some(v) = a.strip_prefix("--socket=") {
             socket = Some(PathBuf::from(v));
         } else if a == "--socket" {
             let Some(v) = args.get(i) else {
-                eprintln!("kiri-forge worker: --socket requires a path");
+                eprintln!("{prog} worker: --socket requires a path", prog = prog());
                 return Err(2);
             };
             socket = Some(PathBuf::from(v));
@@ -272,22 +294,22 @@ fn run_worker_cmd(args: &[String]) -> Result<(), i32> {
             state = Some(PathBuf::from(v));
         } else if a == "--state" {
             let Some(v) = args.get(i) else {
-                eprintln!("kiri-forge worker: --state requires a directory");
+                eprintln!("{prog} worker: --state requires a directory", prog = prog());
                 return Err(2);
             };
             state = Some(PathBuf::from(v));
             i += 1;
         } else {
-            eprintln!("kiri-forge worker: unexpected argument {a:?}");
+            eprintln!("{prog} worker: unexpected argument {a:?}", prog = prog());
             return Err(2);
         }
     }
     let (Some(socket), Some(state)) = (socket, state) else {
-        eprintln!("kiri-forge worker: both --socket <path> and --state <dir> are required");
+        eprintln!("{prog} worker: both --socket <path> and --state <dir> are required", prog = prog());
         return Err(2);
     };
     if let Err(e) = worker::serve(&socket, &state) {
-        eprintln!("kiri-forge worker: {e}");
+        eprintln!("{prog} worker: {e}", prog = prog());
         return Err(1);
     }
     Ok(())
@@ -300,11 +322,11 @@ fn run_build_on_large_stack(args: &[String]) -> Result<(), i32> {
         .stack_size(BUILD_STACK)
         .spawn(move || run_build_cmd(&args_owned))
         .map_err(|e| {
-            eprintln!("kiri-forge build: {e}");
+            eprintln!("{prog} build: {e}", prog = prog());
             1
         })?;
     handle.join().unwrap_or_else(|_| {
-        eprintln!("kiri-forge build: internal error");
+        eprintln!("{prog} build: internal error", prog = prog());
         Err(1)
     })
 }
@@ -388,7 +410,7 @@ fn takes_value(flag: &str) -> bool {
 
 fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{HELP_BUILD}");
+        print!("{}", help(HELP_BUILD));
         return Ok(None);
     }
     let mut cli = BuildCli {
@@ -1949,7 +1971,7 @@ fn take_opt_value(args: &[String], i: &mut usize, inline: Option<String>, flag: 
         return Ok(v);
     }
     let Some(v) = args.get(*i).cloned() else {
-        eprintln!("kiri-forge: {flag} requires a value");
+        eprintln!("{prog}: {flag} requires a value", prog = prog());
         return Err(2);
     };
     *i += 1;
@@ -1973,7 +1995,7 @@ fn run_du_cmd(args: &[String]) -> Result<(), i32> {
         i += 1;
         match flag.as_str() {
             "-h" | "--help" => {
-                print!("{HELP_DU}");
+                print!("{}", help(HELP_DU));
                 return Ok(());
             }
             "-v" | "--verbose" => verbose = true,
@@ -1982,17 +2004,17 @@ fn run_du_cmd(args: &[String]) -> Result<(), i32> {
                 state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
             }
             other => {
-                eprintln!("kiri-forge du: unexpected argument {other:?}");
+                eprintln!("{prog} du: unexpected argument {other:?}", prog = prog());
                 return Err(2);
             }
         }
     }
     let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
-        eprintln!("kiri-forge du: {e}");
+        eprintln!("{prog} du: {e}", prog = prog());
         1
     })?;
     let du = compute_du(&paths).map_err(|e| {
-        eprintln!("kiri-forge du: {e}");
+        eprintln!("{prog} du: {e}", prog = prog());
         1
     })?;
     if json_out {
@@ -2019,7 +2041,7 @@ fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
         i += 1;
         match flag.as_str() {
             "-h" | "--help" => {
-                print!("{HELP_PRUNE}");
+                print!("{}", help(HELP_PRUNE));
                 return Ok(None);
             }
             "-a" | "--all" => cli.opts.all = true,
@@ -2033,7 +2055,7 @@ fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
                 match parse_byte_size(&raw) {
                     Ok(n) => cli.opts.keep_storage = Some(n),
                     Err(e) => {
-                        eprintln!("kiri-forge prune: {e}");
+                        eprintln!("{prog} prune: {e}", prog = prog());
                         return Err(2);
                     }
                 }
@@ -2042,7 +2064,7 @@ fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
                 cli.state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
             }
             other => {
-                eprintln!("kiri-forge prune: unexpected argument {other:?}");
+                eprintln!("{prog} prune: unexpected argument {other:?}", prog = prog());
                 return Err(2);
             }
         }
@@ -2055,11 +2077,11 @@ fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
         return Ok(());
     };
     let paths = ensure_state_paths(cli.state.as_deref()).map_err(|e| {
-        eprintln!("kiri-forge prune: {e}");
+        eprintln!("{prog} prune: {e}", prog = prog());
         1
     })?;
     let report = prune_store(&paths, &cli.opts).map_err(|e| {
-        eprintln!("kiri-forge prune: {e}");
+        eprintln!("{prog} prune: {e}", prog = prog());
         1
     })?;
     if cli.json_out {
@@ -2080,7 +2102,7 @@ fn run_images_cmd(args: &[String]) -> Result<(), i32> {
         i += 1;
         match flag.as_str() {
             "-h" | "--help" => {
-                print!("{HELP_IMAGES}");
+                print!("{}", help(HELP_IMAGES));
                 return Ok(());
             }
             "-q" | "--quiet" => quiet = true,
@@ -2089,17 +2111,17 @@ fn run_images_cmd(args: &[String]) -> Result<(), i32> {
                 state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
             }
             other => {
-                eprintln!("kiri-forge images: unexpected argument {other:?}");
+                eprintln!("{prog} images: unexpected argument {other:?}", prog = prog());
                 return Err(2);
             }
         }
     }
     let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
-        eprintln!("kiri-forge images: {e}");
+        eprintln!("{prog} images: {e}", prog = prog());
         1
     })?;
     let imgs = list_images(&paths).map_err(|e| {
-        eprintln!("kiri-forge images: {e}");
+        eprintln!("{prog} images: {e}", prog = prog());
         1
     })?;
     if json_out {
@@ -2123,29 +2145,29 @@ fn run_rmi_cmd(args: &[String]) -> Result<(), i32> {
         i += 1;
         match flag.as_str() {
             "-h" | "--help" => {
-                print!("{HELP_RMI}");
+                print!("{}", help(HELP_RMI));
                 return Ok(());
             }
             "--state" => {
                 state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
             }
             other if other.starts_with('-') => {
-                eprintln!("kiri-forge rmi: unexpected argument {other:?}");
+                eprintln!("{prog} rmi: unexpected argument {other:?}", prog = prog());
                 return Err(2);
             }
             _ => targets.push(flag),
         }
     }
     if targets.is_empty() {
-        eprintln!("kiri-forge rmi: at least one image name or ID is required");
+        eprintln!("{prog} rmi: at least one image name or ID is required", prog = prog());
         return Err(2);
     }
     let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
-        eprintln!("kiri-forge rmi: {e}");
+        eprintln!("{prog} rmi: {e}", prog = prog());
         1
     })?;
     let removed = remove_images(&paths, &targets).map_err(|e| {
-        eprintln!("kiri-forge rmi: {e}");
+        eprintln!("{prog} rmi: {e}", prog = prog());
         1
     })?;
     for line in removed {
