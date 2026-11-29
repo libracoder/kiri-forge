@@ -3655,19 +3655,7 @@ impl UnixHttpClient {
                     fs::create_dir_all(&stage_dir)?;
                     for l in layers {
                         if let Some(lp) = store.layer_file(l) {
-                            #[cfg(target_os = "linux")]
-                            {
-                                crate::sandbox::unpack_tar_into_dir(
-                                    &lp,
-                                    &stage_dir,
-                                    crate::sandbox::OverlayXattrNs::User,
-                                )?;
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                let mut ar = tar::Archive::new(File::open(&lp)?);
-                                ar.unpack(&stage_dir)?;
-                            }
+                            crate::ports::apply_layer(&stage_dir, File::open(&lp)?)?;
                         }
                     }
                     let sub = path.trim_start_matches('/');
