@@ -570,6 +570,27 @@ fn macos_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
     assert!(!stderr.contains("1/2] RUN") && !stderr.contains("requires Linux namespaces"), "the step must not start:\n{stderr}");
 }
 
+/// On Apple silicon, `RUN` steps go to the engine's Linux VM, which runs
+/// linux/amd64 programs (Rosetta or QEMU, as `docker run --platform` does),
+/// so a build for amd64 is not refused before it starts. Without the engine
+/// fallback the steps cannot run at all, and nothing extra is claimed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_silicon_engine_steps_run_linux_amd64() {
+    use std::sync::Arc;
+    use kiri_forge::ports::StepRunner;
+    use kiri_forge::standalone::{LocalStore, StandaloneStepRunner};
+
+    let dir = TempDir::new("engine-platforms");
+    let store = Arc::new(LocalStore::open(&dir.path().join("store")).unwrap());
+    let host = Platform { os: "linux".into(), architecture: "arm64".into(), variant: "v8".into() };
+    let amd64 = Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() };
+    let runner = StandaloneStepRunner::new(dir.path().join("work"), Arc::clone(&store), None, host.clone());
+    assert_eq!(runner.platforms(), Vec::<Platform>::new());
+    let runner = runner.with_macos_engine_fallback(true);
+    assert_eq!(runner.platforms(), vec![amd64]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_overlay_upper_tar_extraction_preserves_whiteouts_opaque_hardlinks_and_symlinks() {
