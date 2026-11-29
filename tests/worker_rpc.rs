@@ -638,7 +638,7 @@ fn worker_rpc_end_to_end_lifecycle() {
         rpc::send_frame(&sock, &json!({"op": "ping"}), &[]).unwrap();
         let (reply, _) = rpc::recv_frame(&sock).unwrap().unwrap();
         assert_eq!(reply["ok"], true);
-        assert_eq!(reply["version"], "0.1.0");
+        assert_eq!(reply["version"], "0.1.1");
         assert_eq!(reply["protocol"], PROTOCOL_VERSION);
         assert_eq!(reply["pid"].as_u64(), Some(u64::from(worker.child.id())));
     }

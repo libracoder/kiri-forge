@@ -100,7 +100,7 @@ Forge is one file. Releases are built for Linux (x86_64 and aarch64) and macOS
 it and puts it on your `PATH`:
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.1
 FILE="kiri-forge-$VERSION-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m).tar.gz"
 curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$VERSION/$FILE"
 curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$VERSION/SHA256SUMS"
@@ -462,7 +462,7 @@ jobs:
 
       - name: Install Kiri Forge
         run: |
-          VERSION=0.1.0
+          VERSION=0.1.1
           FILE="kiri-forge-$VERSION-linux-$(uname -m).tar.gz"
           curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$VERSION/$FILE"
           curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$VERSION/SHA256SUMS"
@@ -571,10 +571,14 @@ inside Kiri the build goes to BuildKit.
 
 ## Known issues and limits
 
-Known issues in 0.1.0:
+Known issues in 0.1.1:
 
 - **Ubuntu, as an ordinary user.** Builds are refused until AppArmor allows
   user namespaces. See [Where it runs](#where-it-runs).
+- **macOS, `--ssh` in a standalone build.** Forge cannot pass the SSH agent
+  to a step that runs in a container engine, so the build stops with a
+  sentence saying so. With Kiri running, build without `--standalone` and
+  Kiri forwards the agent.
 
 Where Forge does not yet do what BuildKit does:
 
@@ -606,7 +610,7 @@ Two things to expect:
 ## Use it as a library
 
 ```toml
-kiri-forge = { git = "https://github.com/libracoder/kiri-forge", tag = "v0.1.0" }
+kiri-forge = { git = "https://github.com/libracoder/kiri-forge", tag = "v0.1.1" }
 ```
 
 Running steps, storing layers and finding base images plug in through three
