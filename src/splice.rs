@@ -266,7 +266,11 @@ impl Bodies {
     pub(crate) fn decode(data: &[u8]) -> Option<Bodies> {
         let mut r = Reader(data);
         let n = r.u64()?;
-        let mut entries = Vec::with_capacity(n.min(1 << 24) as usize);
+        // Each entry takes at least 4 (path len) + 1 + 32 + 32 + 24 = 93
+        // bytes, plus 8 at the end: bound the reserve by the input's length.
+        let max_entries = r.0.len().checked_sub(8)? / 93;
+        let cap = usize::try_from(n).ok().filter(|&n| n <= max_entries)?;
+        let mut entries = Vec::with_capacity(cap.min(1 << 24));
         for _ in 0..n {
             let path = r.bytes()?.into();
             let kind = r.take(1)?[0];
@@ -601,8 +605,7 @@ impl<'a> Splicer<'a> {
             return Ok(false);
         }
         let Some(end) = off.checked_add(size) else { return Ok(false) };
-        let Ok(len) = usize::try_from(size) else { return Ok(false) };
-        if len > CHUNK {
+        if size > CHUNK as u64 {
             // Too big to hold: copied in pieces in one pass, each hashed
             // as it is written. Bytes that are not these are found only
             // after some are written, so they fail the layer. A body past
@@ -628,12 +631,14 @@ impl<'a> Splicer<'a> {
             self.pos += size;
             return Ok(true);
         }
+        let len = size as usize;
         let held = off >= self.window_at && end <= self.window_at.saturating_add(self.window.len() as u64);
         if !held {
             sized(&mut self.window, len.max(WINDOW));
             let mut got = 0;
             while got < self.window.len() {
-                match prev.tar.read_at(&mut self.window[got..], off + got as u64) {
+                let Some(pos) = off.checked_add(got as u64) else { break };
+                match prev.tar.read_at(&mut self.window[got..], pos) {
                     Ok(0) => break,
                     Ok(n) => got += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -840,7 +845,11 @@ fn write_in_order(
                         .is_some_and(|e| *rec.path == *e.path.as_bytes())
                 })
             };
-            if !same(r.new, r.prev) || !same(r.new + r.len - 1, r.prev + r.len - 1) {
+            let last = r
+                .len
+                .checked_sub(1)
+                .and_then(|k| Some((r.new.checked_add(k)?, r.prev.checked_add(k)?)));
+            if !same(r.new, r.prev) || !last.is_some_and(|(n, p)| same(n, p)) {
                 return Err(Error::Mismatch(
                     "a run that is not the previous layer's entries".into(),
                 ));
@@ -1523,5 +1532,31 @@ mod tests {
         assert_eq!(b.get(&[1; 32]), Some((512, 3)));
         assert_eq!(b.len(), 1);
         assert_eq!(Bodies::decode(&out[..out.len() - 1]), None);
+    }
+
+    #[test]
+    fn bodies_decode_rejects_short_input_claiming_millions_of_entries() {
+        for claimed in [1u64, 1 << 24, u64::MAX] {
+            let mut crafted = Vec::with_capacity(52);
+            crafted.extend_from_slice(&claimed.to_le_bytes());
+            crafted.resize(52, 0);
+            assert_eq!(Bodies::decode(&crafted), None, "claimed {claimed}");
+        }
+        assert_eq!(Bodies::decode(&0u64.to_le_bytes()), None, "missing end offset");
+
+        let mut sink = Vec::new();
+        let mut s = Splicer::new(&mut sink, None);
+        let entries = [crate::ports::CopyEntry {
+            path: "a".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            xattrs: Vec::new(),
+            kind: crate::ports::CopyKind::Dir,
+        }];
+        let bad = [Run { prev: usize::MAX, new: 0, len: 2 }];
+        let err = write_entries(&mut s, &entries, &bad, &mut |_, _| Ok(())).unwrap_err();
+        assert!(matches!(err, Error::Mismatch(_)), "{err:?}");
     }
 }
