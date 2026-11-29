@@ -34,6 +34,7 @@ pub mod ports;
 mod private;
 pub mod registry;
 pub mod rpc;
+pub mod sandbox;
 pub mod splice;
 pub mod standalone;
 pub mod timing;
