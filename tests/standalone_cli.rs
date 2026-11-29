@@ -502,9 +502,9 @@ fn non_linux_refuses_standalone_run_without_ever_spawning_host_process() {
 /// given no agent: a step asking for `--mount=type=ssh` with `--ssh` set is
 /// refused before anything runs, in one plain sentence, rather than started
 /// with `SSH_AUTH_SOCK` naming a socket that is not there.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 #[test]
-fn non_linux_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
+fn macos_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
     let dir = TempDir::new("refuse-ssh-engine");
     let oci_dir = dir.path().join("oci-layout");
     let arch = match std::env::consts::ARCH {
@@ -531,7 +531,14 @@ fn non_linux_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
     let ctx = dir.path().join("ctx");
     fs::create_dir_all(&ctx).unwrap();
     fs::write(ctx.join("Dockerfile"), "FROM localbase:1\nRUN --mount=type=ssh true\n").unwrap();
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
     let agent = short_sock("agent");
+    let _remove = RemoveOnDrop(agent.clone());
     let _listener = UnixListener::bind(&agent).unwrap();
 
     let out = Command::new(bin())
@@ -554,7 +561,6 @@ fn non_linux_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
         ])
         .output()
         .unwrap();
-    let _ = fs::remove_file(&agent);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(
