@@ -498,6 +498,78 @@ fn non_linux_refuses_standalone_run_without_ever_spawning_host_process() {
     );
 }
 
+/// Without Linux namespaces, `RUN` steps go to a container engine, which is
+/// given no agent: a step asking for `--mount=type=ssh` with `--ssh` set is
+/// refused before anything runs, in one plain sentence, rather than started
+/// with `SSH_AUTH_SOCK` naming a socket that is not there.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_ssh_mount_up_front_when_steps_go_to_an_engine() {
+    let dir = TempDir::new("refuse-ssh-engine");
+    let oci_dir = dir.path().join("oci-layout");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    write_layout(
+        &oci_dir,
+        &[TestImage {
+            name: "localbase:1".into(),
+            platform: Platform {
+                os: "linux".into(),
+                architecture: arch.into(),
+                variant: if arch == "arm64" { "v8".into() } else { String::new() },
+            },
+            layers: Vec::new(),
+            gzip: true,
+            env: vec!["PATH=/usr/bin:/bin".into()],
+            on_build: Vec::new(),
+        }],
+        None,
+    );
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("Dockerfile"), "FROM localbase:1\nRUN --mount=type=ssh true\n").unwrap();
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let agent = short_sock("agent");
+    let _remove = RemoveOnDrop(agent.clone());
+    let _listener = UnixListener::bind(&agent).unwrap();
+
+    let out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .env("DOCKER_HOST", "unix:///nonexistent")
+        .env("KIRI_SOCKET", "/nonexistent")
+        .env("SSH_AUTH_SOCK", &agent)
+        .args([
+            "build",
+            "--standalone",
+            "--progress",
+            "plain",
+            "--ssh",
+            "default",
+            "--oci-dir",
+            oci_dir.to_str().unwrap(),
+            "-o",
+            &format!("type=tar,dest={}", dir.path().join("built.tar").display()),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("ERROR: failed to build: SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS"),
+        "expected the plain refusal, got:\n{stderr}"
+    );
+    assert!(!stderr.contains("1/2] RUN") && !stderr.contains("requires Linux namespaces"), "the step must not start:\n{stderr}");
+}
+
 /// On Apple silicon, `RUN` steps go to the engine's Linux VM, which runs
 /// linux/amd64 programs (Rosetta or QEMU, as `docker run --platform` does),
 /// so a build for amd64 is not refused before it starts. Without the engine

@@ -888,6 +888,17 @@ fn read_special_dockerfile(path: &str) -> Option<Vec<u8>> {
     Some(t)
 }
 
+/// Why a build that forwards an SSH agent is refused when its RUN steps go
+/// to a container engine, and what to do instead, on the system `os` names
+/// (`std::env::consts::OS`).
+fn ssh_in_engine_refusal(os: &str) -> String {
+    match os {
+        "macos" => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS; with Kiri running, build without --standalone and Kiri forwards the agent".into(),
+        "linux" => "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent".into(),
+        _ => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine".into(),
+    }
+}
+
 fn run_build_cmd(args: &[String]) -> Result<(), i32> {
     let cli = match parse_build_cli(args) {
         Ok(Some(c)) => c,
@@ -1471,6 +1482,10 @@ fn run_standalone_build(
         }
     };
     let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
+    // RUN steps go to a container engine when one is in use, and always
+    // without Linux namespaces. The engine is given no agent, so a step
+    // asking for one is refused before anything runs.
+    let ssh_in_engine = !ssh_sockets.is_empty() && (daemon_client.is_some() || cfg!(not(target_os = "linux")));
 
     let host = host_platform_for_standalone(daemon_client.is_some());
     let images = StandaloneImageSource::with_registry(
@@ -1627,6 +1642,7 @@ fn run_standalone_build(
             eprintln!("ERROR: failed to create build driver work directory: {e}");
             return Err(1);
         }
+        let engine = build::Options::for_engine(host.clone());
         let opts = build::Options {
             target: cli.target.clone(),
             build_args: cli.build_args.clone(),
@@ -1658,7 +1674,14 @@ fn run_standalone_build(
             multi_platform,
             allow_foreign_no_run: true,
             export_cache: has_cache_to,
-            ..build::Options::for_engine(host.clone())
+            mount_kinds: {
+                let mut kinds = engine.mount_kinds.clone();
+                if ssh_in_engine {
+                    kinds.remove("ssh");
+                }
+                kinds
+            },
+            ..engine
         };
 
         let live = live_view.then(|| {
@@ -1712,7 +1735,11 @@ fn run_standalone_build(
                 if !cli.quiet && !rest.is_empty() {
                     let _ = stderr.write_all(rest.as_bytes());
                 }
-                eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+                if ssh_in_engine && reason == "RUN --mount=type=ssh" {
+                    eprintln!("ERROR: failed to build: {}", ssh_in_engine_refusal(std::env::consts::OS));
+                } else {
+                    eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+                }
                 return Err(1);
             }
             Err(e) => {
@@ -2491,6 +2518,16 @@ impl Drop for StandaloneSignalCancel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_in_engine_refusal_gives_each_system_its_own_advice() {
+        assert!(ssh_in_engine_refusal("macos").ends_with("on macOS; with Kiri running, build without --standalone and Kiri forwards the agent"));
+        assert_eq!(
+            ssh_in_engine_refusal("linux"),
+            "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent"
+        );
+        assert_eq!(ssh_in_engine_refusal("freebsd"), "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine");
+    }
 
     #[test]
     fn scope_output_insecure_hosts_only_marks_push_targets() {
