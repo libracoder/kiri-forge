@@ -485,7 +485,7 @@ impl MockKiriEngine {
                 size: p["layer"]["size"].as_u64().unwrap(),
                 diff_id: Digest::parse(p["layer"]["diff_id"].as_str().unwrap())?,
             };
-            let (pipe_r, mut pipe_w) = UnixStream::pair()?;
+            let (pipe_r, mut pipe_w) = std::io::pipe()?;
             let mut bytes = Vec::new();
             self.oci.fetch_layer(&img, &lb, &mut bytes)?;
             std::thread::spawn(move || {
@@ -695,7 +695,7 @@ RUN --mount=type=bind,source=src,target=/mnt/src echo compiling && touch /app/bu
     let host = host_linux();
     let run_build = |tags: &[&str]| -> (Value, String) {
         let sock = worker.connect();
-        let (cancel_r, _cancel_w) = UnixStream::pair().unwrap();
+        let (cancel_r, _cancel_w) = std::io::pipe().unwrap();
         let flag = AtomicBool::new(false);
         rpc::send_frame(
             &sock,
@@ -788,7 +788,7 @@ RUN --mount=type=bind,source=src,target=/mnt/src echo compiling && touch /app/bu
     .unwrap();
     {
         let sock = worker.connect();
-        let (cancel_r, cancel_w) = UnixStream::pair().unwrap();
+        let (cancel_r, cancel_w) = std::io::pipe().unwrap();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         rpc::send_frame(
             &sock,

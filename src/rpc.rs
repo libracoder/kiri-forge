@@ -519,8 +519,11 @@ mod tests {
     #[test]
     fn frames_pass_two_scm_rights_fds_with_cloexec() {
         let (a, b) = UnixStream::pair().unwrap();
-        let (p1_r, mut p1_w) = UnixStream::pair().unwrap();
-        let (p2_r, mut p2_w) = UnixStream::pair().unwrap();
+        // Use anonymous pipes rather than UnixStream pairs: on macOS 15, XNU's
+        // unp_gc can drain a Unix socket pair when both ends close while the
+        // read end is in flight inside another Unix socket's SCM_RIGHTS buffer.
+        let (p1_r, mut p1_w) = io::pipe().unwrap();
+        let (p2_r, mut p2_w) = io::pipe().unwrap();
         p1_w.write_all(b"alpha").unwrap();
         drop(p1_w);
         p2_w.write_all(b"bravo").unwrap();
