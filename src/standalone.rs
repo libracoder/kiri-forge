@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
@@ -80,6 +79,11 @@ impl LocalStore {
             images: Mutex::new(HashMap::new()),
             tmp_n: AtomicU64::new(0),
         })
+    }
+
+    /// Root directory of this [`LocalStore`] on disk.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Retrieves a recorded image by its config digest.
@@ -1101,15 +1105,17 @@ pub fn export_local_dir(
     Ok(())
 }
 
-// ---- 3. Image sources: local OCI layout + Docker/Kiri socket + plain HTTP ----
+// ---- 3. Image sources: local OCI layout + Docker/Kiri socket + HTTPS/HTTP OCI Registry ----
 
 /// Resolves and reads base images from a local OCI layout folder (`--oci-dir`),
-/// falling back to a Docker/Kiri daemon socket when available.
+/// an optional Docker/Kiri daemon socket, and the built-in HTTPS/HTTP OCI
+/// Registry v2 client ([`crate::registry::RegistrySource`]).
 #[derive(Debug)]
 pub struct StandaloneImageSource {
     oci_dir: Option<PathBuf>,
     daemon: Option<UnixHttpClient>,
     imported_images: Mutex<HashMap<String, CachedDaemonImage>>,
+    registry: crate::registry::RegistrySource,
 }
 
 #[derive(Debug, Clone)]
@@ -1122,10 +1128,24 @@ struct CachedDaemonImage {
 
 impl StandaloneImageSource {
     pub fn new(oci_dir: Option<PathBuf>, daemon: Option<UnixHttpClient>) -> Self {
+        Self::with_registry(
+            oci_dir,
+            daemon,
+            crate::registry::RegistrySource::new(crate::registry::RegistryClient::default(), None),
+        )
+    }
+
+    /// Creates a [`StandaloneImageSource`] with an explicit [`crate::registry::RegistrySource`].
+    pub fn with_registry(
+        oci_dir: Option<PathBuf>,
+        daemon: Option<UnixHttpClient>,
+        registry: crate::registry::RegistrySource,
+    ) -> Self {
         StandaloneImageSource {
             oci_dir,
             daemon,
             imported_images: Mutex::new(HashMap::new()),
+            registry,
         }
     }
 
@@ -1190,11 +1210,8 @@ impl StandaloneImageSource {
                 let list_bytes = Self::read_oci_blob(root, &root_digest)?;
                 let list: Value = serde_json::from_slice(&list_bytes)
                     .map_err(|e| Error::Refused(format!("manifest list: {e}")))?;
-                let matched = list["manifests"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|d| platform_matches(&d["platform"], platform))
+                let entries = list["manifests"].as_array().map_or(&[][..], Vec::as_slice);
+                let matched = crate::registry::select_platform_manifest(entries, platform)
                     .ok_or_else(|| {
                         Error::NotFound(format!(
                             "{reference} for {}/{}",
@@ -1249,67 +1266,38 @@ impl StandaloneImageSource {
     }
 }
 
-fn platform_matches(desc_plat: &Value, want: &Platform) -> bool {
-    desc_plat["os"].as_str() == Some(want.os.as_str())
-        && desc_plat["architecture"].as_str() == Some(want.architecture.as_str())
-        && (want.variant.is_empty()
-            || desc_plat["variant"].as_str().unwrap_or_default() == want.variant)
-}
-
-fn copy_decompressed_layer(
-    media_type: &str,
-    blob: &[u8],
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
-        io::copy(&mut MultiGzDecoder::new(blob), out)?;
-    } else if media_type.ends_with("+zstd") {
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(blob)
-            .map_err(|e| Error::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))?;
-        io::copy(&mut dec, out)?;
-    } else if media_type.ends_with(".tar")
-        || media_type == "application/vnd.docker.image.rootfs.diff.tar"
-    {
-        out.write_all(blob)?;
-    } else {
-        return Err(Error::Unsupported(format!("layer media type {media_type}")));
-    }
-    Ok(())
-}
-
 impl ImageSource for StandaloneImageSource {
     fn resolve(&self, reference: &str, platform: &Platform) -> Result<ResolvedImage, Error> {
         if let Some(dir) = &self.oci_dir {
             match Self::resolve_in_oci(dir, reference, platform) {
                 Ok(r) => return Ok(r),
-                Err(Error::NotFound(_)) if self.daemon.is_some() => {}
+                Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
         }
-        let key = format!(
-            "{reference}\n{}/{}/{}",
-            platform.os, platform.architecture, platform.variant
-        );
-        if let Some(cached) = self
-            .imported_images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Ok(cached.resolved.clone());
+        if let Some(daemon) = &self.daemon {
+            let key = format!(
+                "{reference}\n{}/{}/{}",
+                platform.os, platform.architecture, platform.variant
+            );
+            if let Some(cached) = self
+                .imported_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok(cached.resolved.clone());
+            }
+            if let Ok(exported) = daemon.export_base_image(reference, platform) {
+                let resolved = exported.resolved.clone();
+                self.imported_images
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, exported);
+                return Ok(resolved);
+            }
         }
-        let Some(daemon) = &self.daemon else {
-            return Err(Error::NotFound(format!(
-                "base image {reference} not found locally (no --oci-dir entry and no container engine socket)"
-            )));
-        };
-        let exported = daemon.export_base_image(reference, platform)?;
-        let resolved = exported.resolved.clone();
-        self.imported_images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, exported);
-        Ok(resolved)
+        self.registry.resolve(reference, platform)
     }
 
     fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
@@ -1318,17 +1306,16 @@ impl ImageSource for StandaloneImageSource {
         {
             return Ok(b);
         }
-        let map = self
+        if let Some(found) = self
             .imported_images
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = map
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .find(|c| c.resolved.config_digest == image.config_digest)
         {
             return Ok(found.config.clone());
         }
-        Err(Error::NotFound(format!("config {}", image.config_digest)))
+        self.registry.fetch_config(image)
     }
 
     fn fetch_layer(
@@ -1340,7 +1327,7 @@ impl ImageSource for StandaloneImageSource {
         if let Some(dir) = &self.oci_dir
             && let Ok(blob) = Self::read_oci_blob(dir, &layer.digest)
         {
-            return copy_decompressed_layer(&layer.media_type, &blob, out);
+            return crate::registry::decompress_blob_slice(&layer.media_type, &blob, out);
         }
         let path = {
             let map = self
@@ -1356,66 +1343,18 @@ impl ImageSource for StandaloneImageSource {
             io::copy(&mut f, out)?;
             return Ok(());
         }
-        Err(Error::NotFound(format!("layer {}", layer.digest)))
+        self.registry.fetch_layer(image, layer, out)
     }
 
     fn fetch_url(&self, url: &str, out: &mut dyn Write) -> Result<HttpReply, Error> {
-        fetch_http_url(url, out)
+        self.registry.fetch_url(url, out)
     }
 }
 
-/// Fetches a plain `http://` URL (following up to 10 redirects) with zero external dependencies.
+/// Fetches an `https://` or `http://` URL (following up to 10 redirects) using
+/// the built-in pure-Rust TLS/HTTP client.
 pub fn fetch_http_url(url: &str, out: &mut dyn Write) -> Result<HttpReply, Error> {
-    let mut current = url.to_owned();
-    for _ in 0..=10 {
-        let Some(rest) = current.strip_prefix("http://") else {
-            return Err(Error::Unsupported(format!(
-                "standalone URL fetch supports http:// only ({current})"
-            )));
-        };
-        let (authority, path_part) = match rest.split_once('/') {
-            Some((a, p)) => (a, format!("/{p}")),
-            None => (rest, "/".to_owned()),
-        };
-        let host_port = if authority.contains(':') {
-            authority.to_owned()
-        } else {
-            format!("{authority}:80")
-        };
-        let mut stream = TcpStream::connect(&host_port)?;
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        write!(
-            stream,
-            "GET {path_part} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: kiri-forge/{}\r\nConnection: close\r\n\r\n",
-            env!("CARGO_PKG_VERSION")
-        )?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let (status, headers) = read_http_headers(&mut reader)?;
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = headers.get("location")
-        {
-            current = if loc.starts_with("http://") || loc.starts_with("https://") {
-                loc.clone()
-            } else if loc.starts_with('/') {
-                format!("http://{authority}{loc}")
-            } else {
-                format!("http://{authority}/{loc}")
-            };
-            continue;
-        }
-        let last_modified = headers.get("last-modified").cloned();
-        if (200..300).contains(&status) {
-            read_http_body(&mut reader, &headers, out)?;
-        }
-        return Ok(HttpReply {
-            status,
-            last_modified,
-        });
-    }
-    Err(Error::Io(io::Error::other("stopped after 10 redirects")))
+    crate::registry::fetch_url(url, out)
 }
 
 // ---- 4. Step runners: Docker/Kiri container API runner & local subprocess runner ----

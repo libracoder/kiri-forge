@@ -31,9 +31,18 @@ regex-lite = "0.1"
 # followed or block), xattrs are read, and the file actions need lchown,
 # mknod and utimensat, which std does not offer; the same libc the engine uses.
 libc = "0.2"
-# flate2 and ruzstd: ADD unpacks gzip and zstd archives found by content.
+# flate2 and ruzstd: ADD and registry pulls unpack gzip and zstd archives.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+webpki-root-certs = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 # The golden vectors (builder test data, golden/) are JSON; only the tests read them.

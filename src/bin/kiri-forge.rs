@@ -12,7 +12,8 @@ use serde_json::{Map, Value, json};
 use kiri_forge::build::{self, Event, NamedContext, Outcome, Plain};
 use kiri_forge::cache::StepCache;
 use kiri_forge::isolate::{Planner, SERVE_ARG};
-use kiri_forge::ports::{Network, Platform, Ulimit};
+use kiri_forge::ports::{ImageSource as _, Network, Platform, Ulimit};
+use kiri_forge::registry::{RegistryClient, RegistryConfig, RegistryRef, RegistrySource};
 use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
 use kiri_forge::standalone::{
     LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient,
@@ -58,6 +59,10 @@ Options:
                                    type=tar,dest=<file.tar>
                                    type=docker[,dest=<file.tar>][,rewrite-timestamp=true][,source-date-epoch=N]
                                    type=local,dest=<dir>
+                                   type=registry[,dest=<ref>][,registry.insecure=true]
+                                   type=image[,name=<ref>][,push=true][,registry.insecure=true]
+      --push                     Push built image directly to OCI/Docker registry (shorthand for -o type=registry)
+      --insecure-registry list   Allow plain HTTP / self-signed TLS for specified registry host
       --oci-dir string           Local OCI image layout directory for base images and/or output
       --standalone               Build in-process without delegating to /kiri/build
       --network string           Networking mode for RUN instructions (default, none, host)
@@ -227,6 +232,8 @@ enum OutputSpec {
     OciTar(PathBuf),
     DockerTar(PathBuf),
     LocalDir(PathBuf),
+    Registry,
+    Image,
 }
 
 #[derive(Debug)]
@@ -235,6 +242,10 @@ struct BuildCli {
     dockerfile: Option<String>,
     stdin_dockerfile: bool,
     tags: Vec<String>,
+    push_targets: Vec<String>,
+    push: bool,
+    insecure_registries: Vec<String>,
+    output_insecure: bool,
     build_args: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
     target: String,
@@ -282,6 +293,7 @@ fn takes_value(flag: &str) -> bool {
             | "--no-cache-filter"
             | "--allow"
             | "--oci-dir"
+            | "--insecure-registry"
     )
 }
 
@@ -295,6 +307,10 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         dockerfile: None,
         stdin_dockerfile: false,
         tags: Vec::new(),
+        push_targets: Vec::new(),
+        push: false,
+        insecure_registries: Vec::new(),
+        output_insecure: false,
         build_args: BTreeMap::new(),
         labels: BTreeMap::new(),
         target: String::new(),
@@ -390,12 +406,13 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                 cli.contexts_json.insert(cname, jv);
             }
             "-o" | "--output" => {
-                parse_output_spec(
-                    &value,
-                    &mut cli.output,
-                    &mut cli.rewrite_timestamp,
-                    &mut cli.exporter_epoch,
-                )?;
+                parse_output_spec(&value, &mut cli)?;
+            }
+            "--push" => cli.push = true,
+            "--insecure-registry" => {
+                for h in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cli.insecure_registries.push(h.to_owned());
+                }
             }
             "--network" => match value.as_str() {
                 "" | "default" => cli.network = Network::Default,
@@ -436,6 +453,14 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         if let Err(e) = kiri_forge::convert::reference::parse(t) {
             return Err(format!("invalid tag {t:?}: {e}"));
         }
+    }
+    for r in &cli.push_targets {
+        RegistryRef::parse(r).map_err(|e| format!("invalid registry target {r:?}: {e}"))?;
+    }
+    if cli.push && cli.tags.is_empty() && cli.push_targets.is_empty() {
+        return Err(
+            "--push / type=registry requires at least one -t/--tag or -o name=<ref>".into(),
+        );
     }
     cli.context_arg = ctx;
     Ok(Some(cli))
@@ -524,54 +549,129 @@ fn parse_named_context(spec: &str) -> Result<(String, NamedContext, Value), Stri
     ))
 }
 
-fn parse_output_spec(
-    spec: &str,
-    out: &mut OutputSpec,
-    rewrite_ts: &mut bool,
-    epoch: &mut Option<String>,
-) -> Result<(), String> {
+fn split_output_kv_pairs(spec: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in spec.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                if !cur.trim().is_empty() {
+                    parts.push(cur.trim().to_owned());
+                }
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_owned());
+    }
+    parts
+}
+
+fn parse_output_spec(spec: &str, cli: &mut BuildCli) -> Result<(), String> {
     if !spec.contains('=') {
-        *out = OutputSpec::LocalDir(PathBuf::from(spec));
+        cli.output = OutputSpec::LocalDir(PathBuf::from(spec));
         return Ok(());
     }
     let mut kind: Option<String> = None;
-    let mut dest: Option<PathBuf> = None;
-    for part in spec.split(',') {
+    let mut dest: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut push_opt: Option<bool> = None;
+
+    for part in split_output_kv_pairs(spec) {
         let (k, v) = part
             .split_once('=')
             .ok_or_else(|| format!("invalid --output option {part:?}"))?;
+        let v = v.trim().trim_matches('"');
         match k.trim() {
-            "type" => kind = Some(v.trim().to_owned()),
-            "dest" => dest = Some(PathBuf::from(v.trim())),
+            "type" => kind = Some(v.to_owned()),
+            "dest" => dest = Some(v.to_owned()),
+            "name" => {
+                for n in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    names.push(n.to_owned());
+                }
+            }
+            "push" => {
+                push_opt = Some(v.parse::<bool>().map_err(|_| format!("invalid push={v}"))?);
+            }
+            "registry.insecure" | "insecure" => {
+                let b = v.parse::<bool>().map_err(|_| format!("invalid {k}={v}"))?;
+                if b {
+                    cli.output_insecure = true;
+                }
+            }
+            "oci-mediatypes" | "unpack" => {
+                let _ = v.parse::<bool>().map_err(|_| format!("invalid {k}={v}"))?;
+            }
             "rewrite-timestamp" => {
-                *rewrite_ts = v
-                    .trim()
+                cli.rewrite_timestamp = v
                     .parse::<bool>()
                     .map_err(|_| format!("invalid rewrite-timestamp={v}"))?;
             }
-            "source-date-epoch" => *epoch = Some(v.trim().to_owned()),
+            "source-date-epoch" => cli.exporter_epoch = Some(v.to_owned()),
             other => return Err(format!("unsupported --output key {other:?}")),
         }
     }
     match kind.as_deref().unwrap_or("local") {
         "oci" => {
             let d = dest.ok_or("output type=oci requires dest=<file.tar>")?;
-            *out = OutputSpec::OciTar(d);
+            cli.output = OutputSpec::OciTar(PathBuf::from(d));
         }
         "tar" => {
             let d = dest.ok_or("output type=tar requires dest=<file.tar>")?;
-            *out = OutputSpec::DockerTar(d);
+            cli.output = OutputSpec::DockerTar(PathBuf::from(d));
         }
         "docker" => {
             if let Some(d) = dest {
-                *out = OutputSpec::DockerTar(d);
+                cli.output = OutputSpec::DockerTar(PathBuf::from(d));
             } else {
-                *out = OutputSpec::Engine;
+                cli.output = OutputSpec::Engine;
             }
         }
         "local" => {
             let d = dest.ok_or("output type=local requires dest=<dir>")?;
-            *out = OutputSpec::LocalDir(d);
+            cli.output = OutputSpec::LocalDir(PathBuf::from(d));
+        }
+        "registry" => {
+            cli.output = OutputSpec::Registry;
+            cli.push = push_opt.unwrap_or(true);
+            if let Some(d) = dest.filter(|s| !s.is_empty()) {
+                names.push(d);
+            }
+            for n in names {
+                if !cli.push_targets.contains(&n) {
+                    cli.push_targets.push(n.clone());
+                }
+                if let Ok(parsed) = kiri_forge::convert::reference::parse(&n)
+                    && parsed.digest.is_empty()
+                    && !cli.tags.contains(&n)
+                {
+                    cli.tags.push(n);
+                }
+            }
+        }
+        "image" => {
+            cli.output = OutputSpec::Image;
+            if let Some(p) = push_opt {
+                cli.push = p;
+            }
+            if let Some(d) = dest.filter(|s| !s.is_empty()) {
+                names.push(d);
+            }
+            for n in names {
+                if !cli.push_targets.contains(&n) {
+                    cli.push_targets.push(n.clone());
+                }
+                if let Ok(parsed) = kiri_forge::convert::reference::parse(&n)
+                    && parsed.digest.is_empty()
+                    && !cli.tags.contains(&n)
+                {
+                    cli.tags.push(n);
+                }
+            }
         }
         other => return Err(format!("unsupported --output type {other:?}")),
     }
@@ -616,17 +716,21 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
         dockerfile_text = Some(String::from_utf8_lossy(&t).into_owned());
     }
 
-    let wants_standalone =
-        cli.standalone || cli.oci_dir.is_some() || !matches!(cli.output, OutputSpec::Engine);
+    let wants_standalone = cli.standalone
+        || cli.push
+        || cli.oci_dir.is_some()
+        || !matches!(cli.output, OutputSpec::Engine);
 
     if !wants_standalone {
-        let Some(sock) = discover_engine_socket() else {
-            eprintln!(
-                "ERROR: failed to build: no Kiri or Docker socket found (pass -o type=tar,dest=out.tar or -o type=oci,dest=out.tar for standalone export)"
-            );
-            return Err(1);
-        };
-        return run_engine_build(&cli, dockerfile_text, &sock);
+        let explicit_socket = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
+        if let Some(sock) = discover_engine_socket()
+            && (explicit_socket || std::os::unix::net::UnixStream::connect(&sock).is_ok())
+        {
+            return run_engine_build(&cli, dockerfile_text, &sock);
+        }
+        // No Kiri or Docker socket is running on this host: automatically
+        // run standalone using LocalStore + RegistrySource!
     }
 
     run_standalone_build(&cli, dockerfile_text, None)
@@ -862,6 +966,9 @@ fn default_standalone_state_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(d));
     }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("kiri-forge"));
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|h| h.join(".cache/kiri-forge"))
@@ -922,60 +1029,6 @@ fn run_standalone_build(
     }
     let _work_guard = WorkGuard(work.clone());
 
-    let abs_context = match std::path::absolute(Path::new(&cli.context_arg)) {
-        Ok(p) if p.exists() => p.canonicalize().unwrap_or(p),
-        _ => {
-            eprintln!(
-                "ERROR: failed to build: unable to prepare context: path {:?} not found",
-                cli.context_arg
-            );
-            return Err(1);
-        }
-    };
-
-    let (dockerfile_bytes, dockerfile_name) = match dockerfile_text {
-        Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
-        None => {
-            let rel_or_abs = cli.dockerfile.as_deref().unwrap_or("Dockerfile");
-            let p = if rel_or_abs.starts_with('/') {
-                PathBuf::from(rel_or_abs)
-            } else if cli.dockerfile.is_some() {
-                std::path::absolute(Path::new(rel_or_abs))
-                    .unwrap_or_else(|_| PathBuf::from(rel_or_abs))
-            } else {
-                abs_context.join("Dockerfile")
-            };
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Dockerfile")
-                .to_owned();
-            match fs::read(&p) {
-                Ok(b) => (b, name),
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && p.file_name().is_some_and(|n| n == "Dockerfile") =>
-                {
-                    match fs::read(p.with_file_name("dockerfile")) {
-                        Ok(b) => (b, "dockerfile".to_owned()),
-                        Err(_) => {
-                            eprintln!(
-                                "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
-                            );
-                            return Err(1);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e}"
-                    );
-                    return Err(1);
-                }
-            }
-        }
-    };
-
     let mut normalized_tags = Vec::new();
     for t in &cli.tags {
         let r = match kiri_forge::convert::reference::parse_normalized_named(t) {
@@ -1020,8 +1073,109 @@ fn run_standalone_build(
         None
     };
 
+    let mut reg_cfg = RegistryConfig::from_env();
+    for h in &cli.insecure_registries {
+        reg_cfg.add_insecure_host(h);
+    }
+    if cli.output_insecure {
+        reg_cfg.allow_insecure = true;
+    }
+    let reg_client = RegistryClient::new(reg_cfg);
+    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)));
+
     let host = host_platform_for_standalone(daemon_client.is_some());
-    let images = StandaloneImageSource::new(cli.oci_dir.clone(), daemon_client.clone());
+    let images = StandaloneImageSource::with_registry(
+        cli.oci_dir.clone(),
+        daemon_client.clone(),
+        reg_source,
+    );
+
+    let is_url_context = (cli.context_arg.starts_with("http://")
+        || cli.context_arg.starts_with("https://"))
+        && matches!(
+            kiri_forge::convert::git::parse_git_ref(&cli.context_arg),
+            Ok(None)
+        );
+
+    let mut context_tree: Option<kiri_forge::copy::Tree> = None;
+    let mut context_epoch: Option<i64> = None;
+    let mut context_is_engines = false;
+
+    let (abs_context, dockerfile_bytes, dockerfile_name) = if is_url_context {
+        match prepare_remote_url_context(
+            &cli.context_arg,
+            cli.dockerfile.as_deref(),
+            dockerfile_text,
+            &work,
+            &images,
+        ) {
+            Ok((ctx_path, df_bytes, df_name, tree_opt, epoch_opt)) => {
+                context_tree = tree_opt;
+                context_epoch = epoch_opt;
+                context_is_engines = true;
+                (ctx_path, df_bytes, df_name)
+            }
+            Err(m) => {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+        }
+    } else {
+        let abs_ctx = match std::path::absolute(Path::new(&cli.context_arg)) {
+            Ok(p) if p.exists() => p.canonicalize().unwrap_or(p),
+            _ => {
+                eprintln!(
+                    "ERROR: failed to build: unable to prepare context: path {:?} not found",
+                    cli.context_arg
+                );
+                return Err(1);
+            }
+        };
+        let (df_bytes, df_name) = match dockerfile_text {
+            Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
+            None => {
+                let rel_or_abs = cli.dockerfile.as_deref().unwrap_or("Dockerfile");
+                let p = if rel_or_abs.starts_with('/') {
+                    PathBuf::from(rel_or_abs)
+                } else if cli.dockerfile.is_some() {
+                    std::path::absolute(Path::new(rel_or_abs))
+                        .unwrap_or_else(|_| PathBuf::from(rel_or_abs))
+                } else {
+                    abs_ctx.join("Dockerfile")
+                };
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Dockerfile")
+                    .to_owned();
+                match fs::read(&p) {
+                    Ok(b) => (b, name),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && p.file_name().is_some_and(|n| n == "Dockerfile") =>
+                    {
+                        match fs::read(p.with_file_name("dockerfile")) {
+                            Ok(b) => (b, "dockerfile".to_owned()),
+                            Err(_) => {
+                                eprintln!(
+                                    "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
+                                );
+                                return Err(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e}"
+                        );
+                        return Err(1);
+                    }
+                }
+            }
+        };
+        (abs_ctx, df_bytes, df_name)
+    };
+
     let runner = StandaloneStepRunner::new(
         work.join("steps"),
         Arc::clone(&store),
@@ -1034,6 +1188,11 @@ fn run_standalone_build(
     for e in &cli.allow {
         entitlements.insert(e.clone());
     }
+    let driver_work = work.join("driver");
+    if let Err(e) = fs::create_dir_all(&driver_work) {
+        eprintln!("ERROR: failed to create build driver work directory: {e}");
+        return Err(1);
+    }
     let opts = build::Options {
         target: cli.target.clone(),
         build_args: cli.build_args.clone(),
@@ -1043,10 +1202,13 @@ fn run_standalone_build(
         no_cache_filter: cli.no_cache_filter.clone(),
         platform: cli.platform.clone(),
         dockerfile_name: dockerfile_name.clone(),
-        work: work.join("driver"),
+        work: driver_work,
         entitlements,
         secrets: cli.secrets.clone(),
         named_contexts: cli.named_contexts.clone(),
+        context_tree,
+        context_epoch,
+        context_is_engines,
         rewrite_timestamp: cli.rewrite_timestamp,
         exporter_epoch: cli.exporter_epoch.clone(),
         network: cli.network,
@@ -1132,7 +1294,7 @@ fn run_standalone_build(
                 return Err(1);
             }
         }
-        OutputSpec::Engine => {
+        OutputSpec::Engine | OutputSpec::Registry | OutputSpec::Image => {
             if let Some(oci_dir) = &cli.oci_dir
                 && let Err(e) = export_oci_dir(&store, &built.id, oci_dir)
             {
@@ -1141,6 +1303,28 @@ fn run_standalone_build(
                     oci_dir.display()
                 );
                 return Err(1);
+            }
+        }
+    }
+
+    if cli.push {
+        let mut push_refs: Vec<String> = Vec::new();
+        for r in cli.push_targets.iter().chain(cli.tags.iter()) {
+            if !push_refs.contains(r) {
+                push_refs.push(r.clone());
+            }
+        }
+        for target_ref in &push_refs {
+            match reg_client.push_image(&store, &built.id, target_ref) {
+                Ok(pushed) => {
+                    if !cli.quiet {
+                        eprintln!("pushed {} ({})", pushed.reference, pushed.manifest_digest);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to push {target_ref}: {e}");
+                    return Err(1);
+                }
             }
         }
     }
@@ -1176,4 +1360,126 @@ fn run_standalone_build(
         println!("{}", built.id);
     }
     Ok(())
+}
+
+type PreparedUrlContext = (
+    PathBuf,
+    Vec<u8>,
+    String,
+    Option<kiri_forge::copy::Tree>,
+    Option<i64>,
+);
+
+fn prepare_remote_url_context(
+    url: &str,
+    dockerfile_opt: Option<&str>,
+    dockerfile_text: Option<String>,
+    work: &Path,
+    images: &StandaloneImageSource,
+) -> Result<PreparedUrlContext, String> {
+    let dl_path = work.join("remote-context-download");
+    let limits = kiri_forge::fetch::Limits::default();
+    let mut f = File::create(&dl_path).map_err(|e| e.to_string())?;
+    let reply = images
+        .fetch_url(url, &mut f)
+        .map_err(|e| format!("failed to fetch remote context {url}: {e}"))?;
+    drop(f);
+    if !(200..300).contains(&reply.status) {
+        return Err(format!(
+            "remote context {url} returned HTTP {}",
+            reply.status
+        ));
+    }
+    let last_modified = reply.last_modified.as_deref().and_then(build::http_time);
+
+    let mut head = Vec::with_capacity(1024);
+    File::open(&dl_path)
+        .and_then(|f| f.take(1024).read_to_end(&mut head))
+        .map_err(|e| e.to_string())?;
+
+    if !kiri_forge::copy::is_archive(&head) {
+        let mut raw = Vec::new();
+        File::open(&dl_path)
+            .and_then(|f| {
+                f.take(build::MAX_DOCKERFILE as u64 + 1)
+                    .read_to_end(&mut raw)
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&dl_path);
+        let df_bytes = match dockerfile_text {
+            Some(t) => t.into_bytes(),
+            None => {
+                if std::str::from_utf8(&raw).is_err() {
+                    return Err("the context URL's Dockerfile is not UTF-8".into());
+                }
+                raw
+            }
+        };
+        let empty_ctx = work.join("empty-url-ctx");
+        fs::create_dir_all(&empty_ctx).map_err(|e| e.to_string())?;
+        return Ok((
+            empty_ctx,
+            df_bytes,
+            "Dockerfile".to_owned(),
+            None,
+            last_modified,
+        ));
+    }
+
+    let tree_dir = work.join("remote-url-tree");
+    fs::create_dir_all(&tree_dir).map_err(|e| e.to_string())?;
+    let tree = kiri_forge::copy::Tree::new(&tree_dir);
+    let unpack_limits = kiri_forge::copy::ContextLimits {
+        bytes: limits.bytes,
+        entries: limits.entries,
+        time: limits.total_time,
+        cancel: Default::default(),
+    };
+    let newest = kiri_forge::copy::unpack_context(&dl_path, &tree, &unpack_limits)
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&dl_path);
+
+    let (df_bytes, df_name) = match dockerfile_text {
+        Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
+        None => {
+            let want = dockerfile_opt.unwrap_or("Dockerfile");
+            let max = build::MAX_DOCKERFILE as u64 + 1;
+            match tree.read_file_max(want, max) {
+                Ok(b) => {
+                    let n = Path::new(want)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Dockerfile")
+                        .to_owned();
+                    (b, n)
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && Path::new(want)
+                            .file_name()
+                            .is_some_and(|n| n == "Dockerfile") =>
+                {
+                    let lower = want
+                        .strip_suffix("Dockerfile")
+                        .map(|d| format!("{d}dockerfile"))
+                        .unwrap_or_else(|| "dockerfile".into());
+                    let b = tree.read_file_max(&lower, max).map_err(|_| {
+                        format!("failed to read dockerfile: open {want}: no such file or directory")
+                    })?;
+                    (b, "dockerfile".to_owned())
+                }
+                Err(e) => {
+                    return Err(format!("failed to read dockerfile: open {want}: {e}"));
+                }
+            }
+        }
+    };
+    let root_path = tree.path().to_path_buf();
+    Ok((
+        root_path,
+        df_bytes,
+        df_name,
+        Some(tree),
+        last_modified.or(newest),
+    ))
 }
