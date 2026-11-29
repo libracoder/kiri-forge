@@ -140,6 +140,13 @@ pub struct Options {
     /// uses is then made here with the answers the child got. None plans
     /// here only (tests, and tools that take a plan's risk themselves).
     pub planner: Option<Arc<crate::isolate::Planner>>,
+    /// Prefix step names with the target platform (set during multi-platform builds).
+    pub multi_platform: bool,
+    /// Allow stages targeting a foreign platform when they have no `RUN` steps.
+    pub allow_foreign_no_run: bool,
+    /// Keep layer diff_ids and step cache traces even when `no_cache` is true
+    /// (used when `--no-cache` is combined with `--cache-to`).
+    pub export_cache: bool,
 }
 
 /// Secrets show their ids only, and URLs no password: options end up in
@@ -147,7 +154,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Every field named: a new one cannot be printed by accident.
-        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner } = self;
+        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner, multi_platform, allow_foreign_no_run, export_cache } = self;
         f.debug_struct("Options")
             .field("target", target)
             .field("build_args", build_args)
@@ -180,6 +187,9 @@ impl std::fmt::Debug for Options {
             .field("ulimits", ulimits)
             .field("copy_context_binds", copy_context_binds)
             .field("planner", planner)
+            .field("multi_platform", multi_platform)
+            .field("allow_foreign_no_run", allow_foreign_no_run)
+            .field("export_cache", export_cache)
             .finish()
     }
 }
@@ -270,6 +280,12 @@ pub struct Built {
     /// The image id: the config's digest.
     pub id: Digest,
     pub steps: Vec<StepReport>,
+    /// Step cache entries touched or produced during this build.
+    pub cache_traces: Vec<crate::cache_export::ExportedTrace>,
+    /// Uncompressed layer diff_ids of the exported image, bottom first.
+    pub layer_diff_ids: Vec<Digest>,
+    /// All unique layer diff_ids across every built stage.
+    pub all_layer_diff_ids: Vec<Digest>,
 }
 
 /// One step with a progress line: taken from the cache or run, and how long.
@@ -316,6 +332,7 @@ pub fn resolve_in_context(root: &crate::context::Root, rel: &str) -> Option<Stri
 /// Builds the image `dockerfile` describes from the folder `context`.
 pub fn build(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>, on_event: &mut dyn FnMut(Event<'_>)) -> Result<Outcome, BuildError> {
     if !opts.work.as_os_str().is_empty() {
+        std::fs::create_dir_all(&opts.work).map_err(|e| BuildError::msg(format!("the build's work folder: {e}")))?;
         return build_in(dockerfile, context, opts, ports, on_event);
     }
     let work = crate::private::dir(&std::env::temp_dir(), "kiri-forge-work").map_err(|e| BuildError::msg(format!("the build's work folder: {e}")))?;
@@ -335,7 +352,7 @@ impl Drop for RemoveOnDrop {
 
 fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>, on_event: &mut dyn FnMut(Event<'_>)) -> Result<Outcome, BuildError> {
     let began = Instant::now();
-    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), exported_stages: Default::default(), cancel: opts.cancel.clone() };
+    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), exported_stages: Default::default(), traces: Default::default(), cancel: opts.cancel.clone() };
     let mut d = seed.driver(on_event);
     // BuildKit's limit on the Dockerfile, the gRPC message size it would
     // be read in (dockerui readfile.go).
@@ -358,11 +375,11 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         labels: opts.labels.clone(),
         // Given, it is the target as BuildKit takes it (no platform guessed
         // from the base image); BUILDPLATFORM stays the host's either way.
-        platform: opts.platform.as_deref().filter(|p| !p.is_empty()).and_then(|p| check::target_platform(p, &runs)),
+        platform: opts.platform.as_deref().filter(|p| !p.is_empty()).and_then(|p| check::target_platform(p, &runs, opts.allow_foreign_no_run)),
         // Normalized, as BuildKit's worker lists its own: an arm64 host is
         // `linux/arm64` (its v8 dropped), never `linux/arm64/v8`.
         build_platform: convert::platform::normalize(&convert::platform::Platform::new(&opts.host.os, &opts.host.architecture, &opts.host.variant)),
-        multi_platform: false,
+        multi_platform: opts.multi_platform,
         dockerignore: if opts.context_tree.is_some() { Vec::new() } else { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused()) },
         named_contexts: opts
             .named_contexts
@@ -475,8 +492,19 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         Err(Stop::Failed(e)) => return Err(e),
         Err(Stop::Unsupported(r)) => return Ok(Outcome::Unsupported(r)),
     };
-    let id = d.export(&plan, &built)?;
-    Ok(Outcome::Built(Built { id, steps: d.reports }))
+    let (id, layer_diff_ids) = d.export(&plan, &built)?;
+    let mut all_layer_diff_ids = layer_diff_ids.clone();
+    for st in d.stages.values() {
+        for l in &st.layers {
+            if let Ok(diff_id) = d.ports.store.diff_id(l)
+                && !all_layer_diff_ids.contains(&diff_id)
+            {
+                all_layer_diff_ids.push(diff_id);
+            }
+        }
+    }
+    let cache_traces = d.traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, layer_diff_ids, all_layer_diff_ids }))
 }
 
 /// BuildKit's limit on a Dockerfile (dockerui readfile.go): a caller
@@ -742,6 +770,7 @@ struct Seed<'a> {
     announced: Arc<Mutex<HashMap<String, usize>>>,
     from_cached: Arc<Mutex<std::collections::HashSet<usize>>>,
     exported_stages: Arc<std::collections::HashSet<usize>>,
+    traces: Arc<Mutex<Vec<crate::cache_export::ExportedTrace>>>,
     cancel: ports::Cancel,
 }
 
@@ -773,6 +802,7 @@ impl<'a> Seed<'a> {
             announced: self.announced,
             from_cached: self.from_cached,
             exported_stages: self.exported_stages,
+            traces: self.traces,
             current_stage: None,
             cancel: self.cancel,
             ignore_cache: false,
@@ -816,6 +846,8 @@ struct Driver<'a, 'e> {
     from_cached: Arc<Mutex<std::collections::HashSet<usize>>>,
     /// Stages whose layers are part of `plan.target`'s exported layer chain.
     exported_stages: Arc<std::collections::HashSet<usize>>,
+    /// Step cache records touched or created during this build.
+    traces: Arc<Mutex<Vec<crate::cache_export::ExportedTrace>>>,
     /// Index of the stage currently executing steps.
     current_stage: Option<usize>,
     /// The build's cancel, or that of the stages built beside this one.
@@ -1000,7 +1032,7 @@ impl<'a> Driver<'a, '_> {
     }
 
     fn seed(&self, cancel: &ports::Cancel) -> Seed<'a> {
-        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), exported_stages: Arc::clone(&self.exported_stages), cancel: cancel.clone() }
+        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), exported_stages: Arc::clone(&self.exported_stages), traces: Arc::clone(&self.traces), cancel: cancel.clone() }
     }
 
     /// Announces the target's vertexes as BuildKit's solver loads them:
@@ -1400,7 +1432,9 @@ impl<'a> Driver<'a, '_> {
         if let Lookup::Dropped(why) = &found {
             say(self.on_event, why);
         }
+        let in_target_chain = self.current_stage.is_some_and(|i| self.exported_stages.contains(&i));
         if let Lookup::Hit(hit) = found {
+            self.record_trace(key, hit.entry.clone(), in_target_chain);
             self.take_hit(st, key, hit);
             (self.on_event)(Event::Cached { vertex: v });
             self.report(&step.name, true, began);
@@ -1420,6 +1454,7 @@ impl<'a> Driver<'a, '_> {
                     // lookup and the claim.
                     if let Lookup::Hit(hit) = self.ports.cache.lookup_checked(&key, self.ports.store)? {
                         drop(c);
+                        self.record_trace(key, hit.entry.clone(), in_target_chain);
                         self.take_hit(st, key, hit);
                         (self.on_event)(Event::Cached { vertex: v });
                         self.report(&step.name, true, began);
@@ -1431,6 +1466,7 @@ impl<'a> Driver<'a, '_> {
                     // Taken as the store has it now; a layer lost since
                     // makes this build claim the key and run it.
                     if let Lookup::Hit(hit) = self.ports.cache.lookup_checked(&key, self.ports.store)? {
+                        self.record_trace(key, hit.entry.clone(), in_target_chain);
                         self.take_hit(st, key, hit);
                         self.done(v, began);
                         self.report(&step.name, false, began);
@@ -1478,7 +1514,7 @@ impl<'a> Driver<'a, '_> {
             return Err(canceled());
         }
         let created = go_time(now.as_secs() as i64, now.subsec_nanos());
-        if self.opts.no_cache && claim.is_none() && !self.opts.verify_layers {
+        if self.opts.no_cache && claim.is_none() && !self.opts.verify_layers && !self.opts.export_cache {
             st.folder_times.resize(st.layers.len(), Vec::new());
             st.folder_times.push(folder_times);
             st.layers.push(layer);
@@ -1502,6 +1538,7 @@ impl<'a> Driver<'a, '_> {
         if let Some(c) = claim {
             c.recorded(kept.clone());
         }
+        self.record_trace(key, kept.clone(), in_target_chain);
         // A result recorded first by another build is the one used.
         let kept_layer = match &kept.layer {
             Some(d) if kept != entry => self.ports.store.find_layer(d)?,
@@ -1524,6 +1561,14 @@ impl<'a> Driver<'a, '_> {
         self.done(v, began);
         self.report(&step.name, false, began);
         Ok(())
+    }
+
+    /// Records a step cache trace for `--cache-to` exporters.
+    fn record_trace(&self, key: CacheKey, entry: CacheEntry, in_target_chain: bool) {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(crate::cache_export::ExportedTrace { key, entry, in_target_chain });
     }
 
     /// A step's result taken from the cache.
@@ -2085,7 +2130,7 @@ impl<'a> Driver<'a, '_> {
             return Err(e.into());
         }
         let folder = outcome.changes.ok_or_else(failed)?;
-        let mode = if self.opts.no_cache && !self.opts.verify_layers {
+        let mode = if self.opts.no_cache && !self.opts.verify_layers && !self.opts.export_cache {
             match self.current_stage {
                 Some(i) if !self.exported_stages.contains(&i) => ports::StepLayerMode::Ephemeral,
                 Some(_) => ports::StepLayerMode::Pipelined,
@@ -2137,15 +2182,18 @@ impl<'a> Driver<'a, '_> {
     }
 
     /// The image config with its layers and times, recorded in the store.
-    fn export(&mut self, plan: &plan::Plan, built: &StageResult) -> Result<Digest, BuildError> {
+    fn export(&mut self, plan: &plan::Plan, built: &StageResult) -> Result<(Digest, Vec<Digest>), BuildError> {
         let began = Instant::now();
         let _t = crate::timing::span("export");
         let v = self.start("exporting to image");
         let mut image = plan.image.clone();
         let built = &self.rewrite_times(built, v)?;
         let mut diff_ids = Vec::with_capacity(built.layers.len());
+        let mut parsed_diff_ids = Vec::with_capacity(built.layers.len());
         for l in &built.layers {
-            diff_ids.push(self.ports.store.diff_id(l)?.to_string());
+            let d = self.ports.store.diff_id(l)?;
+            diff_ids.push(d.to_string());
+            parsed_diff_ids.push(d);
         }
         if self.opts.verify_layers {
             for (l, made) in built.layers.iter().zip(&built.created) {
@@ -2187,7 +2235,7 @@ impl<'a> Driver<'a, '_> {
             (self.on_event)(Event::Status { vertex: v, text: &format!("naming to {t}") });
         }
         self.done(v, began);
-        Ok(id)
+        Ok((id, parsed_diff_ids))
     }
 }
 

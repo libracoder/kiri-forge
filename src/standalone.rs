@@ -47,11 +47,79 @@ const REF_ANNOTATION: &str = "org.opencontainers.image.ref.name";
 
 // ---- 1. Local content-addressed layer & image store ----
 
+/// Cached file metadata for fast O(1) layer existence checks on warm builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayerStat {
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    ino: u64,
+}
+
+impl LayerStat {
+    fn of(meta: &fs::Metadata) -> Self {
+        LayerStat {
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn parse(line: &str) -> Option<(Digest, LayerStat)> {
+        let mut parts = line.split_whitespace();
+        let d = Digest::parse(parts.next()?).ok()?;
+        let stat = LayerStat {
+            size: parts.next()?.parse().ok()?,
+            mtime_sec: parts.next()?.parse().ok()?,
+            mtime_nsec: parts.next()?.parse().ok()?,
+            ctime_sec: parts.next()?.parse().ok()?,
+            ctime_nsec: parts.next()?.parse().ok()?,
+            ino: parts.next()?.parse().ok()?,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((d, stat))
+    }
+
+    fn format(&self, d: &Digest) -> String {
+        format!(
+            "{} {} {} {} {} {} {}\n",
+            d.as_str(),
+            self.size,
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+            self.ino
+        )
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn verify_layers_env() -> bool {
+    matches!(
+        std::env::var("KIRI_BUILD_VERIFY").as_deref(),
+        Ok("1" | "true")
+    )
+}
+
 /// Local content-addressed layer and image store backed by a folder on disk.
 #[derive(Debug)]
 pub struct LocalStore {
     root: PathBuf,
     index: Mutex<BTreeSet<Digest>>,
+    stats: Mutex<HashMap<Digest, LayerStat>>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
     tmp_n: AtomicU64,
 }
@@ -59,7 +127,7 @@ pub struct LocalStore {
 impl LocalStore {
     /// Opens or initializes a [`LocalStore`] at `root`.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
-        for sub in ["layers", "images", "tmp"] {
+        for sub in ["layers", "unpacked", "images", "refs", "tmp"] {
             fs::create_dir_all(root.join(sub))?;
         }
         let mut index = BTreeSet::new();
@@ -74,12 +142,144 @@ impl LocalStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        let mut stats = HashMap::new();
+        if let Ok(text) = fs::read_to_string(root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && index.contains(&d)
+                {
+                    stats.insert(d, st);
+                }
+            }
+        }
         Ok(LocalStore {
             root: root.to_path_buf(),
             index: Mutex::new(index),
+            stats: Mutex::new(stats),
             images: Mutex::new(HashMap::new()),
             tmp_n: AtomicU64::new(0),
         })
+    }
+
+    /// Root folder of this [`LocalStore`].
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Every layer digest currently indexed in the store.
+    pub fn layers_list(&self) -> Vec<Digest> {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Byte size on disk of the layer identified by `diff_id`, if present.
+    pub fn layer_size(&self, diff_id: &Digest) -> Option<u64> {
+        if !self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(diff_id)
+        {
+            return None;
+        }
+        fs::metadata(self.layer_path(diff_id)).ok().map(|m| m.len())
+    }
+
+    /// Streams and verifies the uncompressed tar of layer `diff_id` into `out`.
+    pub fn read_layer_by_digest(&self, diff_id: &Digest, out: &mut dyn Write) -> Result<u64, Error> {
+        self.read_layer(&LayerId(diff_id.to_string()), out)
+    }
+
+    /// Removes `digests` from the layer index and deletes their files and any unpacked caches.
+    pub fn remove_layers(&self, digests: &[Digest]) -> Result<usize, Error> {
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        for d in digests {
+            let had = index.remove(d);
+            stats.remove(d);
+            let tar = self.layer_path(d);
+            if fs::remove_file(&tar).is_ok() || had {
+                removed += 1;
+            }
+            let unpacked = self.root.join("unpacked").join(d.hex());
+            if unpacked.exists() {
+                let _ = fs::remove_dir_all(&unpacked);
+            }
+        }
+        self.write_index(&index)?;
+        self.write_stats(&stats)?;
+        Ok(removed)
+    }
+
+    /// Records a named reference (`refs/<sha256>.json`) pointing to an image or multi-platform index.
+    pub fn record_ref(
+        &self,
+        reference: &str,
+        id: &Digest,
+        manifests: &[Digest],
+    ) -> Result<(), Error> {
+        let familiar = familiar_tags(&[reference.to_owned()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| reference.to_owned());
+        let key = Digest::of(reference.as_bytes());
+        let ref_path = self.root.join("refs").join(format!("{}.json", key.hex()));
+        let manifest_list: Vec<&str> = manifests.iter().map(Digest::as_str).collect();
+        if let Ok(existing) = fs::read(&ref_path)
+            && let Ok(v) = serde_json::from_slice::<Value>(&existing)
+            && v["id"].as_str() == Some(id.as_str())
+            && v["ref"].as_str() == Some(reference)
+            && v["manifests"]
+                .as_array()
+                .is_some_and(|a| a.iter().filter_map(|x| x.as_str()).eq(manifest_list.iter().copied()))
+        {
+            return Ok(());
+        }
+        let disk = json!({
+            "ref": reference,
+            "familiar": familiar,
+            "id": id.as_str(),
+            "manifests": manifest_list,
+            "updated_at": now_secs(),
+        });
+        fs::create_dir_all(self.root.join("refs"))?;
+        write_atomic(&ref_path, disk.to_string().as_bytes())?;
+        Ok(())
+    }
+
+    /// Records a multi-platform OCI Image Index metadata file and its tag references.
+    pub fn record_multi_index(
+        &self,
+        index_id: &Digest,
+        index_bytes: &[u8],
+        platform_ids: &[Digest],
+        names: &[String],
+    ) -> Result<(), Error> {
+        let indexes_dir = self.root.join("indexes");
+        fs::create_dir_all(&indexes_dir)?;
+        let disk = json!({
+            "id": index_id.as_str(),
+            "index_b64": crate::rpc::b64::encode(index_bytes),
+            "manifests": platform_ids.iter().map(Digest::as_str).collect::<Vec<_>>(),
+            "names": names,
+            "updated_at": now_secs(),
+        });
+        write_atomic(
+            &indexes_dir.join(format!("{}.json", index_id.hex())),
+            disk.to_string().as_bytes(),
+        )?;
+        for name in names {
+            self.record_ref(name, index_id, platform_ids)?;
+        }
+        Ok(())
     }
 
     /// Retrieves a recorded image by its config digest.
@@ -120,12 +320,18 @@ impl LocalStore {
     fn id_digest(&self, layer: &LayerId) -> Result<Digest, Error> {
         let d =
             Digest::parse(&layer.0).map_err(|_| Error::NotFound(format!("layer {}", layer.0)))?;
-        if self
-            .index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&d)
-        {
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.contains(&d) {
+            return Ok(d);
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(parsed) = Digest::parse(line.trim()) {
+                    index.insert(parsed);
+                }
+            }
+        }
+        if index.contains(&d) {
             Ok(d)
         } else {
             Err(Error::NotFound(format!("layer {d}")))
@@ -135,6 +341,13 @@ impl LocalStore {
     fn write_index(&self, index: &BTreeSet<Digest>) -> io::Result<()> {
         let text: String = index.iter().map(|d| format!("{d}\n")).collect();
         write_atomic(&self.root.join("layers.index"), text.as_bytes())
+    }
+
+    fn write_stats(&self, stats: &HashMap<Digest, LayerStat>) -> io::Result<()> {
+        let mut keys: Vec<&Digest> = stats.keys().collect();
+        keys.sort();
+        let text: String = keys.into_iter().map(|d| stats[d].format(d)).collect();
+        write_atomic(&self.root.join("layers.stats"), text.as_bytes())
     }
 
     fn commit(
@@ -167,11 +380,22 @@ impl LocalStore {
     }
 
     fn publish(&self, tmp: &Path, d: &Digest) -> Result<(), Error> {
-        fs::rename(tmp, self.layer_path(d))?;
+        let dst = self.layer_path(d);
+        fs::rename(tmp, &dst)?;
         File::open(self.root.join("layers"))?.sync_all()?;
+        let stat = fs::metadata(&dst).ok().map(|m| LayerStat::of(&m));
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        if index.insert(d.clone()) {
+        let inserted = index.insert(d.clone());
+        if inserted {
             self.write_index(&index)?;
+        }
+        drop(index);
+        if let Some(st) = stat {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if stats.get(d) != Some(&st) {
+                stats.insert(d.clone(), st);
+                let _ = self.write_stats(&stats);
+            }
         }
         Ok(())
     }
@@ -248,6 +472,32 @@ impl LayerStore for LocalStore {
             return Ok(None);
         }
         let p = self.layer_path(diff_id);
+        let Ok(meta) = fs::metadata(&p) else {
+            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if index.remove(diff_id) {
+                let _ = self.write_index(&index);
+            }
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if stats.remove(diff_id).is_some() {
+                let _ = self.write_stats(&stats);
+            }
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let cur_stat = LayerStat::of(&meta);
+        if !verify_layers_env() {
+            let matched = self
+                .stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(diff_id)
+                .is_some_and(|s| s == &cur_stat);
+            if matched {
+                return Ok(Some(LayerId(diff_id.to_string())));
+            }
+        }
         match File::open(&p) {
             Ok(mut f) => {
                 let mut h = Sha256::new();
@@ -260,21 +510,30 @@ impl LayerStore for LocalStore {
                     h.update(&buf[..n]);
                 }
                 if &Digest::from_hash(&h.finalize()) == diff_id {
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    if stats.get(diff_id) != Some(&cur_stat) {
+                        stats.insert(diff_id.clone(), cur_stat);
+                        let _ = self.write_stats(&stats);
+                    }
                     Ok(Some(LayerId(diff_id.to_string())))
                 } else {
-                    self.index
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(diff_id);
+                    let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                    if index.remove(diff_id) {
+                        let _ = self.write_index(&index);
+                    }
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    if stats.remove(diff_id).is_some() {
+                        let _ = self.write_stats(&stats);
+                    }
                     let _ = fs::remove_file(&p);
                     Ok(None)
                 }
             }
             Err(_) => {
-                self.index
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(diff_id);
+                let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                if index.remove(diff_id) {
+                    let _ = self.write_index(&index);
+                }
                 Ok(None)
             }
         }
@@ -435,16 +694,20 @@ impl LayerStore for LocalStore {
             ));
         }
         let id = Digest::of(&image.config);
-        let disk = json!({
-            "id": id.as_str(),
-            "config_b64": crate::rpc::b64::encode(&image.config),
-            "layers": image.layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
-            "names": image.names,
-        });
-        write_atomic(
-            &self.root.join("images").join(format!("{}.json", id.hex())),
-            disk.to_string().as_bytes(),
-        )?;
+        let img_path = self.root.join("images").join(format!("{}.json", id.hex()));
+        if !img_path.is_file() {
+            let disk = json!({
+                "id": id.as_str(),
+                "config_b64": crate::rpc::b64::encode(&image.config),
+                "layers": image.layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
+                "names": image.names,
+                "created_at": now_secs(),
+            });
+            write_atomic(&img_path, disk.to_string().as_bytes())?;
+        }
+        for name in &image.names {
+            self.record_ref(name, &id, std::slice::from_ref(&id))?;
+        }
         self.images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -472,7 +735,7 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", crate::private::random_hex(6)));
     let tmp = path.with_file_name(tmp_name);
@@ -874,11 +1137,22 @@ pub fn export_docker_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> 
     r
 }
 
-fn build_oci_metadata(
+struct BuiltOciManifest {
+    image_id: Digest,
+    rec: ImageRecord,
+    manifest_bytes: Vec<u8>,
+    manifest_digest: Digest,
+    platform: serde_json::Map<String, Value>,
+}
+
+fn build_oci_manifest_part(
     store: &LocalStore,
     image_id: &Digest,
-    rec: &ImageRecord,
-) -> Result<(Vec<u8>, Digest, Vec<u8>), Error> {
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<BuiltOciManifest, Error> {
+    let rec = store
+        .recorded_image(image_id)
+        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
     let mut layer_descs = Vec::with_capacity(rec.layers.len());
     for l in &rec.layers {
         let d = store.diff_id(l)?;
@@ -897,12 +1171,19 @@ fn build_oci_metadata(
         "digest": image_id.as_str(),
         "size": rec.config.len(),
     });
-    let manifest_val = json!({
+    let mut manifest_val = json!({
         "schemaVersion": 2,
         "mediaType": OCI_MANIFEST,
         "config": config_desc,
         "layers": layer_descs,
     });
+    if !manifest_annotations.is_empty() {
+        let ann: serde_json::Map<String, Value> = manifest_annotations
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        manifest_val["annotations"] = Value::Object(ann);
+    }
     let manifest_bytes =
         serde_json::to_vec(&manifest_val).map_err(|e| io::Error::other(e.to_string()))?;
     let manifest_digest = Digest::of(&manifest_bytes);
@@ -918,16 +1199,40 @@ fn build_oci_metadata(
     if let Some(var) = cfg_json["variant"].as_str().filter(|s| !s.is_empty()) {
         platform.insert("variant".into(), json!(var));
     }
+    if let Some(os_ver) = cfg_json["os.version"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("os.version".into(), json!(os_ver));
+    }
+    if let Some(feats) = cfg_json["os.features"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        platform.insert("os.features".into(), Value::Array(feats.clone()));
+    }
 
-    let tags = familiar_tags(&rec.names);
+    Ok(BuiltOciManifest {
+        image_id: image_id.clone(),
+        rec,
+        manifest_bytes,
+        manifest_digest,
+        platform,
+    })
+}
+
+fn build_oci_metadata(
+    store: &LocalStore,
+    image_id: &Digest,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(BuiltOciManifest, Vec<u8>), Error> {
+    let part = build_oci_manifest_part(store, image_id, manifest_annotations)?;
+    let tags = familiar_tags(&part.rec.names);
     let manifests: Vec<Value> = if tags.is_empty() {
         let mut desc = json!({
             "mediaType": OCI_MANIFEST,
-            "digest": manifest_digest.as_str(),
-            "size": manifest_bytes.len(),
+            "digest": part.manifest_digest.as_str(),
+            "size": part.manifest_bytes.len(),
         });
-        if !platform.is_empty() {
-            desc["platform"] = Value::Object(platform);
+        if !part.platform.is_empty() {
+            desc["platform"] = Value::Object(part.platform.clone());
         }
         vec![desc]
     } else {
@@ -935,15 +1240,15 @@ fn build_oci_metadata(
             .map(|t| {
                 let mut desc = json!({
                     "mediaType": OCI_MANIFEST,
-                    "digest": manifest_digest.as_str(),
-                    "size": manifest_bytes.len(),
+                    "digest": part.manifest_digest.as_str(),
+                    "size": part.manifest_bytes.len(),
                     "annotations": {
                         REF_ANNOTATION: t,
                         "io.containerd.image.name": t,
                     },
                 });
-                if !platform.is_empty() {
-                    desc["platform"] = Value::Object(platform.clone());
+                if !part.platform.is_empty() {
+                    desc["platform"] = Value::Object(part.platform.clone());
                 }
                 desc
             })
@@ -957,15 +1262,170 @@ fn build_oci_metadata(
     });
     let index_bytes =
         serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
-    Ok((manifest_bytes, manifest_digest, index_bytes))
+    Ok((part, index_bytes))
+}
+
+/// Assembled multi-platform OCI Image Index (`application/vnd.oci.image.index.v1+json`)
+/// ready for OCI layout export or registry push.
+#[derive(Debug)]
+pub struct MultiOciIndex {
+    /// `(manifest_digest, manifest_json_bytes)` for each target platform.
+    pub manifests: Vec<(Digest, Vec<u8>)>,
+    /// Canonical JSON bytes of the OCI Image Index referencing each platform manifest.
+    pub index_bytes: Vec<u8>,
+    /// SHA-256 digest of [`MultiOciIndex::index_bytes`].
+    pub index_digest: Digest,
+}
+
+struct MultiLayoutParts {
+    parts: Vec<BuiltOciManifest>,
+    index_bytes: Vec<u8>,
+    index_digest: Digest,
+    top_index_bytes: Vec<u8>,
+    has_tagged_wrapper: bool,
+}
+
+fn assemble_multi_oci_parts(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<(Vec<BuiltOciManifest>, Vec<u8>, Digest), Error> {
+    if image_ids.is_empty() {
+        return Err(Error::Refused(
+            "multi-platform OCI index requires at least one platform image".into(),
+        ));
+    }
+    let empty = BTreeMap::new();
+    let mut parts = Vec::with_capacity(image_ids.len());
+    let mut platform_descs = Vec::with_capacity(image_ids.len());
+    for (idx, id) in image_ids.iter().enumerate() {
+        let ann = per_platform_annotations.get(idx).unwrap_or(&empty);
+        let part = build_oci_manifest_part(store, id, ann)?;
+        let mut desc = json!({
+            "mediaType": OCI_MANIFEST,
+            "digest": part.manifest_digest.as_str(),
+            "size": part.manifest_bytes.len(),
+        });
+        if !part.platform.is_empty() {
+            desc["platform"] = Value::Object(part.platform.clone());
+        }
+        platform_descs.push(desc);
+        parts.push(part);
+    }
+    let index_val = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": platform_descs,
+    });
+    let index_bytes =
+        serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
+    let index_digest = Digest::of(&index_bytes);
+    Ok((parts, index_bytes, index_digest))
+}
+
+/// Assembles a multi-platform OCI Image Index (`application/vnd.oci.image.index.v1+json`)
+/// from multiple built single-platform images in `store`.
+pub fn build_multi_oci_index(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<MultiOciIndex, Error> {
+    let (parts, index_bytes, index_digest) =
+        assemble_multi_oci_parts(store, image_ids, per_platform_annotations)?;
+    let manifests = parts
+        .into_iter()
+        .map(|p| (p.manifest_digest, p.manifest_bytes))
+        .collect();
+    Ok(MultiOciIndex {
+        manifests,
+        index_bytes,
+        index_digest,
+    })
 }
 
 /// Exports an OCI Image Layout 1.0.0 tar archive (`oci-layout`, `index.json`, `blobs/sha256/...`) to `dest`.
 pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Result<(), Error> {
-    let rec = store
-        .recorded_image(image_id)
-        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
-    let (manifest_bytes, manifest_digest, index_bytes) = build_oci_metadata(store, image_id, &rec)?;
+    export_oci_tar_with_annotations(store, image_id, dest, &BTreeMap::new())
+}
+
+/// Exports an OCI Image Layout 1.0.0 tar archive with optional manifest annotations (e.g. inline cache).
+pub fn export_oci_tar_with_annotations(
+    store: &LocalStore,
+    image_id: &Digest,
+    dest: &Path,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let (part, index_bytes) = build_oci_metadata(store, image_id, manifest_annotations)?;
+    write_oci_tar_parts(store, &[part], &index_bytes, None, dest)
+}
+
+/// Exports a multi-platform OCI Image Layout 1.0.0 tar archive with an OCI Image Index to `dest`.
+pub fn export_multi_oci_tar(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    dest: &Path,
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<Digest, Error> {
+    let layout = build_multi_layout_parts(store, image_ids, tags, per_platform_annotations)?;
+    let extra_blob = layout
+        .has_tagged_wrapper
+        .then_some((&layout.index_digest, layout.index_bytes.as_slice()));
+    write_oci_tar_parts(store, &layout.parts, &layout.top_index_bytes, extra_blob, dest)?;
+    Ok(layout.index_digest)
+}
+
+fn build_multi_layout_parts(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<MultiLayoutParts, Error> {
+    let (parts, index_bytes, index_digest) =
+        assemble_multi_oci_parts(store, image_ids, per_platform_annotations)?;
+
+    let fam = familiar_tags(tags);
+    let has_tagged_wrapper = !fam.is_empty();
+    let top_index_bytes = if !has_tagged_wrapper {
+        index_bytes.clone()
+    } else {
+        let entries: Vec<Value> = fam
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "mediaType": OCI_INDEX,
+                    "digest": index_digest.as_str(),
+                    "size": index_bytes.len(),
+                    "annotations": {
+                        REF_ANNOTATION: t,
+                        "io.containerd.image.name": t,
+                    },
+                })
+            })
+            .collect();
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": entries,
+        }))
+        .map_err(|e| io::Error::other(e.to_string()))?
+    };
+    Ok(MultiLayoutParts {
+        parts,
+        index_bytes,
+        index_digest,
+        top_index_bytes,
+        has_tagged_wrapper,
+    })
+}
+
+fn write_oci_tar_parts(
+    store: &LocalStore,
+    parts: &[BuiltOciManifest],
+    top_index_bytes: &[u8],
+    extra_blob: Option<(&Digest, &[u8])>,
+    dest: &Path,
+) -> Result<(), Error> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -983,34 +1443,46 @@ pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Res
         append_tar_dir(&mut out, "blobs/")?;
         append_tar_dir(&mut out, "blobs/sha256/")?;
         let mut written = BTreeSet::new();
-        for l in &rec.layers {
-            let d = store.diff_id(l)?;
-            if written.insert(d.clone()) {
-                append_tar_layer_from_store(
-                    store,
-                    l,
-                    &format!("blobs/sha256/{}", d.hex()),
+        for part in parts {
+            for l in &part.rec.layers {
+                let d = store.diff_id(l)?;
+                if written.insert(d.clone()) {
+                    append_tar_layer_from_store(
+                        store,
+                        l,
+                        &format!("blobs/sha256/{}", d.hex()),
+                        &mut out,
+                    )?;
+                }
+            }
+            if written.insert(part.image_id.clone()) {
+                append_tar_bytes(
                     &mut out,
+                    &format!("blobs/sha256/{}", part.image_id.hex()),
+                    0o644,
+                    &part.rec.config,
+                )?;
+            }
+            if written.insert(part.manifest_digest.clone()) {
+                append_tar_bytes(
+                    &mut out,
+                    &format!("blobs/sha256/{}", part.manifest_digest.hex()),
+                    0o644,
+                    &part.manifest_bytes,
                 )?;
             }
         }
-        if written.insert(image_id.clone()) {
+        if let Some((d, bytes)) = extra_blob
+            && written.insert(d.clone())
+        {
             append_tar_bytes(
                 &mut out,
-                &format!("blobs/sha256/{}", image_id.hex()),
+                &format!("blobs/sha256/{}", d.hex()),
                 0o644,
-                &rec.config,
+                bytes,
             )?;
         }
-        if written.insert(manifest_digest.clone()) {
-            append_tar_bytes(
-                &mut out,
-                &format!("blobs/sha256/{}", manifest_digest.hex()),
-                0o644,
-                &manifest_bytes,
-            )?;
-        }
-        append_tar_bytes(&mut out, "index.json", 0o644, &index_bytes)?;
+        append_tar_bytes(&mut out, "index.json", 0o644, top_index_bytes)?;
         out.write_all(&layertar::END)?;
         out.flush()?;
         let inner = out.into_inner().map_err(io::IntoInnerError::into_error)?;
@@ -1026,32 +1498,78 @@ pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Res
 
 /// Writes or merges the built image into a local OCI Image Layout folder `oci_dir`.
 pub fn export_oci_dir(store: &LocalStore, image_id: &Digest, oci_dir: &Path) -> Result<(), Error> {
-    let rec = store
-        .recorded_image(image_id)
-        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
-    let (manifest_bytes, manifest_digest, new_index_bytes) =
-        build_oci_metadata(store, image_id, &rec)?;
+    export_oci_dir_with_annotations(store, image_id, oci_dir, &BTreeMap::new())
+}
+
+/// Writes or merges the built image into a local OCI Image Layout folder `oci_dir` with manifest annotations.
+pub fn export_oci_dir_with_annotations(
+    store: &LocalStore,
+    image_id: &Digest,
+    oci_dir: &Path,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let (part, new_index_bytes) = build_oci_metadata(store, image_id, manifest_annotations)?;
+    write_oci_dir_parts(store, &[part], &new_index_bytes, None, oci_dir)
+}
+
+/// Writes or merges a multi-platform OCI Image Index into a local OCI Image Layout folder `oci_dir`.
+pub fn export_multi_oci_dir(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    oci_dir: &Path,
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<Digest, Error> {
+    let layout = build_multi_layout_parts(store, image_ids, tags, per_platform_annotations)?;
+    let extra_blob = layout
+        .has_tagged_wrapper
+        .then_some((&layout.index_digest, layout.index_bytes.as_slice()));
+    write_oci_dir_parts(
+        store,
+        &layout.parts,
+        &layout.top_index_bytes,
+        extra_blob,
+        oci_dir,
+    )?;
+    Ok(layout.index_digest)
+}
+
+fn write_oci_dir_parts(
+    store: &LocalStore,
+    parts: &[BuiltOciManifest],
+    new_index_bytes: &[u8],
+    extra_blob: Option<(&Digest, &[u8])>,
+    oci_dir: &Path,
+) -> Result<(), Error> {
     let blobs = oci_dir.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
-    for l in &rec.layers {
-        let d = store.diff_id(l)?;
-        let dst = blobs.join(d.hex());
-        if !dst.is_file() {
-            let src = store
-                .layer_file(l)
-                .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-            fs::copy(src, dst)?;
+    for part in parts {
+        for l in &part.rec.layers {
+            let d = store.diff_id(l)?;
+            let dst = blobs.join(d.hex());
+            if !dst.is_file() {
+                let src = store
+                    .layer_file(l)
+                    .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
+                fs::copy(src, dst)?;
+            }
         }
+        write_atomic(&blobs.join(part.image_id.hex()), &part.rec.config)?;
+        write_atomic(
+            &blobs.join(part.manifest_digest.hex()),
+            &part.manifest_bytes,
+        )?;
     }
-    write_atomic(&blobs.join(image_id.hex()), &rec.config)?;
-    write_atomic(&blobs.join(manifest_digest.hex()), &manifest_bytes)?;
+    if let Some((d, bytes)) = extra_blob {
+        write_atomic(&blobs.join(d.hex()), bytes)?;
+    }
     write_atomic(
         &oci_dir.join("oci-layout"),
         br#"{"imageLayoutVersion":"1.0.0"}"#,
     )?;
 
     // Preserve existing unrelated manifests in `index.json` if `oci_dir` already had some.
-    let new_idx: Value = serde_json::from_slice(&new_index_bytes).unwrap_or_default();
+    let new_idx: Value = serde_json::from_slice(new_index_bytes).unwrap_or_default();
     let new_entries = new_idx["manifests"].as_array().cloned().unwrap_or_default();
     let new_refs: BTreeSet<String> = new_entries
         .iter()
@@ -1250,10 +1768,19 @@ impl StandaloneImageSource {
 }
 
 fn platform_matches(desc_plat: &Value, want: &Platform) -> bool {
-    desc_plat["os"].as_str() == Some(want.os.as_str())
-        && desc_plat["architecture"].as_str() == Some(want.architecture.as_str())
-        && (want.variant.is_empty()
-            || desc_plat["variant"].as_str().unwrap_or_default() == want.variant)
+    let got = crate::convert::platform::normalize(&crate::convert::platform::Platform::new(
+        desc_plat["os"].as_str().unwrap_or_default(),
+        desc_plat["architecture"].as_str().unwrap_or_default(),
+        desc_plat["variant"].as_str().unwrap_or_default(),
+    ));
+    let want_n = crate::convert::platform::normalize(&crate::convert::platform::Platform::new(
+        &want.os,
+        &want.architecture,
+        &want.variant,
+    ));
+    got.os == want_n.os
+        && got.architecture == want_n.architecture
+        && (want_n.variant.is_empty() || got.variant == want_n.variant)
 }
 
 fn copy_decompressed_layer(
@@ -1428,6 +1955,7 @@ pub struct StandaloneStepRunner {
     store: Arc<LocalStore>,
     daemon: Option<UnixHttpClient>,
     host: Platform,
+    mounts_cache: Option<PathBuf>,
     step_n: AtomicU64,
 }
 
@@ -1443,8 +1971,20 @@ impl StandaloneStepRunner {
             store,
             daemon,
             host,
+            mounts_cache: None,
             step_n: AtomicU64::new(0),
         }
+    }
+
+    /// Configures the persistent `mounts-cache/` directory for `RUN --mount=type=cache`.
+    pub fn with_mounts_cache(mut self, dir: PathBuf) -> Self {
+        self.mounts_cache = Some(dir);
+        self
+    }
+
+    /// Returns the persistent `mounts-cache/` directory if configured.
+    pub fn mounts_cache_dir(&self) -> Option<&Path> {
+        self.mounts_cache.as_deref()
     }
 }
 
@@ -1460,6 +2000,49 @@ impl StepRunner for StandaloneStepRunner {
         }
         run_local_subprocess(&self.work, &self.store, n, step, output)
     }
+
+    fn platforms(&self) -> Vec<Platform> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.daemon.is_none() {
+                return linux_binfmt_platforms();
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_binfmt_platforms() -> Vec<Platform> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc/sys/fs/binfmt_misc") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(arch_part) = name.strip_prefix("qemu-") else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if !content.lines().any(|l| l.trim() == "enabled") {
+            continue;
+        }
+        let p = match arch_part {
+            "x86_64" => Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() },
+            "aarch64" => Platform { os: "linux".into(), architecture: "arm64".into(), variant: String::new() },
+            "arm" => Platform { os: "linux".into(), architecture: "arm".into(), variant: "v7".into() },
+            "riscv64" => Platform { os: "linux".into(), architecture: "riscv64".into(), variant: String::new() },
+            "ppc64le" => Platform { os: "linux".into(), architecture: "ppc64le".into(), variant: String::new() },
+            "s390x" => Platform { os: "linux".into(), architecture: "s390x".into(), variant: String::new() },
+            _ => continue,
+        };
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 fn unpack_layer_file(tar_path: &Path, dst_root: &Path) -> Result<(), Error> {
