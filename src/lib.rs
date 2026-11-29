@@ -32,6 +32,7 @@ pub mod isolate;
 pub mod layertar;
 pub mod ports;
 mod private;
+pub mod registry;
 pub mod rpc;
 pub mod splice;
 pub mod standalone;
