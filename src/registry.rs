@@ -58,6 +58,59 @@ const DOCKER_HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
 /// Concurrent worker threads used when pulling or compressing image layers.
 pub const PARALLEL_LAYERS: usize = 4;
 
+/// How far the layers being downloaded have come, for the command's live
+/// view: the compressed bytes and the layers still to fetch when a pull
+/// began, and the bytes that have arrived. One for the process, as a build
+/// command is one build; nothing but a display reads it.
+#[derive(Debug)]
+pub struct PullMeter {
+    total: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+    layers: std::sync::atomic::AtomicU64,
+}
+
+/// The process's [`PullMeter`].
+pub static PULL: PullMeter = PullMeter { total: std::sync::atomic::AtomicU64::new(0), done: std::sync::atomic::AtomicU64::new(0), layers: std::sync::atomic::AtomicU64::new(0) };
+
+/// The layers [`PULL`] has counted, so one asked for twice is counted once.
+static PULL_COUNTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+impl PullMeter {
+    /// Layers about to be fetched: each adds its size once.
+    fn expect<'a>(&self, layers: impl IntoIterator<Item = &'a LayerBlob>) {
+        let mut counted = PULL_COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        for l in layers {
+            if counted.insert(l.diff_id.as_str().to_owned()) {
+                self.total.fetch_add(l.size, Ordering::Relaxed);
+                self.layers.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn arrived(&self, bytes: usize) {
+        self.done.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// The bytes that have arrived, the bytes to fetch, and the layers they
+    /// are in. A layer fetched again after a dropped connection is counted
+    /// again, so the first is held to the second.
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        let total = self.total.load(Ordering::Relaxed);
+        (self.done.load(Ordering::Relaxed).min(total), total, self.layers.load(Ordering::Relaxed))
+    }
+}
+
+/// Counts what is read from a layer's download into [`PULL`].
+struct Metered<R>(R);
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        PULL.arrived(n);
+        Ok(n)
+    }
+}
+
 /// Maximum decompressed size of a single image layer (64 GiB).
 const MAX_LAYER_UNPACK_BYTES: u64 = 64 << 30;
 /// Maximum manifest or image config JSON payload accepted from a registry (16 MiB).
@@ -3084,7 +3137,7 @@ impl RegistryClient {
         } else {
             MAX_LAYER_UNPACK_BYTES
         };
-        let reader = resp.body_mut().with_config().limit(max_read).reader();
+        let reader = Metered(resp.body_mut().with_config().limit(max_read).reader());
         stream_verify_and_decompress_layer(reader, layer, out)
     }
 
@@ -3135,6 +3188,7 @@ impl RegistryClient {
         }
         // Largest compressed layers first so slow streams begin immediately.
         missing.sort_by_key(|a| std::cmp::Reverse(a.size));
+        PULL.expect(&missing);
 
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
@@ -4394,6 +4448,7 @@ impl ImageSource for RegistrySource {
                     siblings.push(l.clone());
                 }
             }
+            PULL.expect(std::iter::once(layer).chain(&siblings));
             if !siblings.is_empty() {
                 siblings.sort_by_key(|a| std::cmp::Reverse(a.size));
                 let next = AtomicUsize::new(0);

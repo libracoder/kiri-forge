@@ -212,16 +212,22 @@ kfg build --standalone -t hello:latest .
 ```
 
 ```text
-#5 [2/3] RUN apk add --no-cache curl
-#5 DONE 3.1s
+◆ Kiri Forge  hello:latest · linux/arm64
 
-#7 [3/3] COPY hello.txt /hello.txt
-#7 DONE 0.0s
+  ✓ FROM alpine:3.21                                                       2.0s
+  ✓ RUN apk add --no-cache curl                                            3.5s
+  ✓ COPY hello.txt /hello.txt                                              0.0s
 
-#8 exporting to image
-#8 naming to docker.io/library/hello:latest done
-#8 DONE 0.0s
+  ✓ Built hello:latest in 7.0s
+    13 MB · 3 layers · sha256:f387d9ab138e
+    slowest step: RUN apk add --no-cache curl (3.5s)
 ```
+
+In a terminal the build is drawn live: every step has a row from the start,
+with a timer on the one that is running and a line for the download while
+layers come in. In CI, or when the output is piped, the same build prints
+BuildKit's plain log (`#5 [2/3] RUN ...`), because scripts read that.
+`--progress plain` asks for the plain log in a terminal too.
 
 `--standalone` tells Forge to do the whole build itself: it pulls `alpine`
 with its own registry client, runs the `RUN` step in its own sandbox and keeps
@@ -232,12 +238,16 @@ nothing runs. Then change `hello.txt` and build once more: the `RUN` step is
 still cached and only the `COPY` is redone.
 
 ```text
-#5 [2/3] RUN apk add --no-cache curl
-#5 CACHED
+◆ Kiri Forge  hello:latest · linux/arm64
+
+  ✓ 3 steps, all cached
+
+  ✓ Up to date: hello:latest in 5 ms
+    13 MB · 3 layers · sha256:f387d9ab138e
 ```
 
-On our test machine the first build took 4.9 s, nearly all of it `apk add`.
-The second took 5 ms and the one after the edit took 10 ms.
+On our test machine the rebuild with nothing changed took 5 ms and the one
+after the edit took 10 ms.
 
 The image is in Forge's store:
 
@@ -353,7 +363,9 @@ there for that step only and never end up in a layer.
 
 `-f`, `--build-arg`, `--label`, `--target`, `--no-cache`, `--no-cache-filter`,
 `--pull`, `--network`, `--shm-size`, `--ulimit`, `--build-context`,
-`--iidfile`, `--progress` and `-q` work as they do in `docker buildx build`.
+`--iidfile` and `-q` work as they do in `docker buildx build`. `--progress` is
+`auto` (the live view in a terminal, the plain log elsewhere), `plain`, `tty`
+or `quiet`, and `NO_COLOR` turns the colours off.
 `kfg build --help` lists them all.
 
 ### Look after the store

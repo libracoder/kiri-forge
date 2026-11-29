@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
-use kiri_forge::build::{self, Event, NamedContext, Outcome, Plain};
+use kiri_forge::build::{self, Event, Ledger, Live, NamedContext, Outcome, Plain};
 use kiri_forge::cache::StepCache;
 use kiri_forge::cache_export::{
     CacheBuildData, CacheExportSpec, CacheImportSpec, INLINE_CACHE_ANNOTATION, LazyCacheStore,
@@ -72,7 +72,7 @@ Options:
       --label list               Set image metadata labels
       --target string            Set target build stage to build
       --platform string          Set target platform(s) (e.g. linux/amd64,linux/arm64)
-      --progress string          Progress output type (auto, plain, tty, quiet)
+      --progress string          Progress output: auto (live view in a terminal, plain log otherwise), plain, tty, quiet
       --iidfile string           Write the built image ID to the file
       --secret list              Secret to expose to the build (id=x,src=path or id=x,env=VAR)
       --ssh list                 SSH agent socket to expose (default|<id>[=<socket>])
@@ -341,6 +341,32 @@ enum OutputSpec {
     Image,
 }
 
+/// How a build is shown: `--progress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// The live view in a terminal, the plain log anywhere else.
+    Auto,
+    Plain,
+    Tty,
+}
+
+impl Progress {
+    /// Whether to draw the live view. In CI, and where the output is piped,
+    /// `auto` is the plain log: scripts read it.
+    fn live(self, quiet: bool) -> bool {
+        if quiet {
+            return false;
+        }
+        let dumb = std::env::var("TERM").is_ok_and(|t| t == "dumb");
+        let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+        match self {
+            Progress::Plain => false,
+            Progress::Tty => true,
+            Progress::Auto => io::stderr().is_terminal() && !dumb && !ci,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BuildCli {
     context_arg: String,
@@ -357,6 +383,7 @@ struct BuildCli {
     platform: Option<String>,
     platforms: Vec<conv_platform::Platform>,
     quiet: bool,
+    progress: Progress,
     iidfile: Option<PathBuf>,
     secrets: BTreeMap<String, Vec<u8>>,
     ssh: Vec<(String, Vec<PathBuf>)>,
@@ -428,6 +455,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         platform: None,
         platforms: Vec::new(),
         quiet: false,
+        progress: Progress::Auto,
         iidfile: None,
         secrets: BTreeMap::new(),
         ssh: Vec::new(),
@@ -507,7 +535,9 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                 cli.platform = Some(value);
             }
             "--progress" => match value.as_str() {
-                "auto" | "plain" | "tty" => {}
+                "auto" => cli.progress = Progress::Auto,
+                "plain" => cli.progress = Progress::Plain,
+                "tty" => cli.progress = Progress::Tty,
                 "quiet" => cli.quiet = true,
                 other => return Err(format!("unsupported --progress value {other:?}")),
             },
@@ -1550,9 +1580,11 @@ fn run_standalone_build(
         .any(|c| matches!(c, CacheExportSpec::Inline { .. }));
     let has_cache_to = !cli.cache_to.is_empty();
 
-    if !cli.quiet && io::stderr().is_terminal() {
+    let live_view = cli.progress.live(cli.quiet);
+    if !cli.quiet && !live_view && io::stderr().is_terminal() {
         eprintln!("building with Forge");
     }
+    let colour = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
 
     let build_cancel = kiri_forge::ports::Cancel::default();
     let _sig_cancel = StandaloneSignalCancel::arm(build_cancel.clone());
@@ -1613,6 +1645,14 @@ fn run_standalone_build(
             ..build::Options::for_engine(host.clone())
         };
 
+        let live = live_view.then(|| {
+            let title = cli.tags.first().cloned().unwrap_or_else(|| "image".to_owned());
+            let platform = opts.platform.clone().unwrap_or_else(|| {
+                let v = if host.variant.is_empty() { String::new() } else { format!("/{}", host.variant) };
+                format!("{}/{}{v}", host.os, host.architecture)
+            });
+            Live::start(Ledger::new(&title, &platform, colour))
+        });
         let outcome = build::build(
             &dockerfile_bytes,
             &abs_context,
@@ -1631,12 +1671,24 @@ fn run_standalone_build(
                     }
                     return;
                 }
+                if let Some(live) = &live {
+                    live.event(&e);
+                    return;
+                }
                 let text = plain.render(&e);
                 if !cli.quiet && !text.is_empty() {
                     let _ = stderr.write_all(text.as_bytes());
                 }
             },
         );
+        if let Some(live) = live {
+            // The image's size is its layers', as the store holds them.
+            let built = match &outcome {
+                Ok(Outcome::Built(b)) => Some((b.layer_diff_ids.iter().filter_map(|d| store.layer_size(d)).sum::<u64>(), b.layer_diff_ids.len())),
+                _ => None,
+            };
+            live.finish(built.is_some(), built);
+        }
         let built = match outcome {
             Ok(Outcome::Built(b)) => b,
             Ok(Outcome::Unsupported(reason)) => {
