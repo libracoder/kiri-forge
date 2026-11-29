@@ -73,7 +73,7 @@ struct Inner {
     walking: std::sync::atomic::AtomicBool,
     /// Where the bytes of small files read for the key are kept for the
     /// layer writer ([`crate::held`]), when the build keeps them.
-    held: std::sync::OnceLock<Arc<crate::held::Held>>,
+    held: std::sync::Mutex<Option<Arc<crate::held::Held>>>,
     /// What the build's walk read, when the build asked for it
     /// ([`Root::keep_snapshot`]); see [`Snapshot`].
     snap: std::sync::RwLock<Snapshot>,
@@ -98,9 +98,20 @@ struct Snapshot {
 
 impl std::fmt::Debug for Root {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Root").field("path", &self.0.path).field("caller", &self.0.caller).finish()
+        f.debug_struct("Root")
+            .field("path", &self.0.path)
+            .field("caller", &self.0.caller)
+            .finish()
     }
 }
+
+impl PartialEq for Root {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.path == other.0.path && self.0.caller == other.0.caller
+    }
+}
+
+impl Eq for Root {}
 
 fn cstr(b: &[u8]) -> io::Result<CString> {
     CString::new(b).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
@@ -114,12 +125,17 @@ impl Root {
     /// Opens the context folder `path` as `caller` (links in `path` itself
     /// are followed, as the client follows them), and refuses it if it is,
     /// holds or lies in `/proc`, `/dev`, `/sys` or one of `refused`.
-    pub fn open(path: &Path, caller: Option<Caller>, refused: &[PathBuf]) -> Result<Root, ContextError> {
+    pub fn open(
+        path: &Path,
+        caller: Option<Caller>,
+        refused: &[PathBuf],
+    ) -> Result<Root, ContextError> {
         let caller = caller.filter(needs_switch);
         let c = cstr(path.as_os_str().as_bytes()).map_err(|e| ContextError::Io(path.into(), e))?;
         let fd = with(caller.as_ref(), || {
             // SAFETY: c is NUL-terminated; the result is checked.
-            let fd = unsafe { libc::open(c.as_ptr(), ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            let fd =
+                unsafe { libc::open(c.as_ptr(), ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC) };
             if fd < 0 {
                 return Err(last());
             }
@@ -127,17 +143,29 @@ impl Root {
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         })
         .map_err(|e| ContextError::Io(path.into(), e))?;
-        let real = real_path(&fd).or_else(|_| std::fs::canonicalize(path)).map_err(|e| ContextError::Io(path.into(), e))?;
+        let real = real_path(&fd)
+            .or_else(|_| std::fs::canonicalize(path))
+            .map_err(|e| ContextError::Io(path.into(), e))?;
         if refused_root(&real, refused) {
             return Err(ContextError::Refused(real));
         }
-        Ok(Root(Arc::new(Inner { fd, path: real, caller, last_parent: std::sync::Mutex::new(None), walking: std::sync::atomic::AtomicBool::new(false), held: Default::default(), snap: Default::default() })))
+        Ok(Root(Arc::new(Inner {
+            fd,
+            path: real,
+            caller,
+            last_parent: std::sync::Mutex::new(None),
+            walking: std::sync::atomic::AtomicBool::new(false),
+            held: Default::default(),
+            snap: Default::default(),
+        })))
     }
 
     /// Keeps the last folder looked up through open until the guard goes:
     /// for a walk, which looks up a folder's entries one after another.
     pub(super) fn walking(&self) -> Walking<'_> {
-        self.0.walking.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .walking
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Walking(self)
     }
 
@@ -145,7 +173,10 @@ impl Root {
     /// that walk ([`Snapshot`]). For a build, which walks once.
     pub fn keep_snapshot(&self) {
         let mut s = self.0.snap.write().unwrap_or_else(|e| e.into_inner());
-        *s = Snapshot { recording: true, ..Snapshot::default() };
+        *s = Snapshot {
+            recording: true,
+            ..Snapshot::default()
+        };
     }
 
     /// The walk is over: what it read is served from now on.
@@ -167,12 +198,21 @@ impl Root {
     /// Serves `shot` (a walk's record brought up to date) from now on.
     pub(super) fn serve(&self, shot: Arc<Shot>) {
         let mut s = self.0.snap.write().unwrap_or_else(|e| e.into_inner());
-        *s = Snapshot { recording: false, serving: true, shot };
+        *s = Snapshot {
+            recording: false,
+            serving: true,
+            shot,
+        };
     }
 
     /// What a walk took from its last walk instead of reading it (an
     /// entry whose stat is unchanged), for the snapshot.
-    pub(super) fn note_known(&self, rel: &[u8], link: Option<&[u8]>, xattrs: &[(Vec<u8>, Vec<u8>)]) {
+    pub(super) fn note_known(
+        &self,
+        rel: &[u8],
+        link: Option<&[u8]>,
+        xattrs: &[(Vec<u8>, Vec<u8>)],
+    ) {
         self.record(|s| {
             let v = s.recording(rel);
             if let Some(l) = link {
@@ -205,7 +245,13 @@ impl Root {
     }
 
     fn record(&self, f: impl FnOnce(&mut Shot)) {
-        if !self.0.snap.read().unwrap_or_else(|e| e.into_inner()).recording {
+        if !self
+            .0
+            .snap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .recording
+        {
             return;
         }
         let mut s = self.0.snap.write().unwrap_or_else(|e| e.into_inner());
@@ -228,7 +274,10 @@ impl Root {
         #[cfg(target_os = "linux")]
         let (len, limit) = (rel.len(), super::MAX_PATH);
         #[cfg(not(target_os = "linux"))]
-        let (len, limit) = (self.0.path.as_os_str().len() + 1 + rel.len(), super::HOST_PATH_MAX);
+        let (len, limit) = (
+            self.0.path.as_os_str().len() + 1 + rel.len(),
+            super::HOST_PATH_MAX,
+        );
         (len > limit).then_some((len, limit))
     }
 
@@ -260,7 +309,11 @@ impl Root {
     /// its folder's handle, as the caller, with one switch for the lot and
     /// the folder kept open while the paths stay in it (they come in walk
     /// order, so they do).
-    pub(super) fn lstat_each<'p>(&self, paths: impl Iterator<Item = (usize, &'p [u8])>, out: &mut dyn FnMut(usize, io::Result<libc::stat>)) -> io::Result<()> {
+    pub(super) fn lstat_each<'p>(
+        &self,
+        paths: impl Iterator<Item = (usize, &'p [u8])>,
+        out: &mut dyn FnMut(usize, io::Result<libc::stat>),
+    ) -> io::Result<()> {
         self.as_caller(|| {
             let mut dir: Option<(Vec<u8>, OwnedFd)> = None;
             let mut name = Vec::with_capacity(256);
@@ -302,7 +355,9 @@ impl Root {
                 }
                 let _p = super::probe::call(super::probe::Op::Stat);
                 // SAFETY: a valid descriptor, a NUL-terminated name, an out pointer.
-                let r = unsafe { libc::fstatat(d, name.as_ptr().cast(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+                let r = unsafe {
+                    libc::fstatat(d, name.as_ptr().cast(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                };
                 out(i, if r == 0 { Ok(st) } else { Err(last()) });
             }
             Ok(())
@@ -313,10 +368,15 @@ impl Root {
     /// Runs as the caller already.
     fn parent<'r>(&self, rel: &'r [u8]) -> io::Result<(Option<Arc<OwnedFd>>, &'r [u8])> {
         let rel = check_rel(rel)?;
-        let Some(i) = rel.iter().rposition(|&b| b == b'/') else { return Ok((None, rel)) };
+        let Some(i) = rel.iter().rposition(|&b| b == b'/') else {
+            return Ok((None, rel));
+        };
         let dir = &rel[..i];
         if !self.0.walking.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok((Some(Arc::new(open_beneath(self.fd(), dir, DIR_FLAGS)?)), &rel[i + 1..]));
+            return Ok((
+                Some(Arc::new(open_beneath(self.fd(), dir, DIR_FLAGS)?)),
+                &rel[i + 1..],
+            ));
         }
         let mut last = self.0.last_parent.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((p, fd)) = last.as_ref()
@@ -332,12 +392,21 @@ impl Root {
     /// Keeps the bytes of small files [`Root::read_regular`] reads in
     /// `held`, for the layer writer.
     pub fn hold_bodies(&self, held: Arc<crate::held::Held>) {
-        let _ = self.0.held.set(held);
+        *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+    }
+
+    /// Drops the build-scoped held file bodies and walk snapshot once the
+    /// build's [`ContextView`] ends, even if a [`Placed`] memo still holds
+    /// the folder handle.
+    pub fn release_build(&self) {
+        *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.snap.write().unwrap_or_else(|e| e.into_inner()) = Snapshot::default();
+        *self.0.last_parent.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Where read bytes are kept, if they are.
-    pub(crate) fn held(&self) -> Option<&crate::held::Held> {
-        self.0.held.get().map(|h| &**h)
+    pub(crate) fn held(&self) -> Option<Arc<crate::held::Held>> {
+        self.0.held.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Reads the regular file at `rel` whole, in one open, one stat and as
@@ -348,7 +417,12 @@ impl Root {
     /// refused (`NotFound`, as a file gone is). `each` is given every run
     /// of bytes read; when the file has at most `keep` bytes they come back
     /// whole too. The handle's stat comes back with them.
-    pub fn read_regular(&self, rel: &[u8], keep: usize, each: &mut dyn FnMut(&[u8])) -> io::Result<(libc::stat, Option<Vec<u8>>)> {
+    pub fn read_regular(
+        &self,
+        rel: &[u8],
+        keep: usize,
+        each: &mut dyn FnMut(&[u8]),
+    ) -> io::Result<(libc::stat, Option<Vec<u8>>)> {
         use super::probe::{Op, call};
         let fd = self.as_caller(|| {
             let rel = check_rel(rel)?;
@@ -418,7 +492,12 @@ impl Root {
         if is_dir_mode(st.st_mode) {
             self.as_caller(|| {
                 let rel = check_rel(rel)?;
-                open_beneath(self.fd(), if rel.is_empty() { b"." } else { rel }, libc::O_RDONLY | libc::O_DIRECTORY).map(drop)
+                open_beneath(
+                    self.fd(),
+                    if rel.is_empty() { b"." } else { rel },
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                )
+                .map(drop)
             })
         } else if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
             self.open_file(Path::new(OsStr::from_bytes(rel))).map(drop)
@@ -434,15 +513,31 @@ impl Root {
     pub fn open_handle(&self, rel: &[u8]) -> io::Result<OwnedFd> {
         self.as_caller(|| {
             let rel = check_rel(rel)?;
-            open_beneath(self.fd(), if rel.is_empty() { b"." } else { rel }, HANDLE_FLAGS)
+            open_beneath(
+                self.fd(),
+                if rel.is_empty() { b"." } else { rel },
+                HANDLE_FLAGS,
+            )
         })
     }
 
     /// The folder a handle from [`Root::open_handle`] holds, as a root of
     /// its own (`rel` names it in messages), read as the same caller.
     pub fn below(&self, handle: OwnedFd, rel: &[u8]) -> Root {
-        let path = if rel.is_empty() { self.0.path.clone() } else { self.0.path.join(OsStr::from_bytes(rel)) };
-        Root(Arc::new(Inner { fd: handle, path, caller: self.0.caller.clone(), last_parent: std::sync::Mutex::new(None), walking: std::sync::atomic::AtomicBool::new(false), held: Default::default(), snap: Default::default() }))
+        let path = if rel.is_empty() {
+            self.0.path.clone()
+        } else {
+            self.0.path.join(OsStr::from_bytes(rel))
+        };
+        Root(Arc::new(Inner {
+            fd: handle,
+            path,
+            caller: self.0.caller.clone(),
+            last_parent: std::sync::Mutex::new(None),
+            walking: std::sync::atomic::AtomicBool::new(false),
+            held: Default::default(),
+            snap: Default::default(),
+        }))
     }
 
     /// The target of the symlink at `rel`.
@@ -467,7 +562,8 @@ impl Root {
             loop {
                 let _p = super::probe::call(super::probe::Op::Link);
                 // SAFETY: valid descriptor and name; buf has room for its length.
-                let k = unsafe { libc::readlinkat(d, n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+                let k =
+                    unsafe { libc::readlinkat(d, n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
                 if k < 0 {
                     return Err(last());
                 }
@@ -497,7 +593,11 @@ impl Root {
     pub(super) fn read_dir_live(&self, rel: &[u8]) -> io::Result<Vec<(Vec<u8>, bool)>> {
         self.as_caller(|| {
             let rel = check_rel(rel)?;
-            let fd = open_beneath(self.fd(), if rel.is_empty() { b"." } else { rel }, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            let fd = open_beneath(
+                self.fd(),
+                if rel.is_empty() { b"." } else { rel },
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )?;
             let raw = fd.into_raw_fd();
             // SAFETY: raw is an open directory descriptor; fdopendir takes it over.
             let dir = unsafe { libc::fdopendir(raw) };
@@ -522,7 +622,14 @@ impl Root {
                     break;
                 }
                 // SAFETY: readdir returned an entry valid until the next call.
-                let (name, dtype) = unsafe { (std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes().to_vec(), (*ent).d_type) };
+                let (name, dtype) = unsafe {
+                    (
+                        std::ffi::CStr::from_ptr((*ent).d_name.as_ptr())
+                            .to_bytes()
+                            .to_vec(),
+                        (*ent).d_type,
+                    )
+                };
                 if name == b"." || name == b".." {
                     continue;
                 }
@@ -532,7 +639,15 @@ impl Root {
                     let n = cstr(&name)?;
                     let _p = super::probe::call(super::probe::Op::Stat);
                     // SAFETY: the stream's descriptor, a NUL-terminated name, an out pointer.
-                    if unsafe { libc::fstatat(libc::dirfd(dir.0), n.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                    if unsafe {
+                        libc::fstatat(
+                            libc::dirfd(dir.0),
+                            n.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
                         return Err(last());
                     }
                     is_dir_mode(st.st_mode)
@@ -550,7 +665,11 @@ impl Root {
     /// without macOS's own `com.apple.*`. `trusted.*` ones are left out
     /// when reading as the caller, who could not list them.
     pub fn list_xattrs(&self, rel: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        if let Some(x) = self.served(|s| s.visit(rel).and_then(|v| v.xattrs.as_ref()).map(|x| x.iter().map(|(n, _)| n.clone()).collect())) {
+        if let Some(x) = self.served(|s| {
+            s.visit(rel)
+                .and_then(|v| v.xattrs.as_ref())
+                .map(|x| x.iter().map(|(n, _)| n.clone()).collect())
+        }) {
             return Ok(x);
         }
         self.as_caller(|| {
@@ -567,13 +686,25 @@ impl Root {
             // macOS's own `com.apple.*` stay behind, as the walk's do
             // (`skip_xattr`) and the snapshot's: the copy and the checksum
             // see what the walk saw. No Linux name has that form.
-            Ok(raw.split(|&b| b == 0).filter(|n| !n.is_empty() && !n.starts_with(b"com.apple.") && !(switched && n.starts_with(b"trusted."))).map(<[u8]>::to_vec).collect())
+            Ok(raw
+                .split(|&b| b == 0)
+                .filter(|n| {
+                    !n.is_empty()
+                        && !n.starts_with(b"com.apple.")
+                        && !(switched && n.starts_with(b"trusted."))
+                })
+                .map(<[u8]>::to_vec)
+                .collect())
         })
     }
 
     /// One extended attribute of `rel` itself.
     pub fn get_xattr(&self, rel: &[u8], name: &[u8]) -> io::Result<Vec<u8>> {
-        if let Some(r) = self.served(|s| s.visit(rel).and_then(|v| v.xattrs.as_ref()).map(|x: &Xattrs| x.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))) {
+        if let Some(r) = self.served(|s| {
+            s.visit(rel)
+                .and_then(|v| v.xattrs.as_ref())
+                .map(|x: &Xattrs| x.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+        }) {
             return r.ok_or_else(|| io::Error::from_raw_os_error(NOATTR));
         }
         self.as_caller(|| {
@@ -594,11 +725,23 @@ impl Root {
         let mut p = format!("/proc/self/fd/{d}").into_bytes();
         if name.is_empty() {
             // the folder itself: follow the handle's link to it
-            return Ok((dir, xattr::At { path: cstr(&p)?, follow: true }));
+            return Ok((
+                dir,
+                xattr::At {
+                    path: cstr(&p)?,
+                    follow: true,
+                },
+            ));
         }
         p.push(b'/');
         p.extend_from_slice(name);
-        Ok((dir, xattr::At { path: cstr(&p)?, follow: false }))
+        Ok((
+            dir,
+            xattr::At {
+                path: cstr(&p)?,
+                follow: false,
+            },
+        ))
     }
 
     /// macOS has no handle-relative xattr calls; the path is the folder's
@@ -612,8 +755,18 @@ impl Root {
     fn xattr_path(&self, rel: &[u8]) -> io::Result<(Option<Arc<OwnedFd>>, xattr::At)> {
         let rel = check_rel(rel)?;
         let (dir, _) = self.parent(rel)?;
-        let p = if rel.is_empty() { self.0.path.clone() } else { self.0.path.join(OsStr::from_bytes(rel)) };
-        Ok((dir, xattr::At { path: cstr(p.as_os_str().as_bytes())?, follow: false }))
+        let p = if rel.is_empty() {
+            self.0.path.clone()
+        } else {
+            self.0.path.join(OsStr::from_bytes(rel))
+        };
+        Ok((
+            dir,
+            xattr::At {
+                path: cstr(p.as_os_str().as_bytes())?,
+                follow: false,
+            },
+        ))
     }
 }
 
@@ -627,9 +780,17 @@ pub(super) struct Walking<'a>(&'a Root);
 
 impl Drop for Walking<'_> {
     fn drop(&mut self) {
-        self.0.0.walking.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .0
+            .walking
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.0.walked();
-        *self.0.0.last_parent.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .0
+            .0
+            .last_parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -664,13 +825,23 @@ fn open_named(path: &Path) -> io::Result<std::fs::File> {
         how.flags = flags as u64;
         how.resolve = libc::RESOLVE_NO_MAGICLINKS;
         // SAFETY: a NUL-terminated path and a how of the stated size.
-        let r = unsafe { libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, c.as_ptr(), &how as *const libc::open_how, std::mem::size_of::<libc::open_how>()) };
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
         match own(r as libc::c_int) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
                 // Before Linux 5.6: refuse a path that leads into /proc,
                 // /sys or /dev by its name or where its links end.
                 let real = std::fs::canonicalize(path)?;
-                if [path, real.as_path()].iter().any(|p| p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")) {
+                if [path, real.as_path()].iter().any(|p| {
+                    p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")
+                }) {
                     return Err(not_regular());
                 }
                 // SAFETY: a NUL-terminated path; checked by own.
@@ -713,7 +884,11 @@ fn open_named(path: &Path) -> io::Result<std::fs::File> {
 /// [`Root::read_regular`]'s stat and reads of an open file. Without
 /// `each`, a file longer than `keep` is not read at all (None).
 #[allow(clippy::type_complexity)]
-pub(crate) fn read_open(f: &std::fs::File, keep: usize, mut each: Option<&mut dyn FnMut(&[u8])>) -> io::Result<(libc::stat, Option<Vec<u8>>)> {
+pub(crate) fn read_open(
+    f: &std::fs::File,
+    keep: usize,
+    mut each: Option<&mut dyn FnMut(&[u8])>,
+) -> io::Result<(libc::stat, Option<Vec<u8>>)> {
     use super::probe::{Op, call};
     use std::io::Read as _;
     // SAFETY: zeroed storage for fstat to fill.
@@ -726,7 +901,10 @@ pub(crate) fn read_open(f: &std::fs::File, keep: usize, mut each: Option<&mut dy
         }
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no longer a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no longer a regular file",
+        ));
     }
     let size = u64::try_from(st.st_size).unwrap_or(0);
     let mut read = |buf: &mut [u8]| -> io::Result<usize> {
@@ -748,7 +926,9 @@ pub(crate) fn read_open(f: &std::fs::File, keep: usize, mut each: Option<&mut dy
             if got == v.len() {
                 if v.len() > keep {
                     // grew past what is kept: the rest is streamed
-                    let Some(each) = each else { return Ok((st, None)) };
+                    let Some(each) = each else {
+                        return Ok((st, None));
+                    };
                     each(&v[..got]);
                     return stream(&mut read, each).map(|()| (st, None));
                 }
@@ -774,7 +954,10 @@ pub(crate) fn read_open(f: &std::fs::File, keep: usize, mut each: Option<&mut dy
 }
 
 /// The rest of a file, through `each`, until a read gives nothing.
-fn stream(read: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>, each: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+fn stream(
+    read: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
+    each: &mut dyn FnMut(&[u8]),
+) -> io::Result<()> {
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = read(&mut buf)?;
@@ -859,7 +1042,9 @@ pub(crate) fn open_beneath(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::
     #[cfg(target_os = "linux")]
     if !walk_only() {
         match openat2(dirfd, rel, flags) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => OPENAT2.store(false, std::sync::atomic::Ordering::Relaxed),
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                OPENAT2.store(false, std::sync::atomic::Ordering::Relaxed)
+            }
             // a seccomp filter that does not know it
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
             r => return r,
@@ -869,7 +1054,13 @@ pub(crate) fn open_beneath(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::
     if !walk_only() {
         let c = cstr(rel)?;
         // SAFETY: valid descriptor and NUL-terminated path; checked by own.
-        match own(unsafe { libc::openat(dirfd, c.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC) }) {
+        match own(unsafe {
+            libc::openat(
+                dirfd,
+                c.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC,
+            )
+        }) {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
             r => return r,
         }
@@ -879,7 +1070,10 @@ pub(crate) fn open_beneath(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::
 
 /// The fallback: one `openat` per component, none followed if a link.
 fn open_by_components(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
-    let parts: Vec<&[u8]> = rel.split(|&b| b == b'/').filter(|c| !c.is_empty() && *c != b".").collect();
+    let parts: Vec<&[u8]> = rel
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty() && *c != b".")
+        .collect();
     let Some((last_part, dirs)) = parts.split_last() else {
         let c = cstr(b".")?;
         // SAFETY: valid descriptor and NUL-terminated path.
@@ -890,7 +1084,13 @@ fn open_by_components(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::Resul
         let c = cstr(d)?;
         let at = cur.as_ref().map_or(dirfd, AsRawFd::as_raw_fd);
         // SAFETY: valid descriptor and NUL-terminated name.
-        cur = Some(own(unsafe { libc::openat(at, c.as_ptr(), DIR_FLAGS | libc::O_NOFOLLOW | libc::O_CLOEXEC) })?);
+        cur = Some(own(unsafe {
+            libc::openat(
+                at,
+                c.as_ptr(),
+                DIR_FLAGS | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?);
     }
     let c = cstr(last_part)?;
     let at = cur.as_ref().map_or(dirfd, AsRawFd::as_raw_fd);
@@ -912,7 +1112,15 @@ fn openat2(dirfd: RawFd, rel: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> 
     how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_SYMLINKS;
     // SAFETY: valid descriptor, NUL-terminated path and a how of the stated size.
-    let r = unsafe { libc::syscall(libc::SYS_openat2, dirfd, c.as_ptr(), &how as *const libc::open_how, std::mem::size_of::<libc::open_how>()) };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            c.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
     own(r as libc::c_int)
 }
 
@@ -1002,7 +1210,11 @@ mod xattr {
     pub(super) fn list(at: &At, buf: *mut libc::c_void, len: usize) -> isize {
         // SAFETY: path is NUL-terminated; buf is null with len 0, or len bytes.
         unsafe {
-            if at.follow { libc::listxattr(at.path.as_ptr(), buf.cast(), len) } else { libc::llistxattr(at.path.as_ptr(), buf.cast(), len) }
+            if at.follow {
+                libc::listxattr(at.path.as_ptr(), buf.cast(), len)
+            } else {
+                libc::llistxattr(at.path.as_ptr(), buf.cast(), len)
+            }
         }
     }
 
@@ -1010,7 +1222,11 @@ mod xattr {
     pub(super) fn get(at: &At, name: &CStr, buf: *mut libc::c_void, len: usize) -> isize {
         // SAFETY: as in list; name is NUL-terminated.
         unsafe {
-            if at.follow { libc::getxattr(at.path.as_ptr(), name.as_ptr(), buf, len) } else { libc::lgetxattr(at.path.as_ptr(), name.as_ptr(), buf, len) }
+            if at.follow {
+                libc::getxattr(at.path.as_ptr(), name.as_ptr(), buf, len)
+            } else {
+                libc::lgetxattr(at.path.as_ptr(), name.as_ptr(), buf, len)
+            }
         }
     }
 
@@ -1127,13 +1343,22 @@ mod creds {
     impl Switched {
         pub(super) fn enter(c: &Caller) -> io::Result<Switched> {
             let saved = groups()?;
-            let refuse = || io::Error::new(io::ErrorKind::PermissionDenied, format!("cannot read the build context as uid {}", c.uid));
+            let refuse = || {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("cannot read the build context as uid {}", c.uid),
+                )
+            };
             // Groups and gid first: setting them needs the capabilities a
             // fsuid other than 0 takes away. Nothing has changed if the
             // groups cannot be set; from then on, drop puts everything back.
             let (fsuid, fsgid) = (setfsuid(QUERY), setfsgid(QUERY));
             setgroups(&c.groups).map_err(|_| refuse())?;
-            let back = Switched { fsuid, fsgid, groups: Some(saved) };
+            let back = Switched {
+                fsuid,
+                fsgid,
+                groups: Some(saved),
+            };
             setfsgid(c.gid);
             if setfsgid(QUERY) != c.gid {
                 return Err(refuse());
@@ -1152,7 +1377,10 @@ mod creds {
             setfsgid(self.fsgid);
             // A thread that cannot get its own credentials back must not
             // go on to write anything.
-            if setfsuid(QUERY) != self.fsuid || setfsgid(QUERY) != self.fsgid || self.groups.as_ref().is_some_and(|g| setgroups(g).is_err()) {
+            if setfsuid(QUERY) != self.fsuid
+                || setfsgid(QUERY) != self.fsgid
+                || self.groups.as_ref().is_some_and(|g| setgroups(g).is_err())
+            {
                 std::process::abort();
             }
         }
@@ -1184,7 +1412,10 @@ mod tests {
 
     impl Drop for Tmp {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("chmod").args(["-R", "u+rwx"]).arg(&self.0).status();
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+rwx"])
+                .arg(&self.0)
+                .status();
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -1192,7 +1423,8 @@ mod tests {
     fn tmp(name: &str) -> Tmp {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("kiri-beneath-{name}-{}-{n}", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("kiri-beneath-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
@@ -1235,7 +1467,17 @@ mod tests {
         both(|| {
             assert_eq!(read(&r, "a/f").unwrap(), b"inside");
             assert_eq!(read(&r, "./a/f").unwrap(), b"inside");
-            for p in ["../outside/f", "a/../../outside/f", "a/../a/f", "/etc/passwd", "abs/f", "up/f", "inner/f", "abs", "up"] {
+            for p in [
+                "../outside/f",
+                "a/../../outside/f",
+                "a/../a/f",
+                "/etc/passwd",
+                "abs/f",
+                "up/f",
+                "inner/f",
+                "abs",
+                "up",
+            ] {
                 let got = read(&r, p);
                 assert!(got.is_err(), "{p} was read: {got:?}");
             }
@@ -1248,7 +1490,12 @@ mod tests {
             let st = r.lstat(b"abs").unwrap();
             assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFLNK);
             assert_eq!(r.readlink(b"up").unwrap(), b"../outside");
-            let names: Vec<_> = r.read_dir(b"").unwrap().into_iter().map(|(n, _)| n).collect();
+            let names: Vec<_> = r
+                .read_dir(b"")
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
             assert_eq!(names, [&b"a"[..], b"abs", b"inner", b"up"]);
         });
     }
@@ -1264,12 +1511,22 @@ mod tests {
         let ctx2 = t2.0.join("ctx");
         std::fs::create_dir_all(&ctx2).unwrap();
         std::fs::write(ctx2.join("noread.txt"), b"SECRET").unwrap();
-        std::fs::set_permissions(ctx2.join("noread.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(
+            ctx2.join("noread.txt"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
         let r2 = Root::open(&ctx2, None, &[]).unwrap();
         deny_xattrs(true);
         let got = walk_root(&r2, &FilterOpt::default(), |_| Ok(Control::Continue));
         deny_xattrs(false);
-        assert_eq!(got.unwrap_err().to_string(), format!("open {}: permission denied", r2.path().join("noread.txt").display()));
+        assert_eq!(
+            got.unwrap_err().to_string(),
+            format!(
+                "open {}: permission denied",
+                r2.path().join("noread.txt").display()
+            )
+        );
     }
 
     /// What the patterns leave out is never read (BuildKit's client stats
@@ -1290,7 +1547,10 @@ mod tests {
             std::fs::set_permissions(ctx.join(p), std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         let r = Root::open(&ctx, None, &[]).unwrap();
-        let opt = FilterOpt { exclude_patterns: vec![b"secret".to_vec(), b"d".to_vec()], ..Default::default() };
+        let opt = FilterOpt {
+            exclude_patterns: vec![b"secret".to_vec(), b"d".to_vec()],
+            ..Default::default()
+        };
         let mut sent = Vec::new();
         deny_xattrs(true);
         let got = walk_root(&r, &opt, |e| {
@@ -1351,7 +1611,14 @@ mod tests {
             }
             true
         };
-        let act = crate::copy::CopyAction { src: "/".into(), dest: "/".into(), dir_copy_contents: true, create_dest_path: true, allow_wildcard: true, ..Default::default() };
+        let act = crate::copy::CopyAction {
+            src: "/".into(),
+            dest: "/".into(),
+            dir_copy_contents: true,
+            create_dest_path: true,
+            allow_wildcard: true,
+            ..Default::default()
+        };
         let r2 = crate::copy::copy_in_context(&r, &dest, &act, None, None, Some(&filter));
         let got = std::fs::read(dest.join("a/f")).unwrap_or_default();
         assert_ne!(got, b"SECRET", "bytes from outside the context were copied");
@@ -1382,11 +1649,24 @@ mod tests {
         let ctx = tree(&t);
         // SAFETY: no preconditions.
         let me = unsafe { libc::geteuid() };
-        let other = Caller { uid: me + 1, gid: me + 1, groups: vec![] };
+        let other = Caller {
+            uid: me + 1,
+            gid: me + 1,
+            groups: vec![],
+        };
         assert!(Root::open(&ctx, Some(other.clone()), &[]).is_err());
         assert!(read_as(Some(&other), &ctx.join("a/f"), 1 << 20).is_err());
         // the engine's own user needs no switch
-        let r = Root::open(&ctx, Some(Caller { uid: me, gid: me, groups: vec![] }), &[]).unwrap();
+        let r = Root::open(
+            &ctx,
+            Some(Caller {
+                uid: me,
+                gid: me,
+                groups: vec![],
+            }),
+            &[],
+        )
+        .unwrap();
         assert_eq!(read(&r, "a/f").unwrap(), b"inside");
     }
 
@@ -1399,11 +1679,18 @@ mod tests {
         let ctx = tree(&t);
         // SAFETY: no preconditions.
         let me = unsafe { libc::geteuid() };
-        let other = Caller { uid: me + 1, gid: me + 1, groups: vec![] };
+        let other = Caller {
+            uid: me + 1,
+            gid: me + 1,
+            groups: vec![],
+        };
         let r = Root::open(&ctx, Some(other.clone()), &[]).unwrap();
         assert_eq!(r.caller(), None);
         assert_eq!(read(&r, "a/f").unwrap(), b"inside");
-        assert_eq!(read_as(Some(&other), &ctx.join("a/f"), 1 << 20).unwrap(), b"inside");
+        assert_eq!(
+            read_as(Some(&other), &ctx.join("a/f"), 1 << 20).unwrap(),
+            b"inside"
+        );
     }
 
     /// A file named on the command line (`-f`) is read by the engine,
@@ -1428,14 +1715,20 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o644) }, 0);
         let began = std::time::Instant::now();
         assert!(read_as(None, &t.join("p"), 100).is_err());
-        assert!(began.elapsed() < std::time::Duration::from_secs(2), "waited on the fifo");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "waited on the fifo"
+        );
         for dev in ["/dev/zero", "/dev/urandom"] {
             let e = read_as(None, Path::new(dev), 100).unwrap_err();
             assert!(e.to_string().contains("not a regular file"), "{dev}: {e}");
         }
         #[cfg(target_os = "linux")]
         {
-            assert!(read_as(None, Path::new("/proc/self/status"), 1 << 20).is_err(), "the engine's own /proc");
+            assert!(
+                read_as(None, Path::new("/proc/self/status"), 1 << 20).is_err(),
+                "the engine's own /proc"
+            );
             // a magic link to one of the engine's own descriptors, directly and through a link
             let f = std::fs::File::open(t.join("f")).unwrap();
             let magic = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
@@ -1487,10 +1780,19 @@ mod tests {
         std::fs::create_dir_all(ctx.join("nosearch")).unwrap();
         std::fs::write(ctx.join("nosearch/f"), b"n").unwrap();
         mode(&ctx.join("nosearch"), 0o744);
-        let with_group = Caller { uid: U, gid: U, groups: vec![G] };
-        let without = Caller { uid: U, gid: U, groups: vec![] };
+        let with_group = Caller {
+            uid: U,
+            gid: U,
+            groups: vec![G],
+        };
+        let without = Caller {
+            uid: U,
+            gid: U,
+            groups: vec![],
+        };
         let r = Root::open(&ctx, Some(with_group.clone()), &[]).unwrap();
-        let denied = |e: io::Result<Vec<u8>>| e.err().and_then(|e| e.raw_os_error()) == Some(libc::EACCES);
+        let denied =
+            |e: io::Result<Vec<u8>>| e.err().and_then(|e| e.raw_os_error()) == Some(libc::EACCES);
         assert_eq!(read(&r, "open").unwrap(), b"o");
         assert!(denied(read(&r, "secret")));
         assert_eq!(read(&r, "grp").unwrap(), b"g");
@@ -1503,7 +1805,13 @@ mod tests {
         // an ACL that leaves this one user out (system.posix_acl_access:
         // version 2, then tag, perm, id per entry)
         let mut acl = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 0, U), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 4, u32::MAX)] {
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 0, U),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
             acl.extend(tag.to_le_bytes());
             acl.extend(perm.to_le_bytes());
             acl.extend(id.to_le_bytes());
@@ -1512,13 +1820,33 @@ mod tests {
         mode(&ctx.join("acl"), 0o644);
         let c = CString::new(ctx.join("acl").as_os_str().as_bytes()).unwrap();
         // SAFETY: NUL-terminated path and name, a buffer of its length.
-        let set = unsafe { libc::setxattr(c.as_ptr(), c"system.posix_acl_access".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+        let set = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
         if set == 0 {
             assert!(denied(read(&r, "acl")), "the ACL was not applied");
-            let other = Root::open(&ctx, Some(Caller { uid: U + 1, gid: U + 1, groups: vec![] }), &[]).unwrap();
+            let other = Root::open(
+                &ctx,
+                Some(Caller {
+                    uid: U + 1,
+                    gid: U + 1,
+                    groups: vec![],
+                }),
+                &[],
+            )
+            .unwrap();
             assert_eq!(read(&other, "acl").unwrap(), b"a");
         } else {
-            eprintln!("no POSIX ACLs on this file system: {}", io::Error::last_os_error());
+            eprintln!(
+                "no POSIX ACLs on this file system: {}",
+                io::Error::last_os_error()
+            );
         }
     }
 
@@ -1534,7 +1862,16 @@ mod tests {
         let t = tmp("writer");
         let ctx = tree(&t);
         mode(&t.0, 0o755);
-        let r = Root::open(&ctx, Some(Caller { uid: U, gid: U, groups: vec![G] }), &[]).unwrap();
+        let r = Root::open(
+            &ctx,
+            Some(Caller {
+                uid: U,
+                gid: U,
+                groups: vec![G],
+            }),
+            &[],
+        )
+        .unwrap();
         let out = t.0.join("store");
         std::fs::create_dir_all(&out).unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);

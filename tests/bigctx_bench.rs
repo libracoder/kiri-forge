@@ -22,7 +22,10 @@ use support::runner::FakeRunner;
 use support::store::DirStore;
 
 fn files() -> usize {
-    std::env::var("BIGCTX_FILES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
+    std::env::var("BIGCTX_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000)
 }
 
 fn make(ctx: &Path, n: usize) {
@@ -32,7 +35,11 @@ fn make(ctx: &Path, n: usize) {
             fs::create_dir_all(&d).unwrap();
         }
         let line = format!("{i:08}-0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n");
-        fs::write(d.join(format!("f{:02}.txt", i % 100)), &line.repeat(1024 / line.len() + 1).as_bytes()[..1024]).unwrap();
+        fs::write(
+            d.join(format!("f{:02}.txt", i % 100)),
+            &line.repeat(1024 / line.len() + 1).as_bytes()[..1024],
+        )
+        .unwrap();
     }
     fs::create_dir_all(ctx.join("src")).unwrap();
     fs::write(ctx.join("src/change.txt"), "start\n").unwrap();
@@ -43,7 +50,10 @@ fn ms(t: Instant) -> f64 {
 }
 
 fn now_ns() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
 }
 
 /// The layer the copy rules' folder gives, as `layer_of` would list it.
@@ -54,9 +64,20 @@ fn layer_of(dir: &Path) -> CopyLayer {
         let full = dir.join(&rel);
         let kind = match e.kind {
             kiri_forge::context::Kind::Dir => CopyKind::Dir,
-            _ => CopyKind::File(Content::Context { sha256: Digest::of(&fs::read(&full).unwrap()), path: full }),
+            _ => CopyKind::File(Content::Context {
+                sha256: Digest::of(&fs::read(&full).unwrap()),
+                path: full,
+            }),
         };
-        entries.push(CopyEntry { path: rel, mode: e.mode, uid: 0, gid: 0, mtime: e.mtime_ns / 1_000_000_000, kind, xattrs: Vec::new() });
+        entries.push(CopyEntry {
+            path: rel,
+            mode: e.mode,
+            uid: 0,
+            gid: 0,
+            mtime: e.mtime_ns / 1_000_000_000,
+            kind,
+            xattrs: Vec::new(),
+        });
         Ok(Control::Continue)
     })
     .unwrap();
@@ -71,7 +92,12 @@ fn stages() {
     let ctx = tmp.path().join("ctx");
     make(&ctx, n);
     std::thread::sleep(std::time::Duration::from_millis(2100));
-    eprintln!("{n} files of 1 KiB, page cache warm, load {}", fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    eprintln!(
+        "{n} files of 1 KiB, page cache warm, load {}",
+        fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
 
     let t = Instant::now();
     let mut k = 0;
@@ -80,9 +106,16 @@ fn stages() {
         Ok(Control::Continue)
     })
     .unwrap();
-    eprintln!("walk (lstat + xattrs):          {:>8.1} ms ({k} entries)", ms(t));
+    eprintln!(
+        "walk (lstat + xattrs):          {:>8.1} ms ({k} entries)",
+        ms(t)
+    );
 
-    let a = CopyAction { src: ".".into(), dest: "/src/".into(), ..CopyAction::default() };
+    let a = CopyAction {
+        src: ".".into(),
+        dest: "/src/".into(),
+        ..CopyAction::default()
+    };
     let (sel, opts) = copy::checksum_selector(&a);
     let t = Instant::now();
     let d0 = copy::checksum(&ctx, &sel, &opts).unwrap();
@@ -95,7 +128,10 @@ fn stages() {
     copy::copy(&ctx, &scratch, &a, None, Some(&hashes)).unwrap();
     eprintln!("placement copy into a folder:   {:>8.1} ms", ms(t));
     let t = Instant::now();
-    let d1 = copy::plan_checksum(&ctx, &sel, &opts).unwrap().digest(Some(&hashes)).unwrap();
+    let d1 = copy::plan_checksum(&ctx, &sel, &opts)
+        .unwrap()
+        .digest(Some(&hashes))
+        .unwrap();
     assert_eq!(d0, d1);
     eprintln!("second checksum, from the copy: {:>8.1} ms", ms(t));
     let t = Instant::now();
@@ -108,7 +144,7 @@ fn stages() {
 
     // With the per-COPY index.
     let idx = CopyIndex::open(&tmp.path().join("index")).unwrap();
-    let key = CopyKey::new(&ctx, 1, 2, &sel, &opts, b"", &[]);
+    let key = CopyKey::new(&ctx, 1, 2, None, &sel, &opts, b"", &[]);
     let stamp = |taken| {
         let mut s = Stamper::new(taken, TICK_NS);
         walk(&ctx, &FilterOpt::default(), |e| {
@@ -121,7 +157,10 @@ fn stages() {
     let taken = now_ns();
     let s = stamp(taken);
     let cache = idx.hashes(&key);
-    let d = copy::plan_checksum(&ctx, &sel, &opts).unwrap().digest(Some(&cache)).unwrap();
+    let d = copy::plan_checksum(&ctx, &sel, &opts)
+        .unwrap()
+        .digest(Some(&cache))
+        .unwrap();
     let t = Instant::now();
     idx.save_hashes(&key, &cache, taken, TICK_NS).unwrap();
     idx.save_stamp(&key, &s, &d).unwrap();
@@ -145,14 +184,25 @@ fn stages() {
     eprintln!("ONE CHANGE: checksum plan:      {:>8.1} ms", ms(t));
     let t = Instant::now();
     let d3 = plan.digest(Some(&cache)).unwrap();
-    eprintln!("ONE CHANGE: checksum digest:    {:>8.1} ms ({} reused)", ms(t), cache.hits());
+    eprintln!(
+        "ONE CHANGE: checksum digest:    {:>8.1} ms ({} reused)",
+        ms(t),
+        cache.hits()
+    );
     assert_eq!(d3, copy::checksum(&ctx, &sel, &opts).unwrap());
     // The new layer's entries, as a placement that writes no files would
     // give them: here straight from the context.
     let layer = layer_of(&ctx);
     let t = Instant::now();
-    let (_, _, sp) = store.copy_layer_spliced(layer, Some((&first.id, &bodies))).unwrap();
-    eprintln!("ONE CHANGE: spliced layer:      {:>8.1} ms ({} copied, {} read)", ms(t), sp.reused, sp.read);
+    let (_, _, sp) = store
+        .copy_layer_spliced(layer, Some((&first.id, &bodies)))
+        .unwrap();
+    eprintln!(
+        "ONE CHANGE: spliced layer:      {:>8.1} ms ({} copied, {} read)",
+        ms(t),
+        sp.reused,
+        sp.read
+    );
 }
 
 /// Whole builds through the driver on the local store.
@@ -171,22 +221,42 @@ fn builds() {
     let runner = FakeRunner::new(&tmp.path().join("work"));
     fs::create_dir_all(tmp.path().join("copies")).unwrap();
     let opts = Options {
-        host: Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() },
+        host: Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: String::new(),
+        },
         dockerfile_name: "Dockerfile".into(),
         work: tmp.path().join("copies"),
         ..Options::default()
     };
     let run = |what: &str| {
         let cache = StepCache::open(&tmp.path().join("steps")).unwrap();
-        let ports = Ports { runner: &runner, store: &store, images: &source, cache: &cache };
+        let ports = Ports {
+            runner: &runner,
+            store: &store,
+            images: &source,
+            cache: &cache,
+        };
         let t = Instant::now();
         kiri_forge::timing::start();
-        let r = build::build(b"FROM scratch\nCOPY . /src\n", &ctx, &opts, ports, &mut |_: Event<'_>| {});
+        let r = build::build(
+            b"FROM scratch\nCOPY . /src\n",
+            &ctx,
+            &opts,
+            ports,
+            &mut |_: Event<'_>| {},
+        );
         let stages = kiri_forge::timing::take().unwrap_or_default();
         assert!(matches!(r, Ok(Outcome::Built(_))), "{r:?}");
         eprintln!("{what:<12} {:>8.1} ms  {stages}", ms(t));
     };
-    eprintln!("{n} files, load {}", fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    eprintln!(
+        "{n} files, load {}",
+        fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
     run("first");
     run("no change");
     run("no change");

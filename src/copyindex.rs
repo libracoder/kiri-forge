@@ -50,19 +50,46 @@ pub const TICK_NS: i64 = 2_000_000_000;
 pub struct CopyKey([u8; 32]);
 
 impl CopyKey {
-    /// `root` is the context's real path, with its device and inode; the
-    /// selector and options are the checksum's ([`crate::copy::checksum_selector`]).
-    pub fn new(root: &Path, dev: u64, ino: u64, selector: &str, opts: &ChecksumOpts, ignore: &[u8], follow: &[String]) -> CopyKey {
+    /// `root` is the context's real path, with its device and inode, and
+    /// `caller` is the user the context is read as (`None` when the process
+    /// is already that user); the selector and options are the checksum's
+    /// ([`crate::copy::checksum_selector`]). Different callers never share a
+    /// record: a walk or stat digest alone does not prove the second caller
+    /// may read every file the first caller read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        root: &Path,
+        dev: u64,
+        ino: u64,
+        caller: Option<&crate::context::Caller>,
+        selector: &str,
+        opts: &ChecksumOpts,
+        ignore: &[u8],
+        follow: &[String],
+    ) -> CopyKey {
         let mut h = Sha256::new();
         let mut field = |b: &[u8]| {
             h.update((b.len() as u64).to_le_bytes());
             h.update(b);
         };
-        // The library's first name, kept: it is part of the key.
-        field(b"kiri-build copy index 1");
+        field(b"kiri-build copy index 2");
         field(root.as_os_str().as_bytes());
         field(&dev.to_le_bytes());
         field(&ino.to_le_bytes());
+        match caller {
+            None => field(&[0]),
+            Some(c) => {
+                let mut cb = Vec::with_capacity(13 + 4 * c.groups.len());
+                cb.push(1);
+                cb.extend_from_slice(&c.uid.to_le_bytes());
+                cb.extend_from_slice(&c.gid.to_le_bytes());
+                cb.extend_from_slice(&(c.groups.len() as u32).to_le_bytes());
+                for g in &c.groups {
+                    cb.extend_from_slice(&g.to_le_bytes());
+                }
+                field(&cb);
+            }
+        }
         field(selector.as_bytes());
         field(format!("{opts:?}").as_bytes());
         field(ignore);
@@ -106,7 +133,12 @@ pub struct Stamp {
 impl Stamper {
     /// `taken_ns` is the wall time the walk started at.
     pub fn new(taken_ns: i64, tick_ns: i64) -> Stamper {
-        Stamper { h: Sha256::new(), limit: taken_ns.saturating_sub(tick_ns), trusted: true, entries: 0 }
+        Stamper {
+            h: Sha256::new(),
+            limit: taken_ns.saturating_sub(tick_ns),
+            trusted: true,
+            entries: 0,
+        }
     }
 
     pub fn add(&mut self, e: &Entry) {
@@ -121,7 +153,17 @@ impl Stamper {
             Kind::CharDev => 4,
             Kind::BlockDev => 5,
         }]);
-        for v in [e.raw_mode as u64, e.size, e.mtime_ns as u64, e.ctime_ns as u64, e.ino, e.dev, e.nlink, e.dev_major, e.dev_minor] {
+        for v in [
+            e.raw_mode as u64,
+            e.size,
+            e.mtime_ns as u64,
+            e.ctime_ns as u64,
+            e.ino,
+            e.dev,
+            e.nlink,
+            e.dev_major,
+            e.dev_minor,
+        ] {
             h.update(v.to_le_bytes());
         }
         h.update((e.linkname.len() as u64).to_le_bytes());
@@ -140,7 +182,11 @@ impl Stamper {
     }
 
     pub fn finish(self) -> Stamp {
-        Stamp { digest: self.h.finalize().into(), trusted: self.trusted, entries: self.entries }
+        Stamp {
+            digest: self.h.finalize().into(),
+            trusted: self.trusted,
+            entries: self.entries,
+        }
     }
 }
 
@@ -162,7 +208,9 @@ const WALK_MAGIC: &[u8; 8] = b"KIRICPK1";
 impl CopyIndex {
     pub fn open(dir: &Path) -> io::Result<CopyIndex> {
         std::fs::create_dir_all(dir)?;
-        Ok(CopyIndex { dir: dir.to_owned() })
+        Ok(CopyIndex {
+            dir: dir.to_owned(),
+        })
     }
 
     fn path(&self, key: &CopyKey, ext: &str) -> PathBuf {
@@ -217,11 +265,19 @@ impl CopyIndex {
     /// Keeps the checksums `hashes` holds, except those of files changed
     /// within `tick_ns` of `taken_ns` (the walk's start) or with no ctime.
     /// Returns how many were kept.
-    pub fn save_hashes(&self, key: &CopyKey, hashes: &HashCache, taken_ns: i64, tick_ns: i64) -> io::Result<usize> {
+    pub fn save_hashes(
+        &self,
+        key: &CopyKey,
+        hashes: &HashCache,
+        taken_ns: i64,
+        tick_ns: i64,
+    ) -> io::Result<usize> {
         let limit = taken_ns.saturating_sub(tick_ns);
         let mut held = hashes.held();
         held.retain(|(_, k, d)| {
-            stat_times(k).is_some_and(|(m, c)| c != 0 && m < limit && c < limit) && digest_bytes(d).is_some() && k.len() < 256
+            stat_times(k).is_some_and(|(m, c)| c != 0 && m < limit && c < limit)
+                && digest_bytes(d).is_some()
+                && k.len() < 256
         });
         held.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = Vec::with_capacity(held.len() * 160);
@@ -241,7 +297,9 @@ impl CopyIndex {
     /// What the last walk of a context read beyond the stat
     /// (`context::Known`), under the key of the folder alone.
     pub fn known(&self, key: &CopyKey) -> crate::context::Known {
-        read_checked(&self.path(key, "walk"), WALK_MAGIC).and_then(|d| crate::context::Known::decode(&d)).unwrap_or_default()
+        read_checked(&self.path(key, "walk"), WALK_MAGIC)
+            .and_then(|d| crate::context::Known::decode(&d))
+            .unwrap_or_default()
     }
 
     pub fn save_known(&self, key: &CopyKey, known: &crate::context::Known) -> io::Result<()> {
@@ -253,7 +311,9 @@ impl CopyIndex {
     /// The entry digests the walk-made checksum kept for `key`
     /// (`crate::walksum`); empty when there are none.
     pub fn sums(&self, key: &CopyKey) -> Sums {
-        read_checked(&self.path(key, "sums"), SUMS_MAGIC).and_then(|d| Sums::decode(&d)).unwrap_or_default()
+        read_checked(&self.path(key, "sums"), SUMS_MAGIC)
+            .and_then(|d| Sums::decode(&d))
+            .unwrap_or_default()
     }
 
     pub fn save_sums(&self, key: &CopyKey, sums: &Sums) -> io::Result<()> {
@@ -311,7 +371,9 @@ impl CopyIndex {
     pub fn take_memo<T: std::any::Any + Send>(&self, key: &CopyKey) -> Option<T> {
         let mut m = memos();
         let t = std::any::TypeId::of::<T>();
-        let i = m.iter().position(|(d, k, ty, ..)| d == &self.dir && k == key && *ty == t)?;
+        let i = m
+            .iter()
+            .position(|(d, k, ty, ..)| d == &self.dir && k == key && *ty == t)?;
         m.remove(i).4.downcast::<T>().ok().map(|b| *b)
     }
 
@@ -322,7 +384,9 @@ impl CopyIndex {
         let t = std::any::TypeId::of::<T>();
         m.retain(|(d, k, ty, ..)| !(d == &self.dir && k == key && *ty == t));
         m.push((self.dir.clone(), *key, t, entries, Box::new(v)));
-        while m.len() > MEMOS || (m.len() > 1 && m.iter().map(|h| h.3).sum::<usize>() > MEMO_ENTRIES) {
+        while m.len() > MEMOS
+            || (m.len() > 1 && m.iter().map(|h| h.3).sum::<usize>() > MEMO_ENTRIES)
+        {
             m.remove(0);
         }
     }
@@ -385,9 +449,19 @@ fn write_checked(path: &Path, magic: &[u8; 8], body: Vec<u8>) -> io::Result<()> 
     let sum = Sha256::digest(&data);
     data.extend_from_slice(&sum);
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.{}.{}.tmp", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default(),
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     let r = (|| {
-        let mut f = std::fs::File::options().write(true).create_new(true).open(&tmp)?;
+        let mut f = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(&data)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -446,12 +520,21 @@ mod tests {
         let s = stamp(&a, T);
         assert!(s.trusted);
         assert_eq!(s, stamp(&a, T + 5));
-        for f in [|e: &mut Entry| e.size = 4, |e: &mut Entry| e.ctime_ns += 1, |e: &mut Entry| e.ino = 9, |e: &mut Entry| e.raw_mode = 0o100755, |e: &mut Entry| e.path = b"c".to_vec()] {
+        for f in [
+            |e: &mut Entry| e.size = 4,
+            |e: &mut Entry| e.ctime_ns += 1,
+            |e: &mut Entry| e.ino = 9,
+            |e: &mut Entry| e.raw_mode = 0o100755,
+            |e: &mut Entry| e.path = b"c".to_vec(),
+        ] {
             let mut b = a.clone();
             f(&mut b[1]);
             assert_ne!(stamp(&b, T).digest, s.digest);
         }
-        assert!(!stamp(&[entry("a", T - TICK_NS / 2)], T).trusted, "changed within a tick of the walk");
+        assert!(
+            !stamp(&[entry("a", T - TICK_NS / 2)], T).trusted,
+            "changed within a tick of the walk"
+        );
         let mut no_ctime = entry("a", T - 10 * TICK_NS);
         no_ctime.ctime_ns = 0;
         assert!(!stamp(&[no_ctime], T).trusted);
@@ -461,8 +544,26 @@ mod tests {
     fn the_files_digest_comes_back_only_for_the_same_trusted_stamp() {
         let dir = tmp("stamp");
         let idx = CopyIndex::open(&dir).unwrap();
-        let key = CopyKey::new(Path::new("/ctx"), 1, 2, "/", &ChecksumOpts::default(), b"", &[]);
-        let other = CopyKey::new(Path::new("/ctx"), 1, 2, "/src", &ChecksumOpts::default(), b"", &[]);
+        let key = CopyKey::new(
+            Path::new("/ctx"),
+            1,
+            2,
+            None,
+            "/",
+            &ChecksumOpts::default(),
+            b"",
+            &[],
+        );
+        let other = CopyKey::new(
+            Path::new("/ctx"),
+            1,
+            2,
+            None,
+            "/src",
+            &ChecksumOpts::default(),
+            b"",
+            &[],
+        );
         let s = stamp(&[entry("a", T - 10 * TICK_NS)], T);
         assert_eq!(idx.files_digest(&key, &s), None);
         idx.save_stamp(&key, &s, "sha256:abc").unwrap();
@@ -472,7 +573,11 @@ mod tests {
         assert_eq!(idx.files_digest(&key, &changed), None);
         let racy = stamp(&[entry("a", T)], T);
         idx.save_stamp(&key, &racy, "sha256:def").unwrap();
-        assert_eq!(idx.files_digest(&key, &racy), None, "an untrusted stamp is never reused");
+        assert_eq!(
+            idx.files_digest(&key, &racy),
+            None,
+            "an untrusted stamp is never reused"
+        );
         // a damaged file is no file
         let p = idx.path(&key, "stamp");
         let mut data = std::fs::read(&p).unwrap();
@@ -484,15 +589,66 @@ mod tests {
     }
 
     #[test]
+    fn copy_keys_never_cross_caller_identities() {
+        use crate::context::Caller;
+        let opts = ChecksumOpts::default();
+        let k = |c: Option<&Caller>| CopyKey::new(Path::new("/ctx"), 1, 2, c, "/", &opts, b"", &[]);
+        let c1 = Caller {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000, 27],
+        };
+        let c2 = Caller {
+            uid: 1001,
+            gid: 1001,
+            groups: vec![1001],
+        };
+        let c3 = Caller {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        let c4 = Caller {
+            uid: 1000,
+            gid: 1001,
+            groups: vec![1000, 27],
+        };
+        let keys = [
+            k(None),
+            k(Some(&c1)),
+            k(Some(&c2)),
+            k(Some(&c3)),
+            k(Some(&c4)),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j], "caller {i} and {j} collided");
+            }
+        }
+    }
+
+    #[test]
     fn file_checksums_keep_their_stat_and_drop_racy_files() {
         let dir = tmp("hashes");
         let idx = CopyIndex::open(&dir).unwrap();
-        let key = CopyKey::new(Path::new("/ctx"), 1, 2, "/", &ChecksumOpts::default(), b"", &[]);
+        let key = CopyKey::new(
+            Path::new("/ctx"),
+            1,
+            2,
+            None,
+            "/",
+            &ChecksumOpts::default(),
+            b"",
+            &[],
+        );
         let old = (T - 10 * TICK_NS) / 1_000_000_000;
         let now = T / 1_000_000_000;
         let k = |s: i64| vec![1, 2, 3, s, 0, s, 0, 0o100644, 0, 0];
         let d = format!("sha256:{}", "ab".repeat(32));
-        let c = HashCache::recording([("/ctx/a".to_string(), k(old), d.clone()), ("/ctx/b".to_string(), k(now), d.clone())]);
+        let c = HashCache::recording([
+            ("/ctx/a".to_string(), k(old), d.clone()),
+            ("/ctx/b".to_string(), k(now), d.clone()),
+        ]);
         assert_eq!(idx.save_hashes(&key, &c, T, TICK_NS).unwrap(), 1);
         let back = idx.hashes(&key).held();
         assert_eq!(back, vec![("/ctx/a".to_string(), k(old), d)]);

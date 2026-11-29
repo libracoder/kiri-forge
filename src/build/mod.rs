@@ -140,6 +140,13 @@ pub struct Options {
     /// uses is then made here with the answers the child got. None plans
     /// here only (tests, and tools that take a plan's risk themselves).
     pub planner: Option<Arc<crate::isolate::Planner>>,
+    /// Prefix step names with the target platform (set during multi-platform builds).
+    pub multi_platform: bool,
+    /// Allow stages targeting a foreign platform when they have no `RUN` steps.
+    pub allow_foreign_no_run: bool,
+    /// Keep layer diff_ids and step cache traces even when `no_cache` is true
+    /// (used when `--no-cache` is combined with `--cache-to`).
+    pub export_cache: bool,
 }
 
 /// Secrets show their ids only, and URLs no password: options end up in
@@ -147,7 +154,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Every field named: a new one cannot be printed by accident.
-        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner } = self;
+        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner, multi_platform, allow_foreign_no_run, export_cache } = self;
         f.debug_struct("Options")
             .field("target", target)
             .field("build_args", build_args)
@@ -180,6 +187,9 @@ impl std::fmt::Debug for Options {
             .field("ulimits", ulimits)
             .field("copy_context_binds", copy_context_binds)
             .field("planner", planner)
+            .field("multi_platform", multi_platform)
+            .field("allow_foreign_no_run", allow_foreign_no_run)
+            .field("export_cache", export_cache)
             .finish()
     }
 }
@@ -270,6 +280,12 @@ pub struct Built {
     /// The image id: the config's digest.
     pub id: Digest,
     pub steps: Vec<StepReport>,
+    /// Step cache entries touched or produced during this build.
+    pub cache_traces: Vec<crate::cache_export::ExportedTrace>,
+    /// Uncompressed layer diff_ids of the exported image, bottom first.
+    pub layer_diff_ids: Vec<Digest>,
+    /// All unique layer diff_ids across every built stage.
+    pub all_layer_diff_ids: Vec<Digest>,
 }
 
 /// One step with a progress line: taken from the cache or run, and how long.
@@ -316,6 +332,7 @@ pub fn resolve_in_context(root: &crate::context::Root, rel: &str) -> Option<Stri
 /// Builds the image `dockerfile` describes from the folder `context`.
 pub fn build(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>, on_event: &mut dyn FnMut(Event<'_>)) -> Result<Outcome, BuildError> {
     if !opts.work.as_os_str().is_empty() {
+        std::fs::create_dir_all(&opts.work).map_err(|e| BuildError::msg(format!("the build's work folder: {e}")))?;
         return build_in(dockerfile, context, opts, ports, on_event);
     }
     let work = crate::private::dir(&std::env::temp_dir(), "kiri-forge-work").map_err(|e| BuildError::msg(format!("the build's work folder: {e}")))?;
@@ -335,7 +352,7 @@ impl Drop for RemoveOnDrop {
 
 fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>, on_event: &mut dyn FnMut(Event<'_>)) -> Result<Outcome, BuildError> {
     let began = Instant::now();
-    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), cancel: opts.cancel.clone() };
+    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), exported_stages: Default::default(), traces: Default::default(), cancel: opts.cancel.clone() };
     let mut d = seed.driver(on_event);
     // BuildKit's limit on the Dockerfile, the gRPC message size it would
     // be read in (dockerui readfile.go).
@@ -358,11 +375,11 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         labels: opts.labels.clone(),
         // Given, it is the target as BuildKit takes it (no platform guessed
         // from the base image); BUILDPLATFORM stays the host's either way.
-        platform: opts.platform.as_deref().filter(|p| !p.is_empty()).and_then(|p| check::target_platform(p, &runs)),
+        platform: opts.platform.as_deref().filter(|p| !p.is_empty()).and_then(|p| check::target_platform(p, &runs, opts.allow_foreign_no_run)),
         // Normalized, as BuildKit's worker lists its own: an arm64 host is
         // `linux/arm64` (its v8 dropped), never `linux/arm64/v8`.
         build_platform: convert::platform::normalize(&convert::platform::Platform::new(&opts.host.os, &opts.host.architecture, &opts.host.variant)),
-        multi_platform: false,
+        multi_platform: opts.multi_platform,
         dockerignore: if opts.context_tree.is_some() { Vec::new() } else { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused()) },
         named_contexts: opts
             .named_contexts
@@ -461,13 +478,36 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         return Err(BuildError::msg(format!("failed to load LLB: {e}")));
     }
     d.announce(&plan);
+    let mut exported = std::collections::HashSet::new();
+    let mut cur = plan.target;
+    while exported.insert(cur) {
+        match plan.stages.get(cur).map(|s| &s.base) {
+            Some(plan::Base::Stage(parent)) => cur = *parent,
+            _ => break,
+        }
+    }
+    d.exported_stages = Arc::new(exported);
     let built = match d.build_stages(&plan, plan.target) {
         Ok(s) => s,
         Err(Stop::Failed(e)) => return Err(e),
         Err(Stop::Unsupported(r)) => return Ok(Outcome::Unsupported(r)),
     };
-    let id = d.export(&plan, &built)?;
-    Ok(Outcome::Built(Built { id, steps: d.reports }))
+    let (id, layer_diff_ids) = d.export(&plan, &built)?;
+    let mut all_layer_diff_ids = layer_diff_ids.clone();
+    for st in d.stages.values() {
+        for l in &st.layers {
+            if d.ports.store.is_ephemeral_layer(l) {
+                continue;
+            }
+            if let Ok(diff_id) = d.ports.store.diff_id(l)
+                && !all_layer_diff_ids.contains(&diff_id)
+            {
+                all_layer_diff_ids.push(diff_id);
+            }
+        }
+    }
+    let cache_traces = d.traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, layer_diff_ids, all_layer_diff_ids }))
 }
 
 /// BuildKit's limit on a Dockerfile (dockerui readfile.go): a caller
@@ -487,17 +527,36 @@ fn stages_at_once() -> usize {
 /// starts on is given by the engine.
 const WORKER_STACK: usize = 64 << 20;
 
-/// A stage sent to a worker: what it needs, built.
+/// One runnable slice of a stage in [`Schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Task {
+    Full(usize),
+    /// Independent steps `0..end` before the first step that reads another stage.
+    Prefix { stage: usize, end: usize },
+    /// Remaining steps `start..` once both [`Task::Prefix`] and stage deps finish.
+    Suffix { stage: usize, start: usize },
+}
+
+impl Task {
+    fn stage(self) -> usize {
+        match self {
+            Task::Full(i) | Task::Prefix { stage: i, .. } | Task::Suffix { stage: i, .. } => i,
+        }
+    }
+}
+
+/// A stage slice sent to a worker: what it needs, built.
 struct Job {
-    stage: usize,
+    task: Task,
+    partial: Option<StageResult>,
     deps: Vec<(usize, StageResult)>,
     context_view: Option<Arc<files::ContextView>>,
 }
 
-/// What a worker sends back: progress as it happens, then the stage.
+/// What a worker sends back: progress as it happens, then the stage slice.
 enum Msg {
     Event(progress::OwnedEvent),
-    Done { worker: usize, stage: usize, result: Result<StageResult, Stop>, reports: Vec<StepReport>, at: Instant },
+    Done { worker: usize, task: Task, result: Result<StageResult, Stop>, reports: Vec<StepReport>, at: Instant },
 }
 
 /// A worker as the scheduler sees it.
@@ -522,6 +581,32 @@ fn stage_needs(stage: &plan::Stage) -> Vec<usize> {
     out
 }
 
+fn source_stage(mut s: &plan::Source) -> Option<usize> {
+    while let plan::Source::Prepared { base, .. } = s {
+        s = base;
+    }
+    match s {
+        plan::Source::Stage(i) => Some(*i),
+        _ => None,
+    }
+}
+
+/// If `stage` has an independent base and at least one real operation before its
+/// first step that reads an unbuilt stage, returns that split step index so the
+/// prefix (`FROM` + `RUN apk add ...` + `COPY ...`) runs concurrently with
+/// upstream builder stages, matching BuildKit's LLB vertex parallelism.
+fn prefix_split_for(stage: &plan::Stage, built: &HashMap<usize, StageResult>) -> Option<usize> {
+    if matches!(stage.base, plan::Base::Stage(j) if !built.contains_key(&j)) {
+        return None;
+    }
+    let split = stage.steps.iter().position(|step| match &step.op {
+        Some(plan::Op::Copy(c)) => c.actions.iter().filter_map(|a| source_stage(&a.from)).any(|d| !built.contains_key(&d)),
+        Some(plan::Op::Run(r)) => r.mounts.iter().filter_map(|m| source_stage(&m.from)).any(|d| !built.contains_key(&d)),
+        _ => false,
+    })?;
+    (split > 0 && stage.steps[..split].iter().any(|s| matches!(s.op, Some(plan::Op::Run(_))))).then_some(split)
+}
+
 /// The work list of one build: the stages the target needs that are not
 /// built yet, in the order a depth-first build would take them (what a
 /// stage reads, then its base, then the stage), each with the number of
@@ -531,8 +616,9 @@ struct Schedule {
     rank: HashMap<usize, usize>,
     waiting: HashMap<usize, usize>,
     users: HashMap<usize, Vec<usize>>,
-    /// Ready to build, by rank.
-    ready: std::collections::BTreeSet<(usize, usize)>,
+    splits: HashMap<usize, usize>,
+    /// Ready to build, ordered by `(rank, is_prefix, task)`.
+    ready: std::collections::BTreeSet<(usize, bool, Task)>,
 }
 
 impl Schedule {
@@ -570,7 +656,7 @@ impl Schedule {
             mark[d] = 1;
             frames.push((d, stage_needs(&plan.stages[d]), 0));
         }
-        let mut w = Schedule { rank: HashMap::new(), waiting: HashMap::new(), users: HashMap::new(), ready: Default::default() };
+        let mut w = Schedule { rank: HashMap::new(), waiting: HashMap::new(), users: HashMap::new(), splits: HashMap::new(), ready: Default::default() };
         for (r, &s) in order.iter().enumerate() {
             w.rank.insert(s, r);
         }
@@ -580,28 +666,46 @@ impl Schedule {
                 w.users.entry(d).or_default().push(s);
             }
             if needs.is_empty() {
-                w.ready.insert((w.rank[&s], s));
+                w.ready.insert((w.rank[&s], false, Task::Full(s)));
+                w.waiting.insert(s, 0);
+            } else if let Some(split) = prefix_split_for(&plan.stages[s], built) {
+                w.splits.insert(s, split);
+                w.ready.insert((w.rank[&s], true, Task::Prefix { stage: s, end: split }));
+                w.waiting.insert(s, needs.len() + 1);
+            } else {
+                w.waiting.insert(s, needs.len());
             }
-            w.waiting.insert(s, needs.len());
         }
         Ok(w)
     }
 
-    /// The next stage to build: the first ready in depth-first order.
-    fn take(&mut self) -> Option<usize> {
+    /// The next stage slice to build: the first ready in depth-first order.
+    fn take(&mut self) -> Option<Task> {
         let first = *self.ready.iter().next()?;
         self.ready.remove(&first);
-        Some(first.1)
+        Some(first.2)
+    }
+
+    fn decrement(&mut self, u: usize) {
+        if let Some(n) = self.waiting.get_mut(&u) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                let task = match self.splits.get(&u) {
+                    Some(&split) => Task::Suffix { stage: u, start: split },
+                    None => Task::Full(u),
+                };
+                self.ready.insert((self.rank[&u], false, task));
+            }
+        }
+    }
+
+    fn prefix_done(&mut self, s: usize) {
+        self.decrement(s);
     }
 
     fn done(&mut self, s: usize) {
         for u in self.users.remove(&s).unwrap_or_default() {
-            if let Some(n) = self.waiting.get_mut(&u) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.ready.insert((self.rank[&u], u));
-                }
-            }
+            self.decrement(u);
         }
     }
 }
@@ -668,6 +772,8 @@ struct Seed<'a> {
     resolved: Arc<Mutex<Vec<ResolvedImage>>>,
     announced: Arc<Mutex<HashMap<String, usize>>>,
     from_cached: Arc<Mutex<std::collections::HashSet<usize>>>,
+    exported_stages: Arc<std::collections::HashSet<usize>>,
+    traces: Arc<Mutex<Vec<crate::cache_export::ExportedTrace>>>,
     cancel: ports::Cancel,
 }
 
@@ -698,6 +804,9 @@ impl<'a> Seed<'a> {
             index,
             announced: self.announced,
             from_cached: self.from_cached,
+            exported_stages: self.exported_stages,
+            traces: self.traces,
+            current_stage: None,
             cancel: self.cancel,
             ignore_cache: false,
         }
@@ -738,6 +847,12 @@ struct Driver<'a, 'e> {
     announced: Arc<Mutex<HashMap<String, usize>>>,
     /// Base image vertexes already reported cached.
     from_cached: Arc<Mutex<std::collections::HashSet<usize>>>,
+    /// Stages whose layers are part of `plan.target`'s exported layer chain.
+    exported_stages: Arc<std::collections::HashSet<usize>>,
+    /// Step cache records touched or created during this build.
+    traces: Arc<Mutex<Vec<crate::cache_export::ExportedTrace>>>,
+    /// Index of the stage currently executing steps.
+    current_stage: Option<usize>,
     /// The build's cancel, or that of the stages built beside this one.
     cancel: ports::Cancel,
     /// The steps of the stage being built run again (`--no-cache`, or a
@@ -767,6 +882,7 @@ impl<'a> Driver<'a, '_> {
             return Ok(s.clone());
         }
         let mut work = Schedule::new(plan, target, &self.stages)?;
+        let mut partials: HashMap<usize, StageResult> = HashMap::new();
         let group = self.cancel.child();
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let result = std::thread::scope(|s| -> Result<(), Stop> {
@@ -776,12 +892,19 @@ impl<'a> Driver<'a, '_> {
             loop {
                 if first_error.is_none() && !self.cancel.is_cancelled() {
                     if busy == 0 && work.ready.len() == 1 {
-                        let i = work.take().unwrap_or(target);
-                        match self.stage(plan, i) {
-                            Ok(st) => {
-                                self.stages.insert(i, st);
-                                work.done(i);
-                            }
+                        let task = work.take().unwrap_or(Task::Full(target));
+                        let partial = partials.remove(&task.stage());
+                        match self.run_task(plan, task, partial) {
+                            Ok(st) => match task {
+                                Task::Prefix { stage, .. } => {
+                                    partials.insert(stage, st);
+                                    work.prefix_done(stage);
+                                }
+                                Task::Full(i) | Task::Suffix { stage: i, .. } => {
+                                    self.stages.insert(i, st);
+                                    work.done(i);
+                                }
+                            },
                             Err(e) => first_error = Some((Instant::now(), e)),
                         }
                         continue;
@@ -799,12 +922,19 @@ impl<'a> Driver<'a, '_> {
                                 // the threads there are, or here if none.
                                 Err(_) if busy > 0 => break,
                                 Err(_) => {
-                                    let i = work.take().unwrap_or(target);
-                                    match self.stage(plan, i) {
-                                        Ok(st) => {
-                                            self.stages.insert(i, st);
-                                            work.done(i);
-                                        }
+                                    let task = work.take().unwrap_or(Task::Full(target));
+                                    let partial = partials.remove(&task.stage());
+                                    match self.run_task(plan, task, partial) {
+                                        Ok(st) => match task {
+                                            Task::Prefix { stage, .. } => {
+                                                partials.insert(stage, st);
+                                                work.prefix_done(stage);
+                                            }
+                                            Task::Full(i) | Task::Suffix { stage: i, .. } => {
+                                                self.stages.insert(i, st);
+                                                work.done(i);
+                                            }
+                                        },
                                         Err(e) => first_error = Some((Instant::now(), e)),
                                     }
                                     break;
@@ -812,10 +942,16 @@ impl<'a> Driver<'a, '_> {
                             },
                             None => break,
                         };
-                        let Some(i) = work.take() else { break };
-                        // The worker that built a stage's base takes it if it
-                        // is free: its driver holds what that stage read.
-                        let w = match workers.iter().position(|x| !x.busy && x.last.is_some_and(|l| plan.stages.get(i).is_some_and(|st| st.base == plan::Base::Stage(l)))) {
+                        let Some(task) = work.take() else { break };
+                        let i = task.stage();
+                        // Reuse the worker that built this stage's prefix or base
+                        // when free so its driver's cached state stays warm.
+                        let w = match workers.iter().position(|x| {
+                            !x.busy
+                                && x.last.is_some_and(|l| {
+                                    l == i || plan.stages.get(i).is_some_and(|st| st.base == plan::Base::Stage(l))
+                                })
+                        }) {
                             Some(k) => k,
                             None => w,
                         };
@@ -827,8 +963,21 @@ impl<'a> Driver<'a, '_> {
                             first_error = Some((Instant::now(), e));
                             break;
                         }
-                        let deps: Vec<(usize, StageResult)> = stage_needs(&plan.stages[i]).into_iter().filter_map(|d| self.stages.get(&d).map(|r| (d, r.clone()))).collect();
-                        let job = Job { stage: i, deps, context_view: self.context_view.clone() };
+                        let deps: Vec<(usize, StageResult)> = match task {
+                            Task::Prefix { .. } => stage_needs(&plan.stages[i])
+                                .into_iter()
+                                .filter_map(|d| self.stages.get(&d).map(|r| (d, r.clone())))
+                                .collect(),
+                            Task::Full(_) | Task::Suffix { .. } => stage_needs(&plan.stages[i])
+                                .into_iter()
+                                .filter_map(|d| self.stages.get(&d).map(|r| (d, r.clone())))
+                                .collect(),
+                        };
+                        let partial = match task {
+                            Task::Suffix { stage, .. } => partials.remove(&stage),
+                            _ => None,
+                        };
+                        let job = Job { task, partial, deps, context_view: self.context_view.clone() };
                         if workers[w].jobs.send(job).is_err() {
                             first_error = Some((Instant::now(), Stop::Failed(BuildError::msg("a build thread ended early"))));
                             break;
@@ -843,17 +992,23 @@ impl<'a> Driver<'a, '_> {
                 }
                 match rx.recv() {
                     Ok(Msg::Event(e)) => (self.on_event)(e.event()),
-                    Ok(Msg::Done { worker, stage, result, reports, at }) => {
+                    Ok(Msg::Done { worker, task, result, reports, at }) => {
                         busy -= 1;
                         if let Some(w) = workers.get_mut(worker) {
                             w.busy = false;
                         }
                         self.reports.extend(reports);
                         match result {
-                            Ok(st) => {
-                                self.stages.insert(stage, st);
-                                work.done(stage);
-                            }
+                            Ok(st) => match task {
+                                Task::Prefix { stage, .. } => {
+                                    partials.insert(stage, st);
+                                    work.prefix_done(stage);
+                                }
+                                Task::Full(stage) | Task::Suffix { stage, .. } => {
+                                    self.stages.insert(stage, st);
+                                    work.done(stage);
+                                }
+                            },
                             Err(e) => {
                                 group.cancel();
                                 if first_error.as_ref().is_none_or(|(t, _)| at < *t) {
@@ -880,7 +1035,7 @@ impl<'a> Driver<'a, '_> {
     }
 
     fn seed(&self, cancel: &ports::Cancel) -> Seed<'a> {
-        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), cancel: cancel.clone() }
+        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), exported_stages: Arc::clone(&self.exported_stages), traces: Arc::clone(&self.traces), cancel: cancel.clone() }
     }
 
     /// Announces the target's vertexes as BuildKit's solver loads them:
@@ -952,37 +1107,71 @@ impl<'a> Driver<'a, '_> {
         self.stages.get(&i).cloned().ok_or_else(|| Stop::Failed(BuildError::msg(format!("internal error: stage {i} is needed before it is built"))))
     }
 
-    /// Builds stage `i`, once, whose base and sources are built already.
-    fn stage(&mut self, plan: &plan::Plan, i: usize) -> Result<StageResult, Stop> {
-        if let Some(s) = self.stages.get(&i) {
+    fn run_task(&mut self, plan: &plan::Plan, task: Task, partial: Option<StageResult>) -> Result<StageResult, Stop> {
+        match task {
+            Task::Full(i) => self.stage_slice(plan, i, 0, None, None),
+            Task::Prefix { stage, end } => self.stage_slice(plan, stage, 0, Some(end), None),
+            Task::Suffix { stage, start } => {
+                let st = partial.ok_or_else(|| Stop::Failed(BuildError::msg(format!("internal error: stage {stage} prefix was not built"))))?;
+                self.stage_slice(plan, stage, start, None, Some(st))
+            }
+        }
+    }
+
+    /// Builds stage `i` (or slice `start_step..end_step`), whose base and
+    /// sources for that slice are built already.
+    fn stage_slice(
+        &mut self,
+        plan: &plan::Plan,
+        i: usize,
+        start_step: usize,
+        end_step: Option<usize>,
+        initial_st: Option<StageResult>,
+    ) -> Result<StageResult, Stop> {
+        if start_step == 0
+            && end_step.is_none()
+            && let Some(s) = self.stages.get(&i)
+        {
             return Ok(s.clone());
         }
         let stage = plan.stages.get(i).ok_or_else(|| Stop::Failed(BuildError::msg(format!("internal error: no stage {i}"))))?;
-        let mut st = match &stage.base {
-            plan::Base::Scratch => StageResult {
-                layers: Vec::new(),
-                created: Vec::new(),
-                folder_times: Vec::new(),
-                key: stage_key(&StageBase::Scratch { platform: convert::platform::format(&stage.platform) }),
-                from_vertex: None,
+        let mut st = match initial_st {
+            Some(st) => st,
+            None => match &stage.base {
+                plan::Base::Scratch => StageResult {
+                    layers: Vec::new(),
+                    created: Vec::new(),
+                    folder_times: Vec::new(),
+                    key: stage_key(&StageBase::Scratch { platform: convert::platform::format(&stage.platform) }),
+                    from_vertex: None,
+                },
+                plan::Base::Stage(j) => self.built(*j)?,
+                plan::Base::Image(b) => self.base_image(b, &stage.platform)?,
+                plan::Base::Local(name) => self.local_context(plan, name, &stage.platform)?,
             },
-            plan::Base::Stage(j) => self.built(*j)?,
-            plan::Base::Image(b) => self.base_image(b, &stage.platform)?,
-            plan::Base::Local(name) => self.local_context(plan, name, &stage.platform)?,
         };
         // dockerfile2llb's IgnoreCache: all stages for --no-cache, else the
         // stages the filter names (strings.EqualFold).
         let ignore = self.opts.no_cache || self.opts.no_cache_filter.iter().any(|n| !stage.name.is_empty() && n.eq_ignore_ascii_case(&stage.name));
         let outer = std::mem::replace(&mut self.ignore_cache, ignore);
-        for step in &stage.steps {
+        let prev_stage = self.current_stage.replace(i);
+        let end = end_step.unwrap_or(stage.steps.len());
+        for step in &stage.steps[start_step..end] {
             // A failed step points at its line in the Dockerfile.
-            self.step(plan, step, &mut st).map_err(|e| match e {
+            if let Err(e) = self.step(plan, step, &mut st).map_err(|e| match e {
                 Stop::Failed(BuildError(m, s)) if s.is_empty() => Stop::Failed(BuildError(m, vec![step.location.clone()])),
                 e => e,
-            })?;
+            }) {
+                self.current_stage = prev_stage;
+                self.ignore_cache = outer;
+                return Err(e);
+            }
         }
+        self.current_stage = prev_stage;
         self.ignore_cache = outer;
-        self.stages.insert(i, st.clone());
+        if end_step.is_none() {
+            self.stages.insert(i, st.clone());
+        }
         Ok(st)
     }
 
@@ -1030,7 +1219,16 @@ impl<'a> Driver<'a, '_> {
         self.done(v, began);
         self.report(&b.name, !fetched, began);
         let n = layers.len();
-        Ok(StageResult { layers, created: vec![None; n], folder_times: Vec::new(), key: stage_key(&StageBase::Image { config_digest: image.config_digest.clone() }), from_vertex: (!fetched).then_some(v) })
+        Ok(StageResult {
+            layers,
+            created: vec![None; n],
+            folder_times: Vec::new(),
+            key: stage_key(&StageBase::Image {
+                config_digest: image.config_digest.clone(),
+                platform: convert::platform::format_all(platform),
+            }),
+            from_vertex: (!fetched).then_some(v),
+        })
     }
 
     /// The context as BuildKit's local source sends it, .dockerignore
@@ -1246,7 +1444,9 @@ impl<'a> Driver<'a, '_> {
         if let Lookup::Dropped(why) = &found {
             say(self.on_event, why);
         }
+        let in_target_chain = self.current_stage.is_some_and(|i| self.exported_stages.contains(&i));
         if let Lookup::Hit(hit) = found {
+            self.record_trace(key, hit.entry.clone(), in_target_chain);
             self.take_hit(st, key, hit);
             (self.on_event)(Event::Cached { vertex: v });
             self.report(&step.name, true, began);
@@ -1266,6 +1466,7 @@ impl<'a> Driver<'a, '_> {
                     // lookup and the claim.
                     if let Lookup::Hit(hit) = self.ports.cache.lookup_checked(&key, self.ports.store)? {
                         drop(c);
+                        self.record_trace(key, hit.entry.clone(), in_target_chain);
                         self.take_hit(st, key, hit);
                         (self.on_event)(Event::Cached { vertex: v });
                         self.report(&step.name, true, began);
@@ -1277,6 +1478,7 @@ impl<'a> Driver<'a, '_> {
                     // Taken as the store has it now; a layer lost since
                     // makes this build claim the key and run it.
                     if let Lookup::Hit(hit) = self.ports.cache.lookup_checked(&key, self.ports.store)? {
+                        self.record_trace(key, hit.entry.clone(), in_target_chain);
                         self.take_hit(st, key, hit);
                         self.done(v, began);
                         self.report(&step.name, false, began);
@@ -1324,6 +1526,16 @@ impl<'a> Driver<'a, '_> {
             return Err(canceled());
         }
         let created = go_time(now.as_secs() as i64, now.subsec_nanos());
+        if self.opts.no_cache && claim.is_none() && !self.opts.verify_layers && !self.opts.export_cache {
+            st.folder_times.resize(st.layers.len(), Vec::new());
+            st.folder_times.push(folder_times);
+            st.layers.push(layer);
+            st.created.push(Some(created));
+            st.key = key;
+            self.done(v, began);
+            self.report(&step.name, false, began);
+            return Ok(());
+        }
         let diff_id = self.ports.store.diff_id(&layer)?;
         let entry = CacheEntry { layer: Some(diff_id), config_change: config_change(&created, &folder_times) };
         let kept = {
@@ -1338,6 +1550,7 @@ impl<'a> Driver<'a, '_> {
         if let Some(c) = claim {
             c.recorded(kept.clone());
         }
+        self.record_trace(key, kept.clone(), in_target_chain);
         // A result recorded first by another build is the one used.
         let kept_layer = match &kept.layer {
             Some(d) if kept != entry => self.ports.store.find_layer(d)?,
@@ -1360,6 +1573,14 @@ impl<'a> Driver<'a, '_> {
         self.done(v, began);
         self.report(&step.name, false, began);
         Ok(())
+    }
+
+    /// Records a step cache trace for `--cache-to` exporters.
+    fn record_trace(&self, key: CacheKey, entry: CacheEntry, in_target_chain: bool) {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(crate::cache_export::ExportedTrace { key, entry, in_target_chain });
     }
 
     /// A step's result taken from the cache.
@@ -1921,8 +2142,17 @@ impl<'a> Driver<'a, '_> {
             return Err(e.into());
         }
         let folder = outcome.changes.ok_or_else(failed)?;
+        let mode = if self.opts.no_cache && !self.opts.verify_layers && !self.opts.export_cache {
+            match self.current_stage {
+                Some(i) if !self.exported_stages.contains(&i) => ports::StepLayerMode::Ephemeral,
+                Some(_) => ports::StepLayerMode::Pipelined,
+                None => ports::StepLayerMode::Persistent,
+            }
+        } else {
+            ports::StepLayerMode::Persistent
+        };
         let _t = crate::timing::span("step-layer");
-        Ok(self.ports.store.take_step_layer(folder, &st.layers)?)
+        Ok(self.ports.store.take_step_layer_mode(folder, &st.layers, mode)?)
     }
 
     fn view(&self, st: &StageResult) -> Result<RootView, Error> {
@@ -1942,14 +2172,19 @@ impl<'a> Driver<'a, '_> {
         let Some(epoch) = epoch.filter(|_| self.opts.rewrite_timestamp) else { return Ok(built.clone()) };
         (self.on_event)(Event::Status { vertex, text: &format!("rewriting layers with source-date-epoch {epoch} ({})", convert::rfc3339(epoch)) });
         let mut out = built.clone();
+        let mut rewritten_diff_ids: HashMap<Digest, Digest> = HashMap::new();
         for (i, l) in built.layers.iter().enumerate() {
             if built.created[i].is_none() {
                 continue;
             }
             let store = self.ports.store;
+            let old_diff_id = store.diff_id(l)?;
             let mut hash = layer::RewriteTimes::new(HashSink(sha2::Sha256::default()), epoch);
             store.read_layer(l, &mut hash)?;
             let diff_id = Digest::from_hash(&sha2::Digest::finalize(hash.finish().map_err(Error::from)?.0));
+            if old_diff_id != diff_id {
+                rewritten_diff_ids.insert(old_diff_id, diff_id.clone());
+            }
             out.layers[i] = match store.find_layer(&diff_id)? {
                 Some(id) => id,
                 None => store.import_layer(&diff_id, &mut |w| {
@@ -1960,19 +2195,33 @@ impl<'a> Driver<'a, '_> {
                 })?,
             };
         }
+        if !rewritten_diff_ids.is_empty() {
+            let mut traces = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+            for trace in traces.iter_mut() {
+                if trace.in_target_chain
+                    && let Some(old_layer) = &trace.entry.layer
+                    && let Some(new_layer) = rewritten_diff_ids.get(old_layer)
+                {
+                    trace.entry.layer = Some(new_layer.clone());
+                }
+            }
+        }
         Ok(out)
     }
 
     /// The image config with its layers and times, recorded in the store.
-    fn export(&mut self, plan: &plan::Plan, built: &StageResult) -> Result<Digest, BuildError> {
+    fn export(&mut self, plan: &plan::Plan, built: &StageResult) -> Result<(Digest, Vec<Digest>), BuildError> {
         let began = Instant::now();
         let _t = crate::timing::span("export");
         let v = self.start("exporting to image");
         let mut image = plan.image.clone();
         let built = &self.rewrite_times(built, v)?;
         let mut diff_ids = Vec::with_capacity(built.layers.len());
+        let mut parsed_diff_ids = Vec::with_capacity(built.layers.len());
         for l in &built.layers {
-            diff_ids.push(self.ports.store.diff_id(l)?.to_string());
+            let d = self.ports.store.diff_id(l)?;
+            diff_ids.push(d.to_string());
+            parsed_diff_ids.push(d);
         }
         if self.opts.verify_layers {
             for (l, made) in built.layers.iter().zip(&built.created) {
@@ -2014,7 +2263,7 @@ impl<'a> Driver<'a, '_> {
             (self.on_event)(Event::Status { vertex: v, text: &format!("naming to {t}") });
         }
         self.done(v, began);
-        Ok(id)
+        Ok((id, parsed_diff_ids))
     }
 }
 
@@ -2235,13 +2484,15 @@ fn spawn_worker<'s, 'env: 's, 'a: 'env>(s: &'s std::thread::Scope<'s, 'env>, pla
                 if d.context_view.is_none() {
                     d.context_view = job.context_view;
                 }
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.stage(plan, job.stage)))
+                let task = job.task;
+                let partial = job.partial;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.run_task(plan, task, partial)))
                     .unwrap_or_else(|_| Err(Stop::Failed(BuildError::msg("the build stopped on an internal error"))));
                 if r.is_err() {
                     d.cancel.cancel();
                 }
                 let reports = std::mem::take(&mut d.reports);
-                if tx.send(Msg::Done { worker: index, stage: job.stage, result: r, reports, at: Instant::now() }).is_err() {
+                if tx.send(Msg::Done { worker: index, task, result: r, reports, at: Instant::now() }).is_err() {
                     break;
                 }
             }

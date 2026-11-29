@@ -25,7 +25,7 @@ pub(super) fn before_plan(dockerfile: &[u8], opts: &Options, runs: &[crate::port
         }
     }
     if let Some(p) = opts.platform.as_deref().filter(|p| !p.is_empty())
-        && target_platform(p, runs).is_none()
+        && target_platform(p, runs, opts.allow_foreign_no_run).is_none()
     {
         return Some(format!("--platform={p}"));
     }
@@ -55,8 +55,13 @@ fn builtin_frontend(v: &str) -> bool {
 /// `--platform` as the converter takes it, when the build is one the
 /// runner can run: one platform (a list naming one platform only), parsed
 /// as BuildKit parses it, that is the host's or one the runner runs as it
-/// is (`runs`, the host's first). None sends it to BuildKit.
-pub(super) fn target_platform(p: &str, runs: &[crate::ports::Platform]) -> Option<crate::convert::platform::Platform> {
+/// is (`runs`, the host's first). When `allow_foreign_no_run` is set, any
+/// valid single platform is accepted so stages without `RUN` can cross-build.
+pub(super) fn target_platform(
+    p: &str,
+    runs: &[crate::ports::Platform],
+    allow_foreign_no_run: bool,
+) -> Option<crate::convert::platform::Platform> {
     use crate::convert::platform;
     let mut one: Option<platform::Platform> = None;
     for part in p.split(',') {
@@ -67,6 +72,9 @@ pub(super) fn target_platform(p: &str, runs: &[crate::ports::Platform]) -> Optio
         }
     }
     let one = one?;
+    if allow_foreign_no_run {
+        return Some(one);
+    }
     let runnable = runs.iter().any(|r| {
         let r = platform::normalize(&platform::Platform::new(&r.os, &r.architecture, &r.variant));
         r.os == one.os && r.architecture == one.architecture && (one.variant.is_empty() || one.variant == r.variant)
@@ -84,7 +92,10 @@ pub fn check(plan: &plan::Plan, opts: &Options, runs: &[crate::ports::Platform])
     for stage in &plan.stages {
         let p = &stage.platform;
         if !runs.iter().any(|r| p.os == r.os && p.architecture == r.architecture) {
-            return Some(format!("FROM --platform={}", crate::convert::platform::format(p)));
+            let has_run = stage.steps.iter().any(|s| matches!(s.op, Some(Op::Run(_))));
+            if !opts.allow_foreign_no_run || has_run {
+                return Some(format!("FROM --platform={}", crate::convert::platform::format(p)));
+            }
         }
         for step in &stage.steps {
             if let Some(r) = step.op.as_ref().and_then(|op| op_reason(op, opts)) {
@@ -199,7 +210,7 @@ mod tests {
     fn host_platforms() {
         let amd64 = crate::ports::Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() };
         let arm64 = crate::ports::Platform { os: "linux".into(), architecture: "arm64".into(), variant: "v8".into() };
-        let is = |p: &str, runs: &[crate::ports::Platform]| target_platform(p, runs).is_some();
+        let is = |p: &str, runs: &[crate::ports::Platform]| target_platform(p, runs, false).is_some();
         assert!(is("linux/amd64", std::slice::from_ref(&amd64)));
         assert!(is("amd64", std::slice::from_ref(&amd64)));
         assert!(is("linux/amd64,linux/amd64", std::slice::from_ref(&amd64)));
@@ -217,7 +228,9 @@ mod tests {
         assert!(!is("linux/arm/v7", &both));
         assert!(!is("linux/riscv64", &both));
         assert!(!is("linux/amd64", std::slice::from_ref(&arm64)));
-        let got = target_platform("linux/amd64", &both).unwrap();
+        let got = target_platform("linux/amd64", &both, false).unwrap();
         assert_eq!((got.os.as_str(), got.architecture.as_str(), got.variant.as_str()), ("linux", "amd64", ""));
+        assert!(target_platform("linux/arm64", std::slice::from_ref(&amd64), true).is_some());
+        assert!(target_platform("linux/amd64,linux/arm64", std::slice::from_ref(&amd64), true).is_none());
     }
 }

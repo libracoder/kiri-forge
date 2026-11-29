@@ -1,13 +1,24 @@
 [package]
 name = "kiri-forge"
-description = "Kiri Forge: one build engine for everything Kiri runs — Dockerfiles today, WebAssembly next"
-# The same version as the Kiri workspace that uses it: not a release
-# number (a release of this library is its git tag).
-version = "0.0.0"
+description = "Kiri Forge: the modern image builder for containers"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/libracoder/kiri-forge"
 publish = false
+default-run = "kfg"
+
+# One program under two names. `kfg` is the name people type. `kiri-forge` is
+# the long name, which Kiri's engine finds and runs the builder under.
+[[bin]]
+name = "kfg"
+path = "src/bin/kfg.rs"
+# The same source as `kiri-forge`: its unit tests run once, under that target.
+test = false
+
+[[bin]]
+name = "kiri-forge"
+path = "src/bin/kiri-forge.rs"
 
 [dependencies]
 # sha256 for cache keys, layer digests and content hashes of context files;
@@ -29,9 +40,18 @@ regex-lite = "0.1"
 # followed or block), xattrs are read, and the file actions need lchown,
 # mknod and utimensat, which std does not offer; the same libc the engine uses.
 libc = "0.2"
-# flate2 and ruzstd: ADD unpacks gzip and zstd archives found by content.
-flate2 = "1"
+# flate2 and ruzstd: ADD and registry pulls unpack gzip and zstd archives.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+webpki-root-certs = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 # The golden vectors (builder test data, golden/) are JSON; only the tests read them.
@@ -40,7 +60,7 @@ serde_json = "1"
 # The local test implementation of the plug-in points writes layers as tar
 # files, reads gzip layers from an OCI layout and its JSON.
 tar = "0.4"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Masking temporary folder names in error texts of the copy vectors.
 regex-lite = "0.1"
 

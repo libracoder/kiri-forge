@@ -99,7 +99,10 @@ pub fn delta(prev: &Bodies, new: &Bodies) -> Option<Delta> {
     if new.entries.is_empty() && new.end > 0 {
         return None;
     }
-    crate::timing::count("delta-entries", (prev.entries.len() + new.entries.len()) as u64);
+    crate::timing::count(
+        "delta-entries",
+        (prev.entries.len() + new.entries.len()) as u64,
+    );
     let old: HashMap<&[u8], &EntryRec> = prev.entries.iter().map(|e| (&*e.path, e)).collect();
     let here: HashMap<&[u8], &EntryRec> = new.entries.iter().map(|e| (&*e.path, e)).collect();
     let mut d = Delta::default();
@@ -109,14 +112,19 @@ pub fn delta(prev: &Bodies, new: &Bodies) -> Option<Delta> {
             Some(n) => n.kind != e.kind,
         };
         if gone {
-            d.removed.push(String::from_utf8_lossy(&e.path).into_owned());
+            d.removed
+                .push(String::from_utf8_lossy(&e.path).into_owned());
         }
     }
     for (i, e) in new.entries.iter().enumerate() {
         // Folders are always sent (the guest makes them anew), and so are
         // hard links: the file they name may have changed under an
         // unchanged header.
-        let same = e.kind != b'5' && e.kind != b'1' && old.get(&*e.path).is_some_and(|o| o.header == e.header && o.body == e.body);
+        let same = e.kind != b'5'
+            && e.kind != b'1'
+            && old
+                .get(&*e.path)
+                .is_some_and(|o| o.header == e.header && o.body == e.body);
         if same {
             d.unchanged += 1;
             continue;
@@ -147,7 +155,8 @@ pub fn delta_runs(prev: &Bodies, new: &Bodies, runs: &[Run]) -> Option<Delta> {
     let gone = |lo: usize, hi: usize, d: &mut Delta| {
         for e in &prev.entries[lo..hi] {
             if find(new, &e.path).is_none_or(|n| n.kind != e.kind) {
-                d.removed.push(String::from_utf8_lossy(&e.path).into_owned());
+                d.removed
+                    .push(String::from_utf8_lossy(&e.path).into_owned());
             }
         }
     };
@@ -180,7 +189,9 @@ pub fn delta_runs(prev: &Bodies, new: &Bodies, runs: &[Run]) -> Option<Delta> {
             continue;
         }
         let e = &new.entries[i];
-        let same = e.kind != b'5' && e.kind != b'1' && find(prev, &e.path).is_some_and(|o| o.header == e.header && o.body == e.body);
+        let same = e.kind != b'5'
+            && e.kind != b'1'
+            && find(prev, &e.path).is_some_and(|o| o.header == e.header && o.body == e.body);
         if same {
             d.unchanged += 1;
         } else {
@@ -194,7 +205,10 @@ pub fn delta_runs(prev: &Bodies, new: &Bodies, runs: &[Run]) -> Option<Delta> {
 }
 
 fn find<'b>(b: &'b Bodies, p: &[u8]) -> Option<&'b EntryRec> {
-    b.entries.binary_search_by(|e| crate::context::walk_cmp(&e.path, p)).ok().map(|i| &b.entries[i])
+    b.entries
+        .binary_search_by(|e| crate::context::walk_cmp(&e.path, p))
+        .ok()
+        .map(|i| &b.entries[i])
 }
 
 fn push_range(d: &mut Delta, new: &Bodies, i: usize) {
@@ -258,10 +272,22 @@ impl Bodies {
             let kind = r.take(1)?[0];
             let header = r.take(32)?.try_into().ok()?;
             let body = r.take(32)?.try_into().ok()?;
-            entries.push(EntryRec { path, kind, header, body, start: r.u64()?, body_at: r.u64()?, size: r.u64()? });
+            entries.push(EntryRec {
+                path,
+                kind,
+                header,
+                body,
+                start: r.u64()?,
+                body_at: r.u64()?,
+                size: r.u64()?,
+            });
         }
         let end = r.u64()?;
-        r.0.is_empty().then_some(Bodies { entries, end, by_sha: std::sync::OnceLock::new() })
+        r.0.is_empty().then_some(Bodies {
+            entries,
+            end,
+            by_sha: std::sync::OnceLock::new(),
+        })
     }
 }
 
@@ -273,7 +299,9 @@ pub struct Previous<'a> {
 
 impl std::fmt::Debug for Previous<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Previous").field("bodies", &self.bodies.len()).finish_non_exhaustive()
+        f.debug_struct("Previous")
+            .field("bodies", &self.bodies.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -310,13 +338,25 @@ const WINDOW: usize = 1 << 20;
 
 impl std::fmt::Debug for Splicer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Splicer").field("pos", &self.pos).field("stats", &self.stats).finish_non_exhaustive()
+        f.debug_struct("Splicer")
+            .field("pos", &self.pos)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
     }
 }
 
 impl<'a> Splicer<'a> {
     pub fn new(out: &'a mut dyn Write, prev: Option<Previous<'a>>) -> Splicer<'a> {
-        Splicer { out: BufWriter::with_capacity(1 << 20, out), pos: 0, prev, bodies: Bodies::default(), stats: Spliced::default(), window: Vec::new(), window_at: 0, ahead: None }
+        Splicer {
+            out: BufWriter::with_capacity(1 << 20, out),
+            pos: 0,
+            prev,
+            bodies: Bodies::default(),
+            stats: Spliced::default(),
+            window: Vec::new(),
+            window_at: 0,
+            ahead: None,
+        }
     }
 
     /// The header bytes (PAX records included) of the entry named `name`
@@ -327,8 +367,21 @@ impl<'a> Splicer<'a> {
         let path = name.strip_suffix(b"/").unwrap_or(name).to_vec();
         // The typeflag of the main header, the last block (PAX records
         // come before it).
-        let kind = b.len().checked_sub(512).and_then(|i| b.get(i + 156)).copied().unwrap_or(0);
-        self.bodies.entries.push(EntryRec { path: path.into(), kind, header: Sha256::digest(b).into(), body: [0; 32], start: self.pos, body_at: 0, size: 0 });
+        let kind = b
+            .len()
+            .checked_sub(512)
+            .and_then(|i| b.get(i + 156))
+            .copied()
+            .unwrap_or(0);
+        self.bodies.entries.push(EntryRec {
+            path: path.into(),
+            kind,
+            header: Sha256::digest(b).into(),
+            body: [0; 32],
+            start: self.pos,
+            body_at: 0,
+            size: 0,
+        });
         self.raw(b)
     }
 
@@ -367,9 +420,22 @@ impl<'a> Splicer<'a> {
     /// taken from the previous layer always is; a mismatch fails the
     /// layer (the caller then writes it whole).
     pub fn copy_run(&mut self, prev: usize, len: usize) -> Result<(), Error> {
-        let Some(p) = &self.prev else { return Err(Error::Mismatch("no previous layer to copy a run from".into())) };
-        let recs = p.bodies.entries.get(prev..prev + len).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
-        let end_of = |k: usize| p.bodies.entries.get(k + 1).map_or(p.bodies.end, |n| n.start);
+        let Some(p) = &self.prev else {
+            return Err(Error::Mismatch(
+                "no previous layer to copy a run from".into(),
+            ));
+        };
+        let recs = p
+            .bodies
+            .entries
+            .get(prev..prev + len)
+            .ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let end_of = |k: usize| {
+            p.bodies
+                .entries
+                .get(k + 1)
+                .map_or(p.bodies.end, |n| n.start)
+        };
         let (lo, hi) = (recs.first().map_or(0, |r| r.start), end_of(prev + len - 1));
         let shift = self.pos as i128 - lo as i128;
         let tar = p.tar;
@@ -399,17 +465,28 @@ impl<'a> Splicer<'a> {
                 };
                 if Sha256::digest(hb).as_slice() != r.header || !body_ok {
                     self.window = buf;
-                    return Err(Error::Mismatch(format!("the previous layer's bytes for {} are not the ones recorded", String::from_utf8_lossy(&r.path))));
+                    return Err(Error::Mismatch(format!(
+                        "the previous layer's bytes for {} are not the ones recorded",
+                        String::from_utf8_lossy(&r.path)
+                    )));
                 }
                 let mv = |x: u64| (x as i128 + shift) as u64;
-                out.push(EntryRec { start: mv(r.start), body_at: if r.has_body() { mv(r.body_at) } else { 0 }, ..r.clone() });
+                out.push(EntryRec {
+                    start: mv(r.start),
+                    body_at: if r.has_body() { mv(r.body_at) } else { 0 },
+                    ..r.clone()
+                });
                 used = (e - at) as usize;
                 k += 1;
             }
             if used == 0 {
                 // One entry bigger than the chunk: read it whole.
                 let e = end_of(k);
-                buf.resize(usize::try_from(e - at).map_err(|_| Error::Mismatch("an entry too big to hold".into()))?, 0);
+                buf.resize(
+                    usize::try_from(e - at)
+                        .map_err(|_| Error::Mismatch("an entry too big to hold".into()))?,
+                    0,
+                );
                 continue;
             }
             self.out.write_all(&buf[..used])?;
@@ -432,7 +509,12 @@ impl<'a> Splicer<'a> {
     /// checked, so the file itself need not be looked at.
     pub fn known_size(&self, sha256: &Digest) -> Option<u64> {
         let sha = sha_bytes(sha256).ok()?;
-        if let Some(n) = self.prev.as_ref().and_then(|p| p.bodies.get(&sha)).map(|(_, n)| n) {
+        if let Some(n) = self
+            .prev
+            .as_ref()
+            .and_then(|p| p.bodies.get(&sha))
+            .map(|(_, n)| n)
+        {
             return Some(n);
         }
         if let Some(b) = crate::held::find(&sha) {
@@ -459,16 +541,46 @@ impl<'a> Splicer<'a> {
         Ok(())
     }
 
+    /// [`Splicer::context_body`] for a file inside an open [`crate::context::Root`],
+    /// read beneath its handle as the build's caller.
+    pub fn in_context_body(
+        &mut self,
+        root: &crate::context::Root,
+        rel: &Path,
+        sha256: &Digest,
+        size: u64,
+    ) -> Result<(), Error> {
+        let sha = sha_bytes(sha256)?;
+        if self.copy_previous(&sha, size)? {
+            self.stats.reused += 1;
+        } else if self.copy_held(&sha, size)? {
+            self.stats.held += 1;
+        } else if self.copy_ahead(&sha, size)? {
+            self.stats.read += 1;
+        } else {
+            self.read_in_context(root, rel, &sha, size)?;
+            self.stats.read += 1;
+        }
+        self.stats.bytes += size;
+        Ok(())
+    }
+
     /// Copies the body from the previous layer if it has these bytes;
     /// false if it has not (or what it has is not them: then the file is
     /// read instead).
     fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
-        let Some(prev) = &self.prev else { return Ok(false) };
-        let Some((off, n)) = prev.bodies.get(sha) else { return Ok(false) };
+        let Some(prev) = &self.prev else {
+            return Ok(false);
+        };
+        let Some((off, n)) = prev.bodies.get(sha) else {
+            return Ok(false);
+        };
         if n != size {
             return Ok(false);
         }
-        let Ok(len) = usize::try_from(size) else { return Ok(false) };
+        let Ok(len) = usize::try_from(size) else {
+            return Ok(false);
+        };
         let held = off >= self.window_at && off + size <= self.window_at + self.window.len() as u64;
         if !held {
             self.window.resize(len.max(WINDOW), 0);
@@ -502,7 +614,9 @@ impl<'a> Splicer<'a> {
     /// these: checked against the sha256 as a body from the previous layer
     /// is.
     fn copy_held(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
-        let Some(body) = crate::held::find(sha) else { return Ok(false) };
+        let Some(body) = crate::held::find(sha) else {
+            return Ok(false);
+        };
         if body.len() as u64 != size || Sha256::digest(&body).as_slice() != sha {
             return Ok(false);
         }
@@ -515,7 +629,9 @@ impl<'a> Splicer<'a> {
     /// Writes the body from the file's bytes read ahead, if they are these
     /// (each was checked against its sha256 when it was read).
     fn copy_ahead(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
-        let Some(body) = self.ahead.as_ref().and_then(|a| a.take(sha)) else { return Ok(false) };
+        let Some(body) = self.ahead.as_ref().and_then(|a| a.take(sha)) else {
+            return Ok(false);
+        };
         if body.len() as u64 != size {
             return Ok(false);
         }
@@ -528,12 +644,46 @@ impl<'a> Splicer<'a> {
     fn read_file(&mut self, path: &Path, sha: &[u8; 32], size: u64) -> Result<(), Error> {
         let walked = walked_entry(path)?;
         self.note(*sha, size);
-        let mut counted = Counted { out: &mut self.out, n: 0, limit: size };
+        let mut counted = Counted {
+            out: &mut self.out,
+            n: 0,
+            limit: size,
+        };
         let hashed = crate::context::hash_file(path, &walked, &mut counted)?;
         let n = counted.n;
         self.pos += n;
         if n != size || &hashed.digest != sha {
-            return Err(Error::Mismatch(format!("{} changed after it was hashed", path.display())));
+            return Err(Error::Mismatch(format!(
+                "{} changed after it was hashed",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_in_context(
+        &mut self,
+        root: &crate::context::Root,
+        rel: &Path,
+        sha: &[u8; 32],
+        size: u64,
+    ) -> Result<(), Error> {
+        let walked = walked_in_context(root, rel)?;
+        self.note(*sha, size);
+        let mut counted = Counted {
+            out: &mut self.out,
+            n: 0,
+            limit: size,
+        };
+        let hashed = crate::context::hash_in(root, rel, &walked, &mut counted)?;
+        let n = counted.n;
+        self.pos += n;
+        if n != size || &hashed.digest != sha {
+            return Err(Error::Mismatch(format!(
+                "{}/{} changed after it was hashed",
+                root.path().display(),
+                rel.display()
+            )));
         }
         Ok(())
     }
@@ -550,7 +700,12 @@ impl<'a> Splicer<'a> {
 /// header and body writer). A run whose first or last path is not the
 /// previous layer's entry there is refused: the caller's runs do not
 /// describe this previous layer.
-pub fn write_entries(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], runs: &[Run], one: &mut dyn FnMut(&mut Splicer<'_>, &crate::ports::CopyEntry) -> Result<(), Error>) -> Result<(), Error> {
+pub fn write_entries(
+    s: &mut Splicer<'_>,
+    entries: &[crate::ports::CopyEntry],
+    runs: &[Run],
+    one: &mut dyn FnMut(&mut Splicer<'_>, &crate::ports::CopyEntry) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut runs: Vec<Run> = runs.iter().copied().filter(|r| r.len > 0).collect();
     runs.sort_by_key(|r| r.new);
     // The context files this layer must read (not in the previous layer,
@@ -558,13 +713,26 @@ pub fn write_entries(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], r
     let in_run = |i: usize| runs.iter().any(|r| i >= r.new && i < r.new + r.len);
     let mut want = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if let crate::ports::CopyKind::File(crate::ports::Content::Context { path, sha256 }) = &e.kind
-            && !in_run(i)
+        if in_run(i) {
+            continue;
+        }
+        let item = match &e.kind {
+            crate::ports::CopyKind::File(crate::ports::Content::Context { path, sha256 }) => {
+                Some((AheadSource::Path(path.clone()), sha256))
+            }
+            crate::ports::CopyKind::File(crate::ports::Content::InContext {
+                root,
+                rel,
+                sha256,
+            }) => Some((AheadSource::InContext(root.clone(), rel.clone()), sha256)),
+            _ => None,
+        };
+        if let Some((src, sha256)) = item
             && let Ok(sha) = sha_bytes(sha256)
             && s.prev.as_ref().and_then(|p| p.bodies.get(&sha)).is_none()
             && crate::held::find(&sha).is_none()
         {
-            want.push((path.clone(), sha));
+            want.push((src, sha));
         }
     }
     if want.len() < AHEAD_FROM {
@@ -578,7 +746,12 @@ pub fn write_entries(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], r
         for _ in 0..AHEAD_THREADS {
             let a = std::sync::Arc::clone(&ahead);
             // a helper the system refuses is one fewer reading ahead
-            started += usize::from(std::thread::Builder::new().name("kiri-read-ahead".into()).spawn_scoped(sc, move || a.work()).is_ok());
+            started += usize::from(
+                std::thread::Builder::new()
+                    .name("kiri-read-ahead".into())
+                    .spawn_scoped(sc, move || a.work())
+                    .is_ok(),
+            );
         }
         if started == 0 {
             ahead.stop();
@@ -594,15 +767,28 @@ pub fn write_entries(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], r
 }
 
 /// [`write_entries`]' loop, with the runs sorted.
-fn write_in_order(s: &mut Splicer<'_>, entries: &[crate::ports::CopyEntry], runs: &[Run], one: &mut dyn FnMut(&mut Splicer<'_>, &crate::ports::CopyEntry) -> Result<(), Error>) -> Result<(), Error> {
+fn write_in_order(
+    s: &mut Splicer<'_>,
+    entries: &[crate::ports::CopyEntry],
+    runs: &[Run],
+    one: &mut dyn FnMut(&mut Splicer<'_>, &crate::ports::CopyEntry) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut i = 0;
     let mut next = 0;
     while i < entries.len() {
         if let Some(r) = runs.get(next).filter(|r| r.new == i) {
             let prev = s.prev.as_ref().map(|p| &p.bodies.entries);
-            let same = |n: usize, p: usize| prev.and_then(|v| v.get(p)).is_some_and(|rec| entries.get(n).is_some_and(|e| *rec.path == *e.path.as_bytes()));
+            let same = |n: usize, p: usize| {
+                prev.and_then(|v| v.get(p)).is_some_and(|rec| {
+                    entries
+                        .get(n)
+                        .is_some_and(|e| *rec.path == *e.path.as_bytes())
+                })
+            };
             if !same(r.new, r.prev) || !same(r.new + r.len - 1, r.prev + r.len - 1) {
-                return Err(Error::Mismatch("a run that is not the previous layer's entries".into()));
+                return Err(Error::Mismatch(
+                    "a run that is not the previous layer's entries".into(),
+                ));
             }
             s.copy_run(r.prev, r.len)?;
             i += r.len;
@@ -632,8 +818,13 @@ const AHEAD_FILES: usize = 64;
 /// [`crate::held::FILE_MAX`], and kept only if its bytes have the sha256
 /// the key was made of. Anything else is left for the writer to read
 /// itself, which reports what is wrong.
+enum AheadSource {
+    Path(std::path::PathBuf),
+    InContext(crate::context::Root, std::path::PathBuf),
+}
+
 pub(crate) struct Ahead {
-    want: Vec<(std::path::PathBuf, [u8; 32])>,
+    want: Vec<(AheadSource, [u8; 32])>,
     next: std::sync::atomic::AtomicUsize,
     state: std::sync::Mutex<AheadState>,
     cv: std::sync::Condvar,
@@ -649,9 +840,18 @@ struct AheadState {
 }
 
 impl Ahead {
-    fn new(want: Vec<(std::path::PathBuf, [u8; 32])>) -> Ahead {
+    fn new(want: Vec<(AheadSource, [u8; 32])>) -> Ahead {
         let n = want.len();
-        Ahead { want, next: Default::default(), state: std::sync::Mutex::new(AheadState { got: vec![None; n], at: 0, stop: false }), cv: std::sync::Condvar::new() }
+        Ahead {
+            want,
+            next: Default::default(),
+            state: std::sync::Mutex::new(AheadState {
+                got: vec![None; n],
+                at: 0,
+                stop: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
     }
 
     fn len(&self) -> usize {
@@ -679,8 +879,13 @@ impl Ahead {
                     return;
                 }
             }
-            let (path, sha) = &self.want[i];
-            let got = read_whole(path).filter(|b| Sha256::digest(b).as_slice() == sha).map(std::sync::Arc::from);
+            let (src, sha) = &self.want[i];
+            let got = match src {
+                AheadSource::Path(path) => read_whole(path),
+                AheadSource::InContext(root, rel) => read_whole_in_context(root, rel),
+            }
+            .filter(|b| Sha256::digest(b).as_slice() == sha)
+            .map(std::sync::Arc::from);
             self.lock().got[i] = Some(got);
             self.cv.notify_all();
         }
@@ -735,13 +940,29 @@ fn read_whole(path: &Path) -> Option<Vec<u8>> {
     r.ok()?.1
 }
 
+fn read_whole_in_context(root: &crate::context::Root, rel: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    root.read_regular(
+        rel.as_os_str().as_bytes(),
+        crate::held::FILE_MAX + 1,
+        &mut |_| {},
+    )
+    .ok()?
+    .1
+}
+
 /// Fills `buf` from `f` at `off`; short only at the file's end, which is
 /// an error here (the record says the bytes are there).
 fn read_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     let mut got = 0;
     while got < buf.len() {
         match f.read_at(&mut buf[got..], off + got as u64) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the previous layer is shorter than its record")),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the previous layer is shorter than its record",
+                ));
+            }
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -754,9 +975,34 @@ fn sha_bytes(d: &Digest) -> Result<[u8; 32], Error> {
     let hex = d.hex();
     let mut out = [0u8; 32];
     for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| Error::Refused(format!("not a sha256 digest: {d}")))?;
+        *o = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+            .map_err(|_| Error::Refused(format!("not a sha256 digest: {d}")))?;
     }
     Ok(out)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn walked_in_context(root: &crate::context::Root, rel: &Path) -> io::Result<crate::context::Entry> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let st = root.lstat(rel.as_os_str().as_bytes())?;
+    Ok(crate::context::Entry {
+        path: Vec::new(),
+        kind: crate::context::Kind::File,
+        mode: (st.st_mode as u32) & 0o7777,
+        uid: 0,
+        gid: 0,
+        size: st.st_size as u64,
+        linkname: Vec::new(),
+        mtime_ns: crate::context::time_ns(st.st_mtime, st.st_mtime_nsec),
+        dev_major: 0,
+        dev_minor: 0,
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        nlink: st.st_nlink as u64,
+        ctime_ns: crate::context::time_ns(st.st_ctime, st.st_ctime_nsec),
+        raw_mode: st.st_mode as u32,
+        xattrs: Vec::new(),
+    })
 }
 
 /// The stat of a context file as the walk records it, for `hash_file`'s
@@ -797,7 +1043,10 @@ struct Counted<'a, W: Write> {
 impl<W: Write> Write for Counted<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.n + buf.len() as u64 > self.limit {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the file grew after it was looked at"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the file grew after it was looked at",
+            ));
         }
         let n = self.out.write(buf)?;
         self.n += n as u64;
@@ -815,8 +1064,24 @@ mod tests {
     #[test]
     fn bodies_round_trip() {
         let mut b = Bodies::default();
-        b.entries.push(EntryRec { path: b"a".to_vec().into(), kind: b'0', header: [3; 32], body: [1; 32], start: 0, body_at: 512, size: 3 });
-        b.entries.push(EntryRec { path: b"b".to_vec().into(), kind: b'5', header: [4; 32], body: [0; 32], start: 1024, body_at: 0, size: 0 });
+        b.entries.push(EntryRec {
+            path: b"a".to_vec().into(),
+            kind: b'0',
+            header: [3; 32],
+            body: [1; 32],
+            start: 0,
+            body_at: 512,
+            size: 3,
+        });
+        b.entries.push(EntryRec {
+            path: b"b".to_vec().into(),
+            kind: b'5',
+            header: [4; 32],
+            body: [0; 32],
+            start: 1024,
+            body_at: 0,
+            size: 0,
+        });
         b.end = 1536;
         let mut out = Vec::new();
         b.encode(&mut out);

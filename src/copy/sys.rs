@@ -85,7 +85,9 @@ fn cstr(p: &str) -> SysResult<CString> {
 }
 
 fn last() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
 }
 
 /// File status from lstat or stat.
@@ -141,15 +143,30 @@ impl Stat {
         self.0.st_rdev as u64
     }
     pub(crate) fn atime(&self) -> libc::timespec {
-        libc::timespec { tv_sec: self.0.st_atime, tv_nsec: self.0.st_atime_nsec }
+        libc::timespec {
+            tv_sec: self.0.st_atime,
+            tv_nsec: self.0.st_atime_nsec,
+        }
     }
     pub(crate) fn mtime(&self) -> libc::timespec {
-        libc::timespec { tv_sec: self.0.st_mtime, tv_nsec: self.0.st_mtime_nsec }
+        libc::timespec {
+            tv_sec: self.0.st_mtime,
+            tv_nsec: self.0.st_mtime_nsec,
+        }
     }
     /// What must be unchanged for a hash of the file's bytes to stay valid.
     pub(crate) fn identity(&self) -> [i64; 8] {
         let s = &self.0;
-        [s.st_dev as i64, s.st_ino as i64, s.st_size as i64, s.st_mtime as i64, s.st_mtime_nsec as i64, s.st_ctime as i64, s.st_ctime_nsec as i64, s.st_mode as i64]
+        [
+            s.st_dev as i64,
+            s.st_ino as i64,
+            s.st_size as i64,
+            s.st_mtime as i64,
+            s.st_mtime_nsec as i64,
+            s.st_ctime as i64,
+            s.st_ctime_nsec as i64,
+            s.st_mode as i64,
+        ]
     }
 }
 
@@ -220,7 +237,14 @@ pub(crate) fn lutimes(p: &str, atime: libc::timespec, mtime: libc::timespec) -> 
     let c = cstr(p)?;
     let t = [atime, mtime];
     // SAFETY: c is NUL-terminated and t holds two timespecs.
-    check(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) })
+    check(unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            t.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })
 }
 
 /// utimensat following a symlink (Go's os.Chtimes).
@@ -319,7 +343,11 @@ pub(crate) fn remove(p: &str) -> Result<(), Error> {
         Ok(()) => Ok(()),
         Err(e1) => match rmdir(p) {
             Ok(()) => Ok(()),
-            Err(e2) => Err(Error::path("remove", p, if e2 == libc::ENOTDIR { e1 } else { e2 })),
+            Err(e2) => Err(Error::path(
+                "remove",
+                p,
+                if e2 == libc::ENOTDIR { e1 } else { e2 },
+            )),
         },
     }
 }
@@ -344,15 +372,29 @@ pub(crate) fn remove_all(p: &str) -> Result<(), Error> {
                 let names = read_dir(&p).map_err(|e| Error::path("open", &p, e))?;
                 emptying.push((p, names.into_iter()));
             } else {
-                unlink(&p).or_else(|e| if e == libc::ENOENT { Ok(()) } else { Err(Error::path("unlinkat", &p, e)) })?;
+                unlink(&p).or_else(|e| {
+                    if e == libc::ENOENT {
+                        Ok(())
+                    } else {
+                        Err(Error::path("unlinkat", &p, e))
+                    }
+                })?;
             }
         }
-        let Some((dir, names)) = emptying.last_mut() else { return Ok(()) };
+        let Some((dir, names)) = emptying.last_mut() else {
+            return Ok(());
+        };
         match names.next() {
             Some(n) => next = Some(format!("{dir}/{n}")),
             None => {
                 let (dir, _) = emptying.pop().expect("a folder being emptied");
-                rmdir(&dir).or_else(|e| if e == libc::ENOENT { Ok(()) } else { Err(Error::path("unlinkat", &dir, e)) })?;
+                rmdir(&dir).or_else(|e| {
+                    if e == libc::ENOENT {
+                        Ok(())
+                    } else {
+                        Err(Error::path("unlinkat", &dir, e))
+                    }
+                })?;
             }
         }
     }
@@ -369,12 +411,22 @@ unsafe fn x_list(p: *const libc::c_char, b: *mut libc::c_char, n: usize) -> isiz
     unsafe { libc::llistxattr(p, b, n) }
 }
 #[cfg(target_os = "linux")]
-unsafe fn x_get(p: *const libc::c_char, k: *const libc::c_char, b: *mut libc::c_void, n: usize) -> isize {
+unsafe fn x_get(
+    p: *const libc::c_char,
+    k: *const libc::c_char,
+    b: *mut libc::c_void,
+    n: usize,
+) -> isize {
     // SAFETY: see above.
     unsafe { libc::lgetxattr(p, k, b, n) }
 }
 #[cfg(target_os = "linux")]
-unsafe fn x_set(p: *const libc::c_char, k: *const libc::c_char, b: *const libc::c_void, n: usize) -> libc::c_int {
+unsafe fn x_set(
+    p: *const libc::c_char,
+    k: *const libc::c_char,
+    b: *const libc::c_void,
+    n: usize,
+) -> libc::c_int {
     // SAFETY: see above.
     unsafe { libc::lsetxattr(p, k, b, n, 0) }
 }
@@ -384,12 +436,22 @@ unsafe fn x_list(p: *const libc::c_char, b: *mut libc::c_char, n: usize) -> isiz
     unsafe { libc::listxattr(p, b, n, libc::XATTR_NOFOLLOW) }
 }
 #[cfg(target_os = "macos")]
-unsafe fn x_get(p: *const libc::c_char, k: *const libc::c_char, b: *mut libc::c_void, n: usize) -> isize {
+unsafe fn x_get(
+    p: *const libc::c_char,
+    k: *const libc::c_char,
+    b: *mut libc::c_void,
+    n: usize,
+) -> isize {
     // SAFETY: see above.
     unsafe { libc::getxattr(p, k, b, n, 0, libc::XATTR_NOFOLLOW) }
 }
 #[cfg(target_os = "macos")]
-unsafe fn x_set(p: *const libc::c_char, k: *const libc::c_char, b: *const libc::c_void, n: usize) -> libc::c_int {
+unsafe fn x_set(
+    p: *const libc::c_char,
+    k: *const libc::c_char,
+    b: *const libc::c_void,
+    n: usize,
+) -> libc::c_int {
     // SAFETY: see above.
     unsafe { libc::setxattr(p, k, b, n, 0, libc::XATTR_NOFOLLOW) }
 }
@@ -404,7 +466,11 @@ pub(crate) fn llistxattr(p: &str) -> SysResult<Vec<String>> {
     let n = unsafe { x_list(c.as_ptr(), std::ptr::null_mut(), 0) };
     if n < 0 {
         let e = last();
-        return if e == libc::ENOTSUP { Ok(Vec::new()) } else { Err(e) };
+        return if e == libc::ENOTSUP {
+            Ok(Vec::new())
+        } else {
+            Err(e)
+        };
     }
     if n == 0 {
         return Ok(Vec::new());
@@ -420,7 +486,11 @@ pub(crate) fn llistxattr(p: &str) -> SysResult<Vec<String>> {
     // process makes there) stay behind, as BuildKit's client leaves them
     // (`loadXattr`) and as the context walk does. No Linux name has that
     // form: every one there starts with its namespace.
-    Ok(buf.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.starts_with(b"com.apple.")).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+    Ok(buf
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty() && !s.starts_with(b"com.apple."))
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
 }
 
 pub(crate) fn lgetxattr(p: &str, name: &str) -> SysResult<Vec<u8>> {
@@ -504,13 +574,26 @@ pub(crate) struct CopyFail {
 /// `src` into the tree file `dst` by path, unread, with the size and
 /// sha256 an index vouches for; false (nothing done) when `dst` is not in
 /// a tree or `src` is.
-pub(crate) fn put_vouched(src: &str, dst: &str, size: u64, sha256: [u8; 32]) -> Result<bool, CopyFail> {
+pub(crate) fn put_vouched(
+    src: &str,
+    ctx: Option<(crate::context::Root, std::path::PathBuf)>,
+    dst: &str,
+    size: u64,
+    sha256: [u8; 32],
+) -> Result<bool, CopyFail> {
     let fail = |op, on_source| move |err| CopyFail { op, on_source, err };
-    let At::Tree(t, r) = at(dst).map_err(io_err).map_err(fail("open", false))? else { return Ok(false) };
-    if matches!(at(src).map_err(io_err).map_err(fail("open", true))?, At::Tree(..)) {
+    let At::Tree(t, r) = at(dst).map_err(io_err).map_err(fail("open", false))? else {
+        return Ok(false);
+    };
+    if matches!(
+        at(src).map_err(io_err).map_err(fail("open", true))?,
+        At::Tree(..)
+    ) {
         return Ok(false);
     }
-    t.put_vouched_file(r, src, size, sha256).map_err(io_err).map_err(fail("open", false))?;
+    t.put_vouched_file(r, src, ctx, size, sha256)
+        .map_err(io_err)
+        .map_err(fail("open", false))?;
     Ok(true)
 }
 
@@ -521,7 +604,13 @@ pub(crate) fn put_vouched(src: &str, dst: &str, size: u64, sha256: [u8; 32]) -> 
 /// what was read.
 /// `open_src` opens the source as the copy reads it (beneath the context's
 /// handle for the build context).
-pub(crate) fn copy_file(src: &str, open_src: &dyn Fn() -> std::io::Result<Box<dyn Read + Send>>, dst: &str, mut each: Option<Chunks<'_>>) -> Result<(), CopyFail> {
+pub(crate) fn copy_file(
+    src: &str,
+    ctx: Option<(crate::context::Root, std::path::PathBuf)>,
+    open_src: &dyn Fn() -> std::io::Result<Box<dyn Read + Send>>,
+    dst: &str,
+    mut each: Option<Chunks<'_>>,
+) -> Result<(), CopyFail> {
     let fail = |op, on_source| move |err| CopyFail { op, on_source, err };
     if let At::Tree(t, r) = at(dst).map_err(io_err).map_err(fail("open", false))? {
         if let At::Tree(s, sr) = at(src).map_err(io_err).map_err(fail("open", true))? {
@@ -537,7 +626,10 @@ pub(crate) fn copy_file(src: &str, open_src: &dyn Fn() -> std::io::Result<Box<dy
                     each(&buf[..n]);
                 }
             }
-            return t.put_body(r, 0o666, false, body).map_err(io_err).map_err(fail("open", false));
+            return t
+                .put_body(r, 0o666, false, body)
+                .map_err(io_err)
+                .map_err(fail("open", false));
         }
         let mut sink = |b: &[u8]| {
             if let Some(e) = each.as_mut() {
@@ -545,7 +637,7 @@ pub(crate) fn copy_file(src: &str, open_src: &dyn Fn() -> std::io::Result<Box<dy
             }
         };
         let rd = open_src().map_err(fail("open", true))?;
-        return t.put_host_file(r, src, rd, 0o666, &mut sink);
+        return t.put_host_file(r, src, ctx, rd, 0o666, &mut sink);
     }
     let mut s = open_src().map_err(fail("open", true))?;
     let mut d = create(dst, 0o666, false).map_err(fail("open", false))?;
@@ -582,7 +674,11 @@ fn errno(e: std::io::Error) -> i32 {
 }
 
 impl<'a> Visible<'a> {
-    pub(crate) const ALL: Visible<'static> = Visible { root: "", f: None, ctx: None };
+    pub(crate) const ALL: Visible<'static> = Visible {
+        root: "",
+        f: None,
+        ctx: None,
+    };
 
     pub(crate) fn new(root: &'a str, f: Option<&'a super::SourceFilter>) -> Visible<'a> {
         Visible { root, f, ctx: None }
@@ -599,10 +695,23 @@ impl<'a> Visible<'a> {
         self.ctx.is_some()
     }
 
+    /// `p` paired with the context's open handle, when reading from one.
+    pub(crate) fn context_file(
+        &self,
+        p: &str,
+    ) -> SysResult<Option<(crate::context::Root, std::path::PathBuf)>> {
+        match self.ctx {
+            None => Ok(None),
+            Some(c) => Ok(Some((c.clone(), std::path::PathBuf::from(self.rel(p)?)))),
+        }
+    }
+
     /// Whether `p` (a full path) is hidden, given whether it is a directory.
     pub(crate) fn hides(&self, p: &str, is_dir: bool) -> bool {
         let Some(f) = self.f else { return false };
-        let Some(rel) = p.strip_prefix(self.root).and_then(|r| r.strip_prefix('/')) else { return false };
+        let Some(rel) = p.strip_prefix(self.root).and_then(|r| r.strip_prefix('/')) else {
+            return false;
+        };
         if rel.is_empty() {
             return false;
         }
@@ -622,7 +731,9 @@ impl<'a> Visible<'a> {
     /// tree's walk cost the square of its depth for every entry.
     pub(crate) fn hides_entry(&self, p: &str, is_dir: bool) -> bool {
         let Some(f) = self.f else { return false };
-        let Some(rel) = p.strip_prefix(self.root).and_then(|r| r.strip_prefix('/')) else { return false };
+        let Some(rel) = p.strip_prefix(self.root).and_then(|r| r.strip_prefix('/')) else {
+            return false;
+        };
         !rel.is_empty() && !f(std::path::Path::new(rel), is_dir)
     }
 
@@ -634,7 +745,9 @@ impl<'a> Visible<'a> {
             return Ok("");
         }
         // the copy's joins can leave `//` after the root
-        rest.strip_prefix('/').map(|r| r.trim_start_matches('/').trim_end_matches('/')).ok_or(libc::EXDEV)
+        rest.strip_prefix('/')
+            .map(|r| r.trim_start_matches('/').trim_end_matches('/'))
+            .ok_or(libc::EXDEV)
     }
 
     /// lstat that reports a hidden entry as missing.
@@ -666,7 +779,8 @@ impl<'a> Visible<'a> {
     pub(crate) fn readlink(&self, p: &str) -> SysResult<String> {
         match self.ctx {
             None => readlink(p),
-            Some(c) => String::from_utf8(c.readlink(self.rel(p)?.as_bytes()).map_err(errno)?).map_err(|_| libc::EILSEQ),
+            Some(c) => String::from_utf8(c.readlink(self.rel(p)?.as_bytes()).map_err(errno)?)
+                .map_err(|_| libc::EILSEQ),
         }
     }
 
@@ -697,14 +811,21 @@ impl<'a> Visible<'a> {
     pub(crate) fn llistxattr(&self, p: &str) -> SysResult<Vec<String>> {
         match self.ctx {
             None => llistxattr(p),
-            Some(c) => Ok(c.list_xattrs(self.rel(p)?.as_bytes()).map_err(errno)?.into_iter().map(|s| String::from_utf8_lossy(&s).into_owned()).collect()),
+            Some(c) => Ok(c
+                .list_xattrs(self.rel(p)?.as_bytes())
+                .map_err(errno)?
+                .into_iter()
+                .map(|s| String::from_utf8_lossy(&s).into_owned())
+                .collect()),
         }
     }
 
     pub(crate) fn lgetxattr(&self, p: &str, name: &str) -> SysResult<Vec<u8>> {
         match self.ctx {
             None => lgetxattr(p, name),
-            Some(c) => c.get_xattr(self.rel(p)?.as_bytes(), name.as_bytes()).map_err(errno),
+            Some(c) => c
+                .get_xattr(self.rel(p)?.as_bytes(), name.as_bytes())
+                .map_err(errno),
         }
     }
 }

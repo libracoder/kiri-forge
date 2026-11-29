@@ -523,6 +523,7 @@ mod seccomp {
     const ARCH: u32 = 0xC000_00B7;
 
     fn denied() -> Vec<libc::c_long> {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut v = vec![
             libc::SYS_socket,
             libc::SYS_socketpair,

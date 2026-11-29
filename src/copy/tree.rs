@@ -59,14 +59,34 @@ enum BodyData {
     /// A whole file on the host. `owned` ones are the tree's own and go
     /// when the last tree holding them does; others (a context file) are
     /// only read, and `sha256` is what they held when they were copied.
-    Host { path: PathBuf, owned: bool, size: AtomicU64, sha256: Option<[u8; 32]> },
+    Host {
+        path: PathBuf,
+        owned: bool,
+        size: AtomicU64,
+        sha256: Option<[u8; 32]>,
+    },
+    /// A file inside an open [`crate::context::Root`], read beneath its
+    /// handle as the build's caller.
+    InContext {
+        root: crate::context::Root,
+        rel: PathBuf,
+        size: AtomicU64,
+        sha256: [u8; 32],
+    },
     /// A run of bytes inside a spooled layer tar.
-    Slice { spool: Arc<Spool>, offset: u64, len: u64 },
+    Slice {
+        spool: Arc<Spool>,
+        offset: u64,
+        len: u64,
+    },
 }
 
 impl Drop for BodyData {
     fn drop(&mut self) {
-        if let BodyData::Host { path, owned: true, .. } = self {
+        if let BodyData::Host {
+            path, owned: true, ..
+        } = self
+        {
             remove_body(path);
         }
     }
@@ -106,7 +126,9 @@ impl Body {
     pub fn len(&self) -> u64 {
         match &*self.0 {
             BodyData::Inline(b) => b.len() as u64,
-            BodyData::Host { size, .. } => size.load(Ordering::Relaxed),
+            BodyData::Host { size, .. } | BodyData::InContext { size, .. } => {
+                size.load(Ordering::Relaxed)
+            }
             BodyData::Slice { len, .. } => *len,
         }
     }
@@ -119,6 +141,16 @@ impl Body {
     pub fn as_inline(&self) -> Option<&[u8]> {
         match &*self.0 {
             BodyData::Inline(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A context file bound to its open [`crate::context::Root`].
+    pub fn in_context(&self) -> Option<(&crate::context::Root, &Path, [u8; 32])> {
+        match &*self.0 {
+            BodyData::InContext {
+                root, rel, sha256, ..
+            } => Some((root, rel, *sha256)),
             _ => None,
         }
     }
@@ -137,13 +169,28 @@ impl Body {
     pub fn open(&self) -> io::Result<Box<dyn Read + Send>> {
         Ok(match &*self.0 {
             BodyData::Inline(b) => Box::new(io::Cursor::new(b.clone())),
-            BodyData::Host { path, owned: true, .. } => Box::new(fs::File::open(path)?),
+            BodyData::Host {
+                path, owned: true, ..
+            } => Box::new(fs::File::open(path)?),
+            BodyData::InContext { root, rel, .. } => {
+                let f = root.open_file(rel)?;
+                if !f.metadata()?.is_file() {
+                    return Err(io::Error::other(format!(
+                        "{} is no longer a file",
+                        rel.display()
+                    )));
+                }
+                Box::new(f)
+            }
             // A file the tree does not own (a context file): by its real
             // path with no link followed on the way, a regular file only.
             BodyData::Host { path, .. } => {
                 let f = crate::context::open_real(path)?;
                 if !f.metadata()?.is_file() {
-                    return Err(io::Error::other(format!("{} is no longer a file", path.display())));
+                    return Err(io::Error::other(format!(
+                        "{} is no longer a file",
+                        path.display()
+                    )));
                 }
                 Box::new(f)
             }
@@ -157,8 +204,12 @@ impl Body {
 
     /// The sha256 of the bytes, read now unless known.
     pub fn sha256(&self) -> io::Result<[u8; 32]> {
-        if let BodyData::Host { sha256: Some(s), .. } = &*self.0 {
-            return Ok(*s);
+        match &*self.0 {
+            BodyData::Host {
+                sha256: Some(s), ..
+            }
+            | BodyData::InContext { sha256: s, .. } => return Ok(*s),
+            _ => {}
         }
         let mut r = self.open()?;
         let mut h = Sha256::new();
@@ -179,6 +230,9 @@ impl std::fmt::Debug for Body {
         match &*self.0 {
             BodyData::Inline(b) => write!(f, "Body(inline, {} bytes)", b.len()),
             BodyData::Host { path, .. } => write!(f, "Body({})", path.display()),
+            BodyData::InContext { root, rel, .. } => {
+                write!(f, "Body({}/{})", root.path().display(), rel.display())
+            }
             BodyData::Slice { offset, len, .. } => write!(f, "Body(slice {offset}+{len})"),
         }
     }
@@ -189,7 +243,10 @@ enum Node {
     File(Body),
     Symlink(String),
     /// A device, fifo or socket: `fmt` is its S_IF* bits.
-    Special { fmt: u32, rdev: u64 },
+    Special {
+        fmt: u32,
+        rdev: u64,
+    },
 }
 
 struct Inode {
@@ -211,7 +268,17 @@ struct Inode {
 impl Inode {
     fn new(node: Node, perm: u32) -> Inode {
         let now = now_ns();
-        Inode { node, perm, uid: 0, gid: 0, atime: now.into(), mtime: now.into(), ctime: now, xattrs: BTreeMap::new(), nlink: 1 }
+        Inode {
+            node,
+            perm,
+            uid: 0,
+            gid: 0,
+            atime: now.into(),
+            mtime: now.into(),
+            ctime: now,
+            xattrs: BTreeMap::new(),
+            nlink: 1,
+        }
     }
 
     fn fmt(&self) -> u32 {
@@ -225,7 +292,10 @@ impl Inode {
 }
 
 fn now_ns() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 struct State {
@@ -252,11 +322,21 @@ struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.handle);
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.handle);
         // The bodies go first; one another tree still shares keeps the
         // folder (it is left empty when that goes).
-        self.state.get_mut().unwrap_or_else(|e| e.into_inner()).inodes.clear();
-        self.spilled.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .inodes
+            .clear();
+        self.spilled
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = fs::remove_dir(&self.bodies);
     }
 }
@@ -298,11 +378,21 @@ pub struct TreeEntry {
 pub enum TreeKind {
     Dir,
     File(Body),
-    Symlink { target: String },
+    Symlink {
+        target: String,
+    },
     /// Another path of a file listed earlier.
-    Hardlink { target: String },
-    Char { major: u32, minor: u32 },
-    Block { major: u32, minor: u32 },
+    Hardlink {
+        target: String,
+    },
+    Char {
+        major: u32,
+        minor: u32,
+    },
+    Block {
+        major: u32,
+        minor: u32,
+    },
     Fifo,
     Socket,
 }
@@ -316,8 +406,15 @@ impl Tree {
         let id = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
         // The pid and a time keep handles of different processes apart in
         // error texts; the registry is per process anyway.
-        let handle = format!("{HANDLE_MARK}kiri-tree-{}-{id}-{:x}", std::process::id(), now_ns() as u64 & 0xffff_ffff);
-        let bodies = work.join(format!("kiri-forge-bodies-{}", crate::private::random_hex(16)));
+        let handle = format!(
+            "{HANDLE_MARK}kiri-tree-{}-{id}-{:x}",
+            std::process::id(),
+            now_ns() as u64 & 0xffff_ffff
+        );
+        let bodies = work.join(format!(
+            "kiri-forge-bodies-{}",
+            crate::private::random_hex(16)
+        ));
         let root = Inode::new(Node::Dir(BTreeMap::new()), 0o755);
         let s = Arc::new(Shared {
             handle: handle.clone(),
@@ -325,10 +422,17 @@ impl Tree {
             bodies,
             bodies_made: std::sync::atomic::AtomicBool::new(false),
             next_body: AtomicU64::new(0),
-            state: Mutex::new(State { inodes: vec![Some(root)], free: Vec::new(), changes: 0 }),
+            state: Mutex::new(State {
+                inodes: vec![Some(root)],
+                free: Vec::new(),
+                changes: 0,
+            }),
             spilled: Mutex::new(Vec::new()),
         });
-        registry().lock().unwrap_or_else(|e| e.into_inner()).insert(handle, Arc::downgrade(&s));
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, Arc::downgrade(&s));
         Tree { s }
     }
 
@@ -370,7 +474,9 @@ impl Tree {
     /// through a symlink at the end). False when there is none.
     pub fn set_folder_mtime(&self, rel: &str, mtime_ns: i64) -> bool {
         let mut st = self.lock();
-        let Ok(ino) = resolve(&st, rel, false) else { return false };
+        let Ok(ino) = resolve(&st, rel, false) else {
+            return false;
+        };
         match st.inodes[ino].as_mut() {
             Some(i) if matches!(i.node, Node::Dir(_)) => {
                 i.mtime = i128::from(mtime_ns);
@@ -385,8 +491,13 @@ impl Tree {
     /// is there (a folder over a folder keeps what the folder holds). The
     /// tar is spooled into the tree's body folder once and file bodies are
     /// read from it in place.
-    pub fn apply_layer(&self, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> Result<(), Error> {
-        let (path, file) = self.new_body_file().map_err(|e| Error::io("create", &self.s.bodies.to_string_lossy(), &e))?;
+    pub fn apply_layer(
+        &self,
+        fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), Error> {
+        let (path, file) = self
+            .new_body_file()
+            .map_err(|e| Error::io("create", &self.s.bodies.to_string_lossy(), &e))?;
         let spool = Arc::new(Spool { path, owned: true });
         let sp = spool.path.to_string_lossy().into_owned();
         // One pass: the stream is written to the spool while a second
@@ -394,14 +505,39 @@ impl Tree {
         // read back here.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
         let (parsed, written) = std::thread::scope(|sc| {
-            let parser = match std::thread::Builder::new().name("kiri-layer-headers".into()).spawn_scoped(sc, move || read_headers(Chunks { rx, cur: Vec::new(), at: 0, pos: 0 })) {
+            let parser = match std::thread::Builder::new()
+                .name("kiri-layer-headers".into())
+                .spawn_scoped(sc, move || {
+                    read_headers(Chunks {
+                        rx,
+                        cur: Vec::new(),
+                        at: 0,
+                        pos: 0,
+                    })
+                }) {
                 Ok(p) => p,
-                Err(e) => return (Err(Error::msg(format!("layer tar: could not start its reader: {e}"))), Ok(())),
+                Err(e) => {
+                    return (
+                        Err(Error::msg(format!(
+                            "layer tar: could not start its reader: {e}"
+                        ))),
+                        Ok(()),
+                    );
+                }
             };
-            let mut tee = Tee { f: io::BufWriter::with_capacity(256 << 10, file), tx: Some(tx), buf: Vec::with_capacity(TEE_CHUNK) };
+            let mut tee = Tee {
+                f: io::BufWriter::with_capacity(256 << 10, file),
+                tx: Some(tx),
+                buf: Vec::with_capacity(TEE_CHUNK),
+            };
             let written = fill(&mut tee).and_then(|()| tee.finish());
             drop(tee);
-            (parser.join().unwrap_or_else(|_| Err(Error::msg("layer tar: reader failed"))), written)
+            (
+                parser
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::msg("layer tar: reader failed"))),
+                written,
+            )
         });
         // A malformed tar is the better error: the writer only saw the
         // reader stop.
@@ -424,7 +560,11 @@ impl Tree {
                 let mut t = crate::timing::span("view-headers");
                 #[cfg(test)]
                 {
-                    *HEADER_READS.lock().unwrap_or_else(|e| e.into_inner()).entry(tar.to_path_buf()).or_default() += 1;
+                    *HEADER_READS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(tar.to_path_buf())
+                        .or_default() += 1;
                 }
                 let entries = Arc::new(read_layer_headers(f, &sp)?);
                 t.items(entries.len() as u64);
@@ -433,14 +573,30 @@ impl Tree {
             }
         };
         let _t = crate::timing::span("view-apply");
-        self.apply_parsed(&entries, &Arc::new(Spool { path: tar.to_path_buf(), owned: false }))
+        self.apply_parsed(
+            &entries,
+            &Arc::new(Spool {
+                path: tar.to_path_buf(),
+                owned: false,
+            }),
+        )
     }
 
-    fn apply_parsed(&self, entries: &[(tarfmt::Header, Option<(u64, u64)>)], spool: &Arc<Spool>) -> Result<(), Error> {
+    fn apply_parsed(
+        &self,
+        entries: &[(tarfmt::Header, Option<(u64, u64)>)],
+        spool: &Arc<Spool>,
+    ) -> Result<(), Error> {
         let mut dir_times: Vec<(Ino, i128, i128)> = Vec::new();
         let mut st = self.lock();
         for (hdr, data) in entries {
-            let body = data.map(|(offset, len)| Body(Arc::new(BodyData::Slice { spool: spool.clone(), offset, len })));
+            let body = data.map(|(offset, len)| {
+                Body(Arc::new(BodyData::Slice {
+                    spool: spool.clone(),
+                    offset,
+                    len,
+                }))
+            });
             if let Some(d) = apply_entry(&mut st, hdr, body)? {
                 dir_times.push(d);
             }
@@ -470,7 +626,12 @@ impl Tree {
             return Ok((p.to_path_buf(), sha));
         }
         let (path, mut f) = self.new_body_file()?;
-        let data = Arc::new(BodyData::Host { path: path.clone(), owned: true, size: AtomicU64::new(body.len()), sha256: None });
+        let data = Arc::new(BodyData::Host {
+            path: path.clone(),
+            owned: true,
+            size: AtomicU64::new(body.len()),
+            sha256: None,
+        });
         let kept = Body(data);
         let mut r = body.open()?;
         let mut h = Sha256::new();
@@ -483,7 +644,11 @@ impl Tree {
             h.update(&buf[..n]);
             f.write_all(&buf[..n])?;
         }
-        self.s.spilled.lock().unwrap_or_else(|e| e.into_inner()).push(kept);
+        self.s
+            .spilled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(kept);
         Ok((path, h.finalize().into()))
     }
 
@@ -497,7 +662,12 @@ impl Tree {
                 self.s.bodies_made.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && self.s.bodies_made.load(Ordering::SeqCst) => Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && self.s.bodies_made.load(Ordering::SeqCst) =>
+            {
+                Ok(())
+            }
             Err(e) => Err(e),
         }
     }
@@ -592,22 +762,39 @@ const MEMO_BYTES: usize = 64 << 20;
 /// What a layer's parsed headers take in memory: each entry, its names and
 /// its PAX records (a record with a B-tree node's share of overhead).
 fn weight(parsed: &Parsed) -> usize {
-    parsed.iter().fold(std::mem::size_of::<Parsed>(), |n, (h, _)| {
-        n + std::mem::size_of::<(tarfmt::Header, Option<(u64, u64)>)>() + h.name.capacity() + h.linkname.capacity() + h.pax.iter().map(|(k, v)| k.capacity() + v.capacity() + 64).sum::<usize>()
-    })
+    parsed
+        .iter()
+        .fold(std::mem::size_of::<Parsed>(), |n, (h, _)| {
+            n + std::mem::size_of::<(tarfmt::Header, Option<(u64, u64)>)>()
+                + h.name.capacity()
+                + h.linkname.capacity()
+                + h.pax
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.capacity() + 64)
+                    .sum::<usize>()
+        })
 }
 
 struct Memo(Mutex<HeaderMemo>);
 
 fn memo() -> &'static Memo {
     static M: OnceLock<Memo> = OnceLock::new();
-    M.get_or_init(|| Memo(Mutex::new(HeaderMemo { files: HashMap::new(), order: Default::default(), held: 0 })))
+    M.get_or_init(|| {
+        Memo(Mutex::new(HeaderMemo {
+            files: HashMap::new(),
+            order: Default::default(),
+            held: 0,
+        }))
+    })
 }
 
 impl Memo {
     fn get(&self, path: &Path, key: &FileKey) -> Option<Arc<Parsed>> {
         let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        m.files.get(path).filter(|(k, ..)| k == key).map(|(_, p, _)| p.clone())
+        m.files
+            .get(path)
+            .filter(|(k, ..)| k == key)
+            .map(|(_, p, _)| p.clone())
     }
 
     fn put(&self, path: &Path, key: FileKey, parsed: Arc<Parsed>) {
@@ -639,7 +826,12 @@ static HEADER_READS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new())
 /// How many times [`Tree::apply_layer_file`] read `tar`'s headers.
 #[cfg(test)]
 fn header_reads(tar: &Path) -> u64 {
-    HEADER_READS.lock().unwrap_or_else(|e| e.into_inner()).get(tar).copied().unwrap_or(0)
+    HEADER_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tar)
+        .copied()
+        .unwrap_or(0)
 }
 
 const TEE_CHUNK: usize = 256 << 10;
@@ -777,7 +969,9 @@ fn read_headers(chunks: Chunks) -> Result<Parsed, Error> {
         let data = if hdr.typeflag == tarfmt::TYPE_REG && hdr.size > 0 {
             let offset = tr.inner().pos;
             let n = tr.take_rest();
-            tr.inner().skip(n as u64).map_err(|e| Error::msg(format!("layer tar: {e}")))?;
+            tr.inner()
+                .skip(n as u64)
+                .map_err(|e| Error::msg(format!("layer tar: {e}")))?;
             Some((offset, hdr.size as u64))
         } else {
             None
@@ -801,7 +995,11 @@ fn entry(path: String, i: &Inode, kind: TreeKind) -> TreeEntry {
         gid: i.gid,
         mtime: i.mtime,
         atime: i.atime,
-        xattrs: i.xattrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        xattrs: i
+            .xattrs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
     }
 }
 
@@ -833,15 +1031,27 @@ fn kind_of(i: &Inode, first: &mut HashMap<Ino, String>, ino: Ino, path: &str) ->
 /// Every entry from `ino` down, depth first in name order, each folder
 /// before what it holds. The folders still to list are a stack: a tree of
 /// any depth is listed on any thread's stack.
-fn list(st: &State, ino: Ino, path: String, first: &mut HashMap<Ino, String>, out: &mut Vec<TreeEntry>) {
+fn list(
+    st: &State,
+    ino: Ino,
+    path: String,
+    first: &mut HashMap<Ino, String>,
+    out: &mut Vec<TreeEntry>,
+) {
     let mut todo: Vec<(Ino, String)> = vec![(ino, path)];
     while let Some((ino, path)) = todo.pop() {
-        let Some(i) = st.inodes[ino].as_ref() else { continue };
+        let Some(i) = st.inodes[ino].as_ref() else {
+            continue;
+        };
         let kind = kind_of(i, first, ino, &path);
         if let Node::Dir(children) = &i.node {
             // last first, so the first name comes off the stack next
             for (name, &c) in children.iter().rev() {
-                let p = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+                let p = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                };
                 todo.push((c, p));
             }
         }
@@ -866,7 +1076,11 @@ pub(crate) fn find(p: &str) -> Option<(Tree, &str)> {
         return None;
     }
     let end = p.find('/').unwrap_or(p.len());
-    let s = registry().lock().unwrap_or_else(|e| e.into_inner()).get(&p[..end]).and_then(Weak::upgrade)?;
+    let s = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&p[..end])
+        .and_then(Weak::upgrade)?;
     Some((Tree { s }, &p[end..]))
 }
 
@@ -895,13 +1109,21 @@ fn inode_mut(st: &mut State, ino: Ino) -> &mut Inode {
 /// Walks `path` from the folders in `stack` (the root first), following
 /// symlinks inside the tree as the kernel would inside a chroot. Returns
 /// the folders on the way and the final inode.
-fn walk(st: &State, mut stack: Vec<Ino>, path: &str, follow_last: bool, links: &mut u32) -> SysResult<(Vec<Ino>, Ino)> {
+fn walk(
+    st: &State,
+    mut stack: Vec<Ino>,
+    path: &str,
+    follow_last: bool,
+    links: &mut u32,
+) -> SysResult<(Vec<Ino>, Ino)> {
     let parts = comps(path);
     let dir_wanted = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut cur = *stack.last().unwrap_or(&ROOT);
     for (k, part) in parts.iter().enumerate() {
         let last = k + 1 == parts.len();
-        let Node::Dir(children) = &inode(st, cur).node else { return Err(libc::ENOTDIR) };
+        let Node::Dir(children) = &inode(st, cur).node else {
+            return Err(libc::ENOTDIR);
+        };
         match *part {
             "." => continue,
             ".." => {
@@ -921,7 +1143,11 @@ fn walk(st: &State, mut stack: Vec<Ino>, path: &str, follow_last: bool, links: &
             if *links > MAX_LINKS {
                 return Err(libc::ELOOP);
             }
-            let base = if target.starts_with('/') { vec![ROOT] } else { stack.clone() };
+            let base = if target.starts_with('/') {
+                vec![ROOT]
+            } else {
+                stack.clone()
+            };
             let (s2, t) = walk(st, base, target, true, links)?;
             stack = s2;
             cur = t;
@@ -952,7 +1178,9 @@ fn resolve(st: &State, path: &str, follow: bool) -> SysResult<Ino> {
 /// The folder a new name goes in, and the name.
 fn parent<'p>(st: &State, path: &'p str) -> SysResult<(Ino, &'p str)> {
     let parts = comps(path);
-    let Some(&name) = parts.last() else { return Err(libc::EEXIST) };
+    let Some(&name) = parts.last() else {
+        return Err(libc::EEXIST);
+    };
     if name == "." || name == ".." {
         return Err(libc::EEXIST);
     }
@@ -994,13 +1222,18 @@ fn unref(st: &mut State, ino: Ino) {
             i.nlink = i.nlink.saturating_sub(1);
             if i.nlink == 0 {
                 let children: Vec<Ino> = match st.inodes[ino].take() {
-                    Some(Inode { node: Node::Dir(children), .. }) => children.into_values().collect(),
+                    Some(Inode {
+                        node: Node::Dir(children),
+                        ..
+                    }) => children.into_values().collect(),
                     _ => Vec::new(),
                 };
                 freeing.push((ino, children.into_iter()));
             }
         }
-        let Some((_, children)) = freeing.last_mut() else { break };
+        let Some((_, children)) = freeing.last_mut() else {
+            break;
+        };
         match children.next() {
             Some(c) => next = Some(c),
             None => {
@@ -1083,7 +1316,9 @@ impl Tree {
     /// and the caller walks the generic way.
     pub(crate) fn scoped_path(&self, root: &str, path: &str, max_links: usize) -> Option<Scoped> {
         let st = self.lock();
-        let base = resolve(&st, root, true).ok().filter(|&b| matches!(inode(&st, b).node, Node::Dir(_)))?;
+        let base = resolve(&st, root, true)
+            .ok()
+            .filter(|&b| matches!(inode(&st, b).node, Node::Dir(_)))?;
         let mut todo: Vec<String> = comps(path).into_iter().rev().map(str::to_owned).collect();
         // the names so far, and each one's inode (None: missing, or below one)
         let mut names: Vec<String> = Vec::new();
@@ -1153,7 +1388,9 @@ impl Tree {
                 }
                 _ => {}
             }
-            let Node::Dir(children) = &inode(&st, cur).node else { return Err(libc::ENOTDIR) };
+            let Node::Dir(children) = &inode(&st, cur).node else {
+                return Err(libc::ENOTDIR);
+            };
             match children.get(c) {
                 Some(_) => {
                     // as stat: a link on the way is followed
@@ -1182,7 +1419,12 @@ impl Tree {
 
     pub(crate) fn mkdir(&self, p: &str, mode: u32) -> SysResult<()> {
         let mut st = self.lock();
-        link_new(&mut st, p, Inode::new(Node::Dir(BTreeMap::new()), mode & 0o7777 & !UMASK)).map(|_| ())
+        link_new(
+            &mut st,
+            p,
+            Inode::new(Node::Dir(BTreeMap::new()), mode & 0o7777 & !UMASK),
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn mknod(&self, p: &str, mode: u32, rdev: u64) -> SysResult<()> {
@@ -1199,7 +1441,12 @@ impl Tree {
 
     pub(crate) fn symlink(&self, target: &str, p: &str) -> SysResult<()> {
         let mut st = self.lock();
-        link_new(&mut st, p, Inode::new(Node::Symlink(target.to_string()), 0o777)).map(|_| ())
+        link_new(
+            &mut st,
+            p,
+            Inode::new(Node::Symlink(target.to_string()), 0o777),
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn link(&self, old: &str, new: &str) -> SysResult<()> {
@@ -1240,7 +1487,9 @@ impl Tree {
             match (&inode(&st, e).node, o_dir) {
                 (Node::Dir(c), true) if !c.is_empty() => return Err(libc::ENOTEMPTY),
                 (Node::Dir(_), false) => return Err(libc::EISDIR),
-                (_, true) if !matches!(inode(&st, e).node, Node::Dir(_)) => return Err(libc::ENOTDIR),
+                (_, true) if !matches!(inode(&st, e).node, Node::Dir(_)) => {
+                    return Err(libc::ENOTDIR);
+                }
                 _ => {}
             }
         }
@@ -1255,7 +1504,8 @@ impl Tree {
 
     fn remove_name(&self, p: &str, dir: bool) -> SysResult<()> {
         let mut st = self.lock();
-        let (d, name) = parent(&st, p).map_err(|e| if e == libc::EEXIST { libc::EBUSY } else { e })?;
+        let (d, name) =
+            parent(&st, p).map_err(|e| if e == libc::EEXIST { libc::EBUSY } else { e })?;
         let c = match &inode(&st, d).node {
             Node::Dir(c) => *c.get(name).ok_or(libc::ENOENT)?,
             _ => return Err(libc::ENOTDIR),
@@ -1281,7 +1531,12 @@ impl Tree {
         self.remove_name(p, true)
     }
 
-    fn with_inode<T>(&self, p: &str, follow: bool, f: impl FnOnce(&mut Inode) -> SysResult<T>) -> SysResult<T> {
+    fn with_inode<T>(
+        &self,
+        p: &str,
+        follow: bool,
+        f: impl FnOnce(&mut Inode) -> SysResult<T>,
+    ) -> SysResult<T> {
         let mut st = self.lock();
         let ino = resolve(&st, p, follow)?;
         f(inode_mut(&mut st, ino))
@@ -1307,7 +1562,13 @@ impl Tree {
         })
     }
 
-    pub(crate) fn utimes(&self, p: &str, atime: libc::timespec, mtime: libc::timespec, follow: bool) -> SysResult<()> {
+    pub(crate) fn utimes(
+        &self,
+        p: &str,
+        atime: libc::timespec,
+        mtime: libc::timespec,
+        follow: bool,
+    ) -> SysResult<()> {
         let ns = |t: libc::timespec| i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec);
         self.with_inode(p, follow, |i| {
             i.atime = ns(atime);
@@ -1360,7 +1621,9 @@ impl Tree {
         let ino = resolve(&st, p, true)?;
         let s = self.stat_of(&st, ino);
         let r: Box<dyn Read + Send> = match &inode(&st, ino).node {
-            Node::File(b) => b.open().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?,
+            Node::File(b) => b
+                .open()
+                .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?,
             _ => Box::new(io::empty()),
         };
         Ok((s, r))
@@ -1374,7 +1637,9 @@ impl Tree {
 
     /// [`Tree::read_file`], no more than `max` bytes of it.
     pub fn read_file_max(&self, rel: &str, max: u64) -> io::Result<Vec<u8>> {
-        let b = self.body(&format!("/{}", rel.trim_start_matches('/'))).map_err(io::Error::from_raw_os_error)?;
+        let b = self
+            .body(&format!("/{}", rel.trim_start_matches('/')))
+            .map_err(io::Error::from_raw_os_error)?;
         let mut out = Vec::new();
         b.open()?.take(max).read_to_end(&mut out)?;
         Ok(out)
@@ -1422,7 +1687,12 @@ impl Tree {
                     Some(t) => format!("{}/{t}", &p[..p.rfind('/').unwrap_or(0)]),
                     None => p.to_string(),
                 };
-                link_new(&mut st, &at, Inode::new(Node::File(body), mode & 0o7777 & !UMASK)).map(|_| ())
+                link_new(
+                    &mut st,
+                    &at,
+                    Inode::new(Node::File(body), mode & 0o7777 & !UMASK),
+                )
+                .map(|_| ())
             }
             Err(e) => Err(e),
         }
@@ -1432,15 +1702,29 @@ impl Tree {
     pub(crate) fn create(&self, p: &str, mode: u32, excl: bool) -> io::Result<Box<dyn Write>> {
         let (path, f) = self.new_body_file()?;
         let size = AtomicU64::new(0);
-        let data = Arc::new(BodyData::Host { path, owned: true, size, sha256: None });
-        self.put_body(p, mode, excl, Body(data.clone())).map_err(io::Error::from_raw_os_error)?;
+        let data = Arc::new(BodyData::Host {
+            path,
+            owned: true,
+            size,
+            sha256: None,
+        });
+        self.put_body(p, mode, excl, Body(data.clone()))
+            .map_err(io::Error::from_raw_os_error)?;
         Ok(Box::new(BodyWriter { f, data }))
     }
 
     /// The file at `p` takes the bytes of the host file `src` as they are
     /// now, read once from `f` (opened as the copy reads it): `each` sees every chunk (for a hash of the copy),
     /// and the tree keeps the file's sha256, which the layer writer checks.
-    pub(crate) fn put_host_file(&self, p: &str, src: &str, mut f: Box<dyn Read + Send>, mode: u32, each: &mut dyn FnMut(&[u8])) -> Result<(), sys::CopyFail> {
+    pub(crate) fn put_host_file(
+        &self,
+        p: &str,
+        src: &str,
+        ctx: Option<(crate::context::Root, PathBuf)>,
+        mut f: Box<dyn Read + Send>,
+        mode: u32,
+        each: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), sys::CopyFail> {
         let fail = |op, on_source| move |err| sys::CopyFail { op, on_source, err };
         let mut h = Sha256::new();
         let mut n = 0u64;
@@ -1454,15 +1738,50 @@ impl Tree {
             each(&buf[..k]);
             n += k as u64;
         }
-        let data = BodyData::Host { path: PathBuf::from(src), owned: false, size: AtomicU64::new(n), sha256: Some(h.finalize().into()) };
-        self.put_body(p, mode, false, Body(Arc::new(data))).map_err(|e| fail("open", false)(io::Error::from_raw_os_error(e)))
+        let sha: [u8; 32] = h.finalize().into();
+        let data = match ctx {
+            Some((root, rel)) => BodyData::InContext {
+                root,
+                rel,
+                size: AtomicU64::new(n),
+                sha256: sha,
+            },
+            None => BodyData::Host {
+                path: PathBuf::from(src),
+                owned: false,
+                size: AtomicU64::new(n),
+                sha256: Some(sha),
+            },
+        };
+        self.put_body(p, mode, false, Body(Arc::new(data)))
+            .map_err(|e| fail("open", false)(io::Error::from_raw_os_error(e)))
     }
 
     /// The file at `p` takes the host file `src` by path, unread: an index
     /// vouches by its stat that it holds `size` bytes with this sha256,
     /// which the layer writer checks when it reads them.
-    pub(crate) fn put_vouched_file(&self, p: &str, src: &str, size: u64, sha256: [u8; 32]) -> SysResult<()> {
-        let data = BodyData::Host { path: PathBuf::from(src), owned: false, size: AtomicU64::new(size), sha256: Some(sha256) };
+    pub(crate) fn put_vouched_file(
+        &self,
+        p: &str,
+        src: &str,
+        ctx: Option<(crate::context::Root, PathBuf)>,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> SysResult<()> {
+        let data = match ctx {
+            Some((root, rel)) => BodyData::InContext {
+                root,
+                rel,
+                size: AtomicU64::new(size),
+                sha256,
+            },
+            None => BodyData::Host {
+                path: PathBuf::from(src),
+                owned: false,
+                size: AtomicU64::new(size),
+                sha256: Some(sha256),
+            },
+        };
         self.put_body(p, 0o666, false, Body(Arc::new(data)))
     }
 }
@@ -1489,10 +1808,17 @@ impl Write for BodyWriter {
 
 /// One tar entry applied to the tree. Returns a folder's inode and times,
 /// to be set again once everything is written.
-fn apply_entry(st: &mut State, hdr: &tarfmt::Header, body: Option<Body>) -> Result<Option<(Ino, i128, i128)>, Error> {
+fn apply_entry(
+    st: &mut State,
+    hdr: &tarfmt::Header,
+    body: Option<Body>,
+) -> Result<Option<(Ino, i128, i128)>, Error> {
     let name = super::gopath::clean(&format!("/{}", hdr.name));
     if name.split('/').any(|c| c == "..") {
-        return Err(Error::msg(format!("layer path leaves the root: {}", hdr.name)));
+        return Err(Error::msg(format!(
+            "layer path leaves the root: {}",
+            hdr.name
+        )));
     }
     let bad = |e: i32| Error::path("layer", &hdr.name, e);
     let mtime = hdr.mtime;
@@ -1556,9 +1882,18 @@ fn apply_entry(st: &mut State, hdr: &tarfmt::Header, body: Option<Body>) -> Resu
         tarfmt::TYPE_DIR => Node::Dir(BTreeMap::new()),
         tarfmt::TYPE_REG => Node::File(body.unwrap_or_else(|| Body::inline(Vec::new()))),
         tarfmt::TYPE_SYMLINK => Node::Symlink(hdr.linkname.clone()),
-        tarfmt::TYPE_CHAR => Node::Special { fmt: sys::S_IFCHR, rdev: sys::makedev(hdr.devmajor as u32, hdr.devminor as u32) },
-        tarfmt::TYPE_BLOCK => Node::Special { fmt: sys::S_IFBLK, rdev: sys::makedev(hdr.devmajor as u32, hdr.devminor as u32) },
-        tarfmt::TYPE_FIFO => Node::Special { fmt: sys::S_IFIFO, rdev: 0 },
+        tarfmt::TYPE_CHAR => Node::Special {
+            fmt: sys::S_IFCHR,
+            rdev: sys::makedev(hdr.devmajor as u32, hdr.devminor as u32),
+        },
+        tarfmt::TYPE_BLOCK => Node::Special {
+            fmt: sys::S_IFBLK,
+            rdev: sys::makedev(hdr.devmajor as u32, hdr.devminor as u32),
+        },
+        tarfmt::TYPE_FIFO => Node::Special {
+            fmt: sys::S_IFIFO,
+            rdev: 0,
+        },
         tarfmt::TYPE_LINK => {
             let target = resolve(st, &hdr.linkname, false).map_err(bad)?;
             if matches!(inode(st, target).node, Node::Dir(_)) {
@@ -1584,7 +1919,14 @@ fn set_meta(i: &mut Inode, hdr: &tarfmt::Header, mtime: i128, atime: i128) {
     i.gid = hdr.gid as u32;
     i.mtime = mtime;
     i.atime = atime;
-    i.xattrs = hdr.pax.iter().filter_map(|(k, v)| k.strip_prefix("SCHILY.xattr.").map(|x| (x.to_string(), v.clone()))).collect();
+    i.xattrs = hdr
+        .pax
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("SCHILY.xattr.")
+                .map(|x| (x.to_string(), v.clone()))
+        })
+        .collect();
 }
 
 #[cfg(test)]
@@ -1598,7 +1940,11 @@ mod tests {
     impl Temp {
         fn new(tag: &str) -> Temp {
             static N: AtomicU64 = AtomicU64::new(0);
-            let p = std::env::temp_dir().join(format!("kiri-tree-test-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let p = std::env::temp_dir().join(format!(
+                "kiri-tree-test-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Temp(p)
@@ -1611,11 +1957,28 @@ mod tests {
     }
 
     fn mkfile(t: &Tree, path: &str, data: &[u8]) {
-        copy::mkfile(t.path(), &MkfileAction { path: path.into(), mode: 0o644, data: data.to_vec(), ..Default::default() }, None).unwrap();
+        copy::mkfile(
+            t.path(),
+            &MkfileAction {
+                path: path.into(),
+                mode: 0o644,
+                data: data.to_vec(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
     }
 
     fn cp(src: &Path, dest: &Tree, s: &str, d: &str) -> Result<(), copy::Error> {
-        let a = CopyAction { src: s.into(), dest: d.into(), create_dest_path: true, allow_wildcard: true, mode: None, ..Default::default() };
+        let a = CopyAction {
+            src: s.into(),
+            dest: d.into(),
+            create_dest_path: true,
+            allow_wildcard: true,
+            mode: None,
+            ..Default::default()
+        };
         copy::copy(src, dest.path(), &a, None, None)
     }
 
@@ -1636,7 +1999,13 @@ mod tests {
     }
 
     fn body_of(t: &Tree, rel: &str) -> Vec<u8> {
-        let Some(TreeEntry { kind: TreeKind::File(b), .. }) = t.lookup(rel) else { panic!("no {rel}") };
+        let Some(TreeEntry {
+            kind: TreeKind::File(b),
+            ..
+        }) = t.lookup(rel)
+        else {
+            panic!("no {rel}")
+        };
         let mut out = Vec::new();
         b.open().unwrap().read_to_end(&mut out).unwrap();
         out
@@ -1651,13 +2020,32 @@ mod tests {
     /// kept stays within [`MEMO_BYTES`].
     #[test]
     fn the_header_memo_is_bounded_by_the_bytes_of_its_headers() {
-        let key = FileKey { dev: 1, ino: 1, size: 1, mtime_ns: 0, ctime_ns: 0 };
-        let mut big = tarfmt::Header { name: "f".into(), ..Default::default() };
-        big.pax.insert("SCHILY.xattr.user.x".into(), vec![0u8; MEMO_BYTES]);
+        let key = FileKey {
+            dev: 1,
+            ino: 1,
+            size: 1,
+            mtime_ns: 0,
+            ctime_ns: 0,
+        };
+        let mut big = tarfmt::Header {
+            name: "f".into(),
+            ..Default::default()
+        };
+        big.pax
+            .insert("SCHILY.xattr.user.x".into(), vec![0u8; MEMO_BYTES]);
         let at = Path::new("/memo-bound-test/big");
         memo().put(at, key.clone(), Arc::new(vec![(big, None)]));
-        assert!(memo().get(at, &key).is_none(), "headers over the bound were kept");
-        let small = Arc::new(vec![(tarfmt::Header { name: "f".into(), ..Default::default() }, None)]);
+        assert!(
+            memo().get(at, &key).is_none(),
+            "headers over the bound were kept"
+        );
+        let small = Arc::new(vec![(
+            tarfmt::Header {
+                name: "f".into(),
+                ..Default::default()
+            },
+            None,
+        )]);
         let at = Path::new("/memo-bound-test/small");
         memo().put(at, key.clone(), small);
         assert!(memo().get(at, &key).is_some());
@@ -1675,19 +2063,44 @@ mod tests {
         let (a, b) = (Tree::new(&w.0), Tree::new(&w.0));
         mkfile(&a, "/f", b"x");
         mkfile(&b, "/f", b"y");
-        let mut made: Vec<PathBuf> = fs::read_dir(&w.0).unwrap().flatten().map(|e| e.path()).collect();
+        let mut made: Vec<PathBuf> = fs::read_dir(&w.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         made.sort();
         assert_eq!(made.len(), 2, "{made:?}");
         assert_ne!(made[0], made[1]);
         for d in &made {
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
-            let tail = name.strip_prefix("kiri-forge-bodies-").unwrap_or_else(|| panic!("{name}"));
-            assert!(tail.len() >= 32 && tail.bytes().all(|c| c.is_ascii_hexdigit()), "{name}");
-            assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{name}");
+            let tail = name
+                .strip_prefix("kiri-forge-bodies-")
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                tail.len() >= 32 && tail.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{name}"
+            );
+            assert_eq!(
+                fs::metadata(d).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{name}"
+            );
         }
         let gone = w.0.join("missing");
         let c = Tree::new(&gone);
-        assert!(copy::mkfile(c.path(), &MkfileAction { path: "/f".into(), mode: 0o644, data: b"z".to_vec(), ..Default::default() }, None).is_err());
+        assert!(
+            copy::mkfile(
+                c.path(),
+                &MkfileAction {
+                    path: "/f".into(),
+                    mode: 0o644,
+                    data: b"z".to_vec(),
+                    ..Default::default()
+                },
+                None
+            )
+            .is_err()
+        );
         assert!(!gone.exists(), "the missing work folder was made");
     }
 
@@ -1712,7 +2125,9 @@ mod tests {
         for _ in 0..200 {
             fs::write(&f, layer_tar(&[("a", b"ONE"), ("c", b"three")])).unwrap();
             let now = fs::metadata(&f).unwrap();
-            if (now.ctime(), now.ctime_nsec(), now.size()) != (before.ctime(), before.ctime_nsec(), before.size()) {
+            if (now.ctime(), now.ctime_nsec(), now.size())
+                != (before.ctime(), before.ctime_nsec(), before.size())
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1773,15 +2188,28 @@ mod tests {
         let e = cp(&ctx.0, &dest, &format!("{handle}/secret"), "/x").unwrap_err();
         assert!(e.to_string().contains("no such file"), "{e}");
         // through a symlink
-        let a = CopyAction { src: "/link".into(), dest: "/y".into(), create_dest_path: true, follow_symlink: true, ..Default::default() };
+        let a = CopyAction {
+            src: "/link".into(),
+            dest: "/y".into(),
+            create_dest_path: true,
+            follow_symlink: true,
+            ..Default::default()
+        };
         assert!(copy::copy(&ctx.0, dest.path(), &a, None, None).is_err());
         // as a destination: a plain name inside the destination tree
         cp(&ctx.0, &dest, "/f", &format!("{handle}/secret")).unwrap();
         assert_eq!(secret.entries().len(), 2, "the other tree is unchanged");
-        assert!(paths(&dest).iter().any(|p| p.starts_with('\u{1}')), "{:?}", paths(&dest));
+        assert!(
+            paths(&dest).iter().any(|p| p.starts_with('\u{1}')),
+            "{:?}",
+            paths(&dest)
+        );
         // and a handle that is no longer live is not the host either
         drop(secret);
-        assert_eq!(sys::lstat(&format!("{handle}/secret")).unwrap_err(), libc::ENOENT);
+        assert_eq!(
+            sys::lstat(&format!("{handle}/secret")).unwrap_err(),
+            libc::ENOENT
+        );
     }
 
     #[test]
@@ -1790,11 +2218,29 @@ mod tests {
         let ctx = Temp::new("host-ctx");
         fs::write(ctx.0.join("f.txt"), b"hello").unwrap();
         let dest = Tree::new(&w.0);
-        let a = CopyAction { src: "/f.txt".into(), dest: "/home/app/f.txt".into(), create_dest_path: true, mode: Some(0o640), ..Default::default() };
-        copy::copy(&ctx.0, dest.path(), &a, Some(copy::User { uid: 1234, gid: 1234 }), None).unwrap();
+        let a = CopyAction {
+            src: "/f.txt".into(),
+            dest: "/home/app/f.txt".into(),
+            create_dest_path: true,
+            mode: Some(0o640),
+            ..Default::default()
+        };
+        copy::copy(
+            &ctx.0,
+            dest.path(),
+            &a,
+            Some(copy::User {
+                uid: 1234,
+                gid: 1234,
+            }),
+            None,
+        )
+        .unwrap();
         let e = dest.lookup("home/app/f.txt").unwrap();
         assert_eq!((e.mode, e.uid, e.gid), (0o640, 1234, 1234));
-        let TreeKind::File(b) = e.kind else { panic!("{e:?}") };
+        let TreeKind::File(b) = e.kind else {
+            panic!("{e:?}")
+        };
         let (p, sha) = b.host_file().unwrap();
         assert_eq!(p, ctx.0.join("f.txt"));
         assert_eq!(sha.unwrap(), <[u8; 32]>::from(Sha256::digest(b"hello")));
@@ -1802,7 +2248,14 @@ mod tests {
         assert!(fs::read_dir(&w.0).unwrap().next().is_none());
     }
 
-    fn tar_entry(out: &mut Vec<u8>, name: &str, typ: u8, link: &str, body: &[u8], pax: &[(&str, &[u8])]) {
+    fn tar_entry(
+        out: &mut Vec<u8>,
+        name: &str,
+        typ: u8,
+        link: &str,
+        body: &[u8],
+        pax: &[(&str, &[u8])],
+    ) {
         let header = |out: &mut Vec<u8>, name: &str, typ: u8, size: usize| {
             let mut b = [0u8; 512];
             b[..name.len()].copy_from_slice(name.as_bytes());
@@ -1855,7 +2308,17 @@ mod tests {
         tar_entry(&mut l1, "d/b", b'0', "", b"bbb", &[]);
         tar_entry(&mut l1, "o/", b'5', "", b"", &[]);
         tar_entry(&mut l1, "o/old", b'0', "", b"x", &[]);
-        tar_entry(&mut l1, "bin", b'0', "", b"elf", &[("SCHILY.xattr.security.capability", &[1, 0, 0, 2, 0xff, 0x80, 0])]);
+        tar_entry(
+            &mut l1,
+            "bin",
+            b'0',
+            "",
+            b"elf",
+            &[(
+                "SCHILY.xattr.security.capability",
+                &[1, 0, 0, 2, 0xff, 0x80, 0],
+            )],
+        );
         tar_entry(&mut l1, "hl", b'1', "d/a", b"", &[]);
         tar_entry(&mut l1, "dev/null", b'3', "", b"", &[]);
         tar_entry(&mut l1, "fifo", b'6', "", b"", &[]);
@@ -1868,19 +2331,50 @@ mod tests {
         tar_entry(&mut l2, "d/", b'5', "", b"", &[]);
         l2.extend_from_slice(&[0u8; 1024]);
         t.apply_layer(&mut |o| o.write_all(&l2)).unwrap();
-        assert_eq!(paths(&t), ["", "bin", "d", "d/a", "dev", "dev/null", "fifo", "hl", "o", "o/new"]);
-        let by: HashMap<String, TreeEntry> = t.entries().into_iter().map(|e| (e.path.clone(), e)).collect();
-        assert!(matches!(by["dev/null"].kind, TreeKind::Char { major: 1, minor: 3 }));
+        assert_eq!(
+            paths(&t),
+            [
+                "", "bin", "d", "d/a", "dev", "dev/null", "fifo", "hl", "o", "o/new"
+            ]
+        );
+        let by: HashMap<String, TreeEntry> = t
+            .entries()
+            .into_iter()
+            .map(|e| (e.path.clone(), e))
+            .collect();
+        assert!(matches!(
+            by["dev/null"].kind,
+            TreeKind::Char { major: 1, minor: 3 }
+        ));
         assert!(matches!(by["fifo"].kind, TreeKind::Fifo));
         assert!(matches!(&by["hl"].kind, TreeKind::Hardlink { target } if target == "d/a"));
-        assert_eq!(by["bin"].xattrs, vec![("security.capability".to_string(), vec![1, 0, 0, 2, 0xff, 0x80, 0])]);
-        assert_eq!((by["d/a"].uid, by["d/a"].gid, by["d/a"].mode, by["d/a"].mtime), (10, 11, 0o644, 1000 * 1_000_000_000));
-        let TreeKind::File(b) = &by["d/a"].kind else { panic!() };
+        assert_eq!(
+            by["bin"].xattrs,
+            vec![(
+                "security.capability".to_string(),
+                vec![1, 0, 0, 2, 0xff, 0x80, 0]
+            )]
+        );
+        assert_eq!(
+            (
+                by["d/a"].uid,
+                by["d/a"].gid,
+                by["d/a"].mode,
+                by["d/a"].mtime
+            ),
+            (10, 11, 0o644, 1000 * 1_000_000_000)
+        );
+        let TreeKind::File(b) = &by["d/a"].kind else {
+            panic!()
+        };
         let mut s = String::new();
         b.open().unwrap().read_to_string(&mut s).unwrap();
         assert_eq!(s, "aaa");
         // read through the copy rules too: the stat is the header's
         let st = sys::lstat(&format!("{}/d/a", t.path().display())).unwrap();
-        assert_eq!((st.uid(), st.gid(), st.perm(), st.size(), st.nlink()), (10, 11, 0o644, 3, 2));
+        assert_eq!(
+            (st.uid(), st.gid(), st.perm(), st.size(), st.nlink()),
+            (10, 11, 0o644, 3, 2)
+        );
     }
 }

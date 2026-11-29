@@ -154,12 +154,16 @@ impl Cancel {
 
     /// Set here or on the token this one was made from.
     pub fn is_cancelled(&self) -> bool {
-        self.0.set.load(std::sync::atomic::Ordering::SeqCst) || self.0.parent.as_ref().is_some_and(Cancel::is_cancelled)
+        self.0.set.load(std::sync::atomic::Ordering::SeqCst)
+            || self.0.parent.as_ref().is_some_and(Cancel::is_cancelled)
     }
 
     /// A token cancelled with this one, and also on its own.
     pub fn child(&self) -> Cancel {
-        Cancel(std::sync::Arc::new(CancelState { set: Default::default(), parent: Some(self.clone()) }))
+        Cancel(std::sync::Arc::new(CancelState {
+            set: Default::default(),
+            parent: Some(self.clone()),
+        }))
     }
 }
 
@@ -224,26 +228,63 @@ impl Ulimit {
     /// License 2.0. Licence texts and upstream notices are in NOTICE,
     /// section "Code ported into Kiri".
     pub fn parse(spec: &str) -> Result<Ulimit, String> {
-        const NAMES: [&str; 15] = ["core", "cpu", "data", "fsize", "locks", "memlock", "msgqueue", "nice", "nofile", "nproc", "rss", "rtprio", "rttime", "sigpending", "stack"];
-        let (name, values) = spec.split_once('=').ok_or_else(|| format!("invalid ulimit argument: {spec}"))?;
+        const NAMES: [&str; 15] = [
+            "core",
+            "cpu",
+            "data",
+            "fsize",
+            "locks",
+            "memlock",
+            "msgqueue",
+            "nice",
+            "nofile",
+            "nproc",
+            "rss",
+            "rtprio",
+            "rttime",
+            "sigpending",
+            "stack",
+        ];
+        let (name, values) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid ulimit argument: {spec}"))?;
         if !NAMES.contains(&name) {
             return Err(format!("invalid ulimit type: {name}"));
         }
-        let num = |v: &str| v.parse::<i64>().map_err(|_| format!("strconv.ParseInt: parsing {}: invalid syntax", crate::convert::gofmt::quote(v)));
+        let num = |v: &str| {
+            v.parse::<i64>().map_err(|_| {
+                format!(
+                    "strconv.ParseInt: parsing {}: invalid syntax",
+                    crate::convert::gofmt::quote(v)
+                )
+            })
+        };
         let (soft, hard) = match values.split(':').collect::<Vec<_>>().as_slice() {
             [soft] => (num(soft)?, num(soft)?),
             [soft, hard] => (num(soft)?, num(hard)?),
-            _ => return Err(format!("too many limit value arguments - {values}, can only have up to two, `soft[:hard]`")),
+            _ => {
+                return Err(format!(
+                    "too many limit value arguments - {values}, can only have up to two, `soft[:hard]`"
+                ));
+            }
         };
         if hard != -1 {
             if soft == -1 {
-                return Err(format!("ulimit soft limit must be less than or equal to hard limit: soft: -1 (unlimited), hard: {hard}"));
+                return Err(format!(
+                    "ulimit soft limit must be less than or equal to hard limit: soft: -1 (unlimited), hard: {hard}"
+                ));
             }
             if soft > hard {
-                return Err(format!("ulimit soft limit must be less than or equal to hard limit: {soft} > {hard}"));
+                return Err(format!(
+                    "ulimit soft limit must be less than or equal to hard limit: {soft} > {hard}"
+                ));
             }
         }
-        Ok(Ulimit { name: name.to_owned(), soft, hard })
+        Ok(Ulimit {
+            name: name.to_owned(),
+            soft,
+            hard,
+        })
     }
 }
 
@@ -300,7 +341,10 @@ pub enum MountKind {
     /// context). `handle`, when there is one, holds what was checked: the
     /// runner mounts from it, not from `path`, so a folder on the way
     /// swapped for a link since cannot change what the step sees.
-    HostBind { path: PathBuf, handle: Option<BindHandle> },
+    HostBind {
+        path: PathBuf,
+        handle: Option<BindHandle>,
+    },
     /// A cache mount: a folder kept by the engine
     /// across builds, never in a layer, the history or the cache key.
     CacheFolder {
@@ -324,13 +368,23 @@ pub enum MountKind {
     /// A secret as a file (`--mount=type=secret`): its bytes, on a tmpfs
     /// only the step sees, never in a layer, the history, the cache key or
     /// a log.
-    Secret { data: SecretBytes, uid: u32, gid: u32, mode: u32 },
+    Secret {
+        data: SecretBytes,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
     /// An SSH agent (`--mount=type=ssh`): a socket at the target, owned
     /// `uid:gid` with `mode`, that relays to the agent the client forwards
     /// as `id`, for this step alone and while it runs. The driver sets
     /// `SSH_AUTH_SOCK` as BuildKit does. The runner never opens an agent by
     /// a path the client names: the client hands each connection over.
-    SshAgent { id: String, uid: u32, gid: u32, mode: u32 },
+    SshAgent {
+        id: String,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
 }
 
 /// How steps that run at the same time share one cache folder.
@@ -396,7 +450,10 @@ pub enum Removals {
     /// The runner lists them itself, for runners with no overlay. Paths are
     /// relative to the root, with no leading `/`. An opaque directory is one
     /// whose lower contents are all gone, its own new contents kept.
-    Listed { removed: Vec<String>, opaque: Vec<String> },
+    Listed {
+        removed: Vec<String>,
+        opaque: Vec<String>,
+    },
 }
 
 /// Runs RUN steps.
@@ -415,7 +472,11 @@ pub enum Removals {
 ///   mounted again, and
 ///   `changes` is `None`.
 pub trait StepRunner: Send + Sync {
-    fn run(&self, step: StepRequest, output: &mut dyn FnMut(Stream, &[u8])) -> Result<StepOutcome, Error>;
+    fn run(
+        &self,
+        step: StepRequest,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<StepOutcome, Error>;
 
     /// Platforms besides the host's whose programs the runner's steps run
     /// as they are, with no emulator of the builder's: linux/amd64 on an
@@ -455,11 +516,19 @@ pub struct CopyEntry {
 pub enum CopyKind {
     Dir,
     File(Content),
-    Symlink { target: String },
+    Symlink {
+        target: String,
+    },
     /// To an earlier entry of the same layer.
-    Hardlink { target: String },
+    Hardlink {
+        target: String,
+    },
     /// A character (`block` false) or block device node.
-    Device { block: bool, major: u32, minor: u32 },
+    Device {
+        block: bool,
+        major: u32,
+        minor: u32,
+    },
     /// A named pipe, size 0.
     Fifo,
 }
@@ -471,6 +540,13 @@ pub enum Content {
     /// hashes the bytes it copies in the same read and refuses the layer
     /// with [`Error::Mismatch`] if they differ.
     Context { path: PathBuf, sha256: Digest },
+    /// A file of an open [`crate::context::Root`], read beneath its handle as
+    /// the build's caller rather than by host path.
+    InContext {
+        root: crate::context::Root,
+        rel: PathBuf,
+        sha256: Digest,
+    },
     /// Bytes the build made itself (heredocs).
     Inline(Vec<u8>),
 }
@@ -480,6 +556,20 @@ pub enum Content {
 pub struct PreviousLayer {
     pub layer: LayerId,
     pub bodies: std::sync::Arc<crate::splice::Bodies>,
+}
+
+/// How a finished `RUN` step's layer will be used by the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepLayerMode {
+    /// Normal cached build: ingest tar and record in step cache synchronously.
+    #[default]
+    Persistent,
+    /// Exported `--no-cache` stage: adopt `upper` immediately so the next step
+    /// starts at once while the tar digest & blob are materialized in background.
+    Pipelined,
+    /// Unexported `--no-cache` builder stage: adopt `upper` in place without
+    /// reading file bodies or writing a tar blob, cleaning up on build end.
+    Ephemeral,
 }
 
 /// A layer the store has just taken.
@@ -493,7 +583,10 @@ pub struct NewLayer {
 
 impl NewLayer {
     pub fn new(id: LayerId) -> NewLayer {
-        NewLayer { id, folder_times: Vec::new() }
+        NewLayer {
+            id,
+            folder_times: Vec::new(),
+        }
     }
 }
 
@@ -564,7 +657,19 @@ pub trait LayerStore: Send + Sync {
 
     /// Takes a finished step's writable folder as a new layer on `lower`
     /// (the step's root layers, needed to expand opaque directories).
-    fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId]) -> Result<NewLayer, Error>;
+    fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId])
+    -> Result<NewLayer, Error>;
+
+    /// [`LayerStore::take_step_layer`] with a [`StepLayerMode`] hint.
+    fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: StepLayerMode,
+    ) -> Result<NewLayer, Error> {
+        let _ = mode;
+        self.take_step_layer(folder, lower)
+    }
 
     /// Makes a new layer from the files of a COPY or ADD.
     fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error>;
@@ -574,7 +679,11 @@ pub trait LayerStore: Send + Sync {
     /// checked against its sha256, so only changed files are read
     /// (`crate::splice`). Returns where the new tar's bodies sit, for the
     /// next build; `None` from a store that does not splice.
-    fn take_copy_layer_from(&self, copy: CopyLayer, previous: Option<PreviousLayer>) -> Result<(NewLayer, Option<crate::splice::Bodies>), Error> {
+    fn take_copy_layer_from(
+        &self,
+        copy: CopyLayer,
+        previous: Option<PreviousLayer>,
+    ) -> Result<(NewLayer, Option<crate::splice::Bodies>), Error> {
         let _ = previous;
         Ok((self.take_copy_layer(copy)?, None))
     }
@@ -585,7 +694,12 @@ pub trait LayerStore: Send + Sync {
     /// from the previous tar, each entry checked against the sha256s
     /// recorded for it, and writes only the other entries; the tar is the
     /// same bytes either way. The default writes the whole layer.
-    fn take_copy_layer_patched(&self, copy: &CopyLayer, previous: PreviousLayer, runs: &[crate::splice::Run]) -> Result<(NewLayer, Option<crate::splice::Bodies>), Error> {
+    fn take_copy_layer_patched(
+        &self,
+        copy: &CopyLayer,
+        previous: PreviousLayer,
+        runs: &[crate::splice::Run],
+    ) -> Result<(NewLayer, Option<crate::splice::Bodies>), Error> {
         let _ = runs;
         self.take_copy_layer_from(copy.clone(), Some(previous))
     }
@@ -615,6 +729,14 @@ pub trait LayerStore: Send + Sync {
         None
     }
 
+    /// Returns `true` if `layer` is an ephemeral unarchived layer (for example an
+    /// unarchived overlay upperdir from a single-use `--no-cache` builder stage)
+    /// that must be skipped by cache exporters collecting layer `diff_id`s.
+    fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+        let _ = layer;
+        false
+    }
+
     /// The merged root of `layers` (bottom first) as a folder to read. The
     /// default holds it as a manifest built from the layer tars' headers
     /// ([`tree_view`]): owners, modes, times, xattrs and special files whole
@@ -628,7 +750,12 @@ pub trait LayerStore: Send + Sync {
     /// `work` is the build's private work folder: whatever the view keeps
     /// on the host (spooled layers, file bodies) goes under it, in a
     /// folder of its own with a random name, never in a shared one.
-    fn root_view(&self, layers: &[LayerId], times: &[&[FolderTime]], work: &Path) -> Result<RootView, Error> {
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[FolderTime]],
+        work: &Path,
+    ) -> Result<RootView, Error> {
         tree_view(self, layers, times, work)
     }
 }
@@ -688,7 +815,12 @@ pub trait ImageSource: Send + Sync {
 
     /// Writes the layer's uncompressed tar to `out`, decompressing if the
     /// blob is compressed.
-    fn fetch_layer(&self, image: &ResolvedImage, layer: &LayerBlob, out: &mut dyn Write) -> Result<(), Error>;
+    fn fetch_layer(
+        &self,
+        image: &ResolvedImage,
+        layer: &LayerBlob,
+        out: &mut dyn Write,
+    ) -> Result<(), Error>;
 
     /// `ADD <url>`: the core's one way to fetch anything from outside
     /// besides base images, so it lives with them here rather than in a
@@ -718,16 +850,37 @@ mod tests {
 
     #[test]
     fn ulimits_read_as_go_units_reads_them() {
-        let u = |name: &str, soft, hard| Ulimit { name: name.into(), soft, hard };
-        assert_eq!(Ulimit::parse("nofile=1062:1062"), Ok(u("nofile", 1062, 1062)));
+        let u = |name: &str, soft, hard| Ulimit {
+            name: name.into(),
+            soft,
+            hard,
+        };
+        assert_eq!(
+            Ulimit::parse("nofile=1062:1062"),
+            Ok(u("nofile", 1062, 1062))
+        );
         assert_eq!(Ulimit::parse("nproc=10"), Ok(u("nproc", 10, 10)));
         assert_eq!(Ulimit::parse("memlock=-1:-1"), Ok(u("memlock", -1, -1)));
         assert_eq!(Ulimit::parse("core=5:-1"), Ok(u("core", 5, -1)));
-        assert_eq!(Ulimit::parse("nofile"), Err("invalid ulimit argument: nofile".into()));
+        assert_eq!(
+            Ulimit::parse("nofile"),
+            Err("invalid ulimit argument: nofile".into())
+        );
         assert_eq!(Ulimit::parse("as=1"), Err("invalid ulimit type: as".into()));
-        assert_eq!(Ulimit::parse("nofile=2:1"), Err("ulimit soft limit must be less than or equal to hard limit: 2 > 1".into()));
-        assert!(Ulimit::parse("nofile=-1:5").unwrap_err().contains("soft: -1 (unlimited), hard: 5"));
-        assert!(Ulimit::parse("nofile=1:2:3").unwrap_err().starts_with("too many limit value arguments"));
+        assert_eq!(
+            Ulimit::parse("nofile=2:1"),
+            Err("ulimit soft limit must be less than or equal to hard limit: 2 > 1".into())
+        );
+        assert!(
+            Ulimit::parse("nofile=-1:5")
+                .unwrap_err()
+                .contains("soft: -1 (unlimited), hard: 5")
+        );
+        assert!(
+            Ulimit::parse("nofile=1:2:3")
+                .unwrap_err()
+                .starts_with("too many limit value arguments")
+        );
         assert!(Ulimit::parse("nofile=x").is_err());
     }
 }
