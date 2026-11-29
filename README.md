@@ -11,14 +11,14 @@ Forge builds the Dockerfiles you already have and gives you the same image
 binary and needs no daemon. On the same Dockerfiles it finishes up to 30×
 sooner than BuildKit.
 
-[Website](https://runkiri.com/forge) ·
-[How fast](#how-fast) ·
-[Install](#install) ·
-[Build your first image](#build-your-first-image) ·
-[Everyday use](#everyday-use) ·
-[In CI](#in-ci) ·
-[Why it is fast](#why-it-is-fast) ·
-[Known issues](#known-issues-and-limits)
+- [Website](https://runkiri.com/forge)
+- [How fast](#how-fast)
+- [Install](#install)
+- [Build your first image](#build-your-first-image)
+- [Everyday use](#everyday-use)
+- [In CI](#in-ci)
+- [Why it is fast](#why-it-is-fast)
+- [Known issues](#known-issues-and-limits)
 
 ## How fast
 
