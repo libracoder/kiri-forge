@@ -82,6 +82,17 @@ Run each a second time without `--no-cache` to compare rebuilds.
 
 ## Install
 
+### Homebrew
+
+On macOS and Linux:
+
+```sh
+brew install libracoder/kiri/forge
+kfg version
+```
+
+On Homebrew 7 and newer, trust the tap first with `brew trust libracoder/kiri`.
+
 ### Download a release
 
 Forge is one file. Releases are built for Linux (x86_64 and aarch64) and macOS
@@ -128,13 +139,31 @@ cargo build --release
 sudo install -m 0755 target/release/kfg target/release/kiri-forge /usr/local/bin/
 ```
 
+### Remove it
+
+Forge is a file, a link and a folder, so removing it is deleting those. There
+is no uninstall command.
+
+```sh
+kfg du                                            # optional: see what the store holds first
+brew uninstall kiri-forge                         # if installed with Homebrew
+sudo rm -f /usr/local/bin/kfg /usr/local/bin/kiri-forge
+rm -rf ~/.local/share/kiri-forge                  # your store: images and build cache
+sudo rm -rf /var/lib/kiri-forge                   # root's store, if you built with sudo
+```
+
+If you set `KIRI_FORGE_STATE` or `XDG_DATA_HOME`, the store is there instead.
+On Ubuntu, also remove the profile if you added it:
+`sudo apparmor_parser -R /etc/apparmor.d/kiri-forge && sudo rm -f /etc/apparmor.d/kiri-forge`.
+Images you loaded into Docker or pushed to a registry are not touched.
+
 ### Where it runs
 
 | System | What works |
 |---|---|
-| Linux, as root | Everything. |
+| Linux, as root | Everything, with zero daemon. |
 | Linux, as an ordinary user | Everything, once the kernel lets you create user namespaces. Fedora allows it out of the box. Ubuntu 24.04 and later block it with AppArmor: see below. |
-| macOS | Builds whose Dockerfile has no `RUN` step. A `RUN` step needs a Linux engine: Kiri, or Docker. |
+| macOS | Everything: Dockerfiles without `RUN` run on macOS alone, and `RUN` steps automatically use whichever Linux container engine is on your Mac (OrbStack, Docker Desktop, Colima, Rancher Desktop, or Kiri, respecting `DOCKER_HOST` and your active `docker context`). |
 
 **Ubuntu.** Without a profile, a build stops with `rootless Linux container
 sandbox blocked by Ubuntu AppArmor`. Either run the build with `sudo`, or give
@@ -245,11 +274,9 @@ kfg build --standalone -t registry.example.com/you/hello:latest --push .
 | `kfg build --standalone ...` | Forge does everything itself, as above. The same on every machine. |
 | `kfg build ...`, no engine on the machine | The same as `--standalone`. |
 | `kfg build ...`, Kiri running | The build is sent to Kiri's engine, which builds it with Forge. |
-| `kfg build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. See [Known issues](#known-issues-and-limits) first. |
+| `kfg build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. |
 
-Forge looks for an engine at `DOCKER_HOST`, then `KIRI_SOCKET`, then Kiri's
-socket, then Docker's. Pass `--standalone` whenever you want the build to
-behave the same way everywhere, which is what you want in scripts and CI.
+Forge looks for an engine at `DOCKER_HOST`, `KIRI_SOCKET`, your active `docker context` (`~/.docker/config.json`), then Kiri's, Docker's, OrbStack's or Colima's socket. Pass `--standalone` whenever you want the build to keep its cache and images in Forge's own store rather than delegating to an engine, which is what you want in scripts and CI.
 
 ### Push to a registry
 
@@ -510,13 +537,6 @@ inside Kiri the build goes to BuildKit.
 
 Known issues in 0.1.0:
 
-- **Docker with the containerd image store.** When only Docker is running and
-  you build without `--standalone`, Forge runs `RUN` steps as Docker
-  containers. On an engine that uses the containerd image store, which new
-  installs of Docker Engine 29 do, that fails with
-  `container create failed (404): No such image`. Build with `--standalone`,
-  and add `--load` to put the image into Docker. Engines on the older image
-  store are not affected, nor are Dockerfiles without a `RUN` step.
 - **Ubuntu, as an ordinary user.** Builds are refused until AppArmor allows
   user namespaces. See [Where it runs](#where-it-runs).
 
