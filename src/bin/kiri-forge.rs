@@ -1471,6 +1471,10 @@ fn run_standalone_build(
         }
     };
     let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
+    // RUN steps go to a container engine when one is in use, and always
+    // without Linux namespaces. The engine is given no agent, so a step
+    // asking for one is refused before anything runs.
+    let ssh_in_engine = !ssh_sockets.is_empty() && (daemon_client.is_some() || cfg!(not(target_os = "linux")));
 
     let host = host_platform_for_standalone(daemon_client.is_some());
     let images = StandaloneImageSource::with_registry(
@@ -1658,6 +1662,13 @@ fn run_standalone_build(
             multi_platform,
             allow_foreign_no_run: true,
             export_cache: has_cache_to,
+            mount_kinds: {
+                let mut kinds = build::Options::for_engine(host.clone()).mount_kinds;
+                if ssh_in_engine {
+                    kinds.remove("ssh");
+                }
+                kinds
+            },
             ..build::Options::for_engine(host.clone())
         };
 
@@ -1712,7 +1723,12 @@ fn run_standalone_build(
                 if !cli.quiet && !rest.is_empty() {
                     let _ = stderr.write_all(rest.as_bytes());
                 }
-                eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+                if ssh_in_engine && reason == "RUN --mount=type=ssh" {
+                    let on = if cfg!(target_os = "macos") { " on macOS" } else { "" };
+                    eprintln!("ERROR: failed to build: SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine{on}; with Kiri running, build without --standalone and Kiri forwards the agent");
+                } else {
+                    eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+                }
                 return Err(1);
             }
             Err(e) => {
