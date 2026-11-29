@@ -19,11 +19,28 @@
 //! those no image names either. A hit changes the time in memory only; it
 //! is written with the next write, so a lookup never writes the file.
 //!
-//! The whole cache is one small file, replaced whole by a temp file, fsync,
-//! rename and fsync of its folder, so after a crash it is the old file or
-//! the new one. A file that does not read back (damaged, or from another
-//! version) is an empty cache: every step runs again, which is slow but
-//! never wrong, and the next build says so.
+//! The whole cache is one small file, replaced whole by a temp file and a
+//! rename. By default each write is also fsynced (file, then its folder), so
+//! after a crash it is the old file or the new one. A caller that makes its
+//! own state durable once per build turns on deferred durability: writes
+//! then skip the fsync and `flush` makes the file and its folder durable
+//! once, after the build. A crash before the flush may leave the old file,
+//! or a new one whose data did not reach the disk. That is safe: a file that
+//! does not read back (torn, damaged, or from another version) fails its
+//! sum and is an empty cache, every step runs again, which is slow but never
+//! wrong, and the next build says so; and a whole file that names a layer
+//! the store lost never gives a hit, because every hit is checked against
+//! the store first.
+//!
+//! What deferred durability needs from its caller: layers are made durable
+//! before `flush` (flush the store's layers, then the cache), and a store
+//! that defers the durability of its layers must distrust, across a boot,
+//! any layer it did not flush, so that a record which survived a crash
+//! never gives a hit on a layer whose data did not. The cost of a torn or
+//! zeroed record is also a leak: it loses the `retired` lines (and entries)
+//! of earlier builds, so the layers those named stay in the store until a
+//! store sweep removes layers nothing references; the cache alone no longer
+//! knows them.
 //!
 //! Builds running at once share one step cache, and a key is run by one of
 //! them at a time, as BuildKit merges the same vertex of builds solving at
@@ -36,6 +53,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use sha2::{Digest as _, Sha256};
@@ -299,6 +317,12 @@ pub struct StepCache {
     open_note: Mutex<Option<String>>,
     /// Keys being run now, by the build that claimed each.
     in_flight: Mutex<HashMap<CacheKey, Arc<Flight>>>,
+    /// The caller flushes once after the build (see `set_deferred_durability`).
+    deferred: AtomicBool,
+    /// A deferred write that no `flush` has made durable yet.
+    dirty: AtomicBool,
+    /// How many fsyncs the cache has made, for the tests that count them.
+    syncs: AtomicU64,
 }
 
 /// One run of a key that other builds may be waiting on.
@@ -399,7 +423,7 @@ impl StepCache {
     /// empty cache; a temp file left by a write that never finished is
     /// removed.
     pub fn open(path: &Path) -> Result<StepCache, Error> {
-        let cache = StepCache { path: path.to_owned(), entries: Mutex::new(Book::default()), open_note: Mutex::new(None), in_flight: Mutex::new(HashMap::new()) };
+        let cache = StepCache { path: path.to_owned(), entries: Mutex::new(Book::default()), open_note: Mutex::new(None), in_flight: Mutex::new(HashMap::new()), deferred: AtomicBool::new(false), dirty: AtomicBool::new(false), syncs: AtomicU64::new(0) };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -518,8 +542,10 @@ impl StepCache {
     /// Records a step unless the key already has a result whose layer the
     /// store still has: that first result stays, and is what is returned
     /// for the caller to use in place of its own, so every image built on
-    /// the key has the same layer and time. Durable before returning. Call
-    /// only once the step's layer is durable in the store.
+    /// the key has the same layer and time. Durable before returning (or at
+    /// the next `flush` in deferred mode). In the default mode call only once
+    /// the step's layer is durable in the store; in deferred mode the caller
+    /// flushes its layers before `flush` (see `set_deferred_durability`).
     pub fn record_first(&self, key: CacheKey, entry: CacheEntry, store: &dyn LayerStore) -> Result<CacheEntry, Error> {
         // Read apart: the lock is not held while the store is asked.
         let current = self.lock().entries.get(&key).cloned();
@@ -547,8 +573,10 @@ impl StepCache {
         Ok(entry)
     }
 
-    /// Records a step and makes the record durable before returning. Call
-    /// only once the step's layer is durable in the store.
+    /// Records a step and makes the record durable before returning (or at
+    /// the next `flush` in deferred mode). In the default mode call only once
+    /// the step's layer is durable in the store; in deferred mode the caller
+    /// flushes its layers before `flush` (see `set_deferred_durability`).
     pub fn record(&self, key: CacheKey, entry: CacheEntry) -> Result<(), Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -561,9 +589,10 @@ impl StepCache {
         Ok(())
     }
 
-    /// Imports a batch of external cache entries (for `--cache-from`) atomically.
-    /// Existing keys whose layers are still present in `store` are preserved;
-    /// returns the number of newly recorded entries.
+    /// Imports external cache entries (for `--cache-from`) as one write.
+    /// Existing keys whose layers are still in `store` are kept; returns how
+    /// many entries were recorded. Durable before returning unless deferred
+    /// durability is on, when [`StepCache::flush`] makes it durable.
     pub fn record_imported(
         &self,
         items: &[(CacheKey, CacheEntry, Option<u64>)],
@@ -632,7 +661,8 @@ impl StepCache {
     }
 
     /// Removes the entries of `keys` (their layers retired) and returns the
-    /// keys it had. Durable before returning.
+    /// keys it had. Durable before returning unless deferred durability is
+    /// on, when [`StepCache::flush`] makes it durable.
     pub fn remove(&self, keys: &[CacheKey]) -> Result<Vec<CacheKey>, Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -648,7 +678,8 @@ impl StepCache {
     }
 
     /// Stops listing `layers` as retired (removed from the store, or kept
-    /// by an image). Durable before returning.
+    /// by an image). Durable before returning unless deferred durability is
+    /// on, when [`StepCache::flush`] makes it durable.
     pub fn forget_retired(&self, layers: &[Digest]) -> Result<(), Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -670,6 +701,64 @@ impl StepCache {
         self.len() == 0
     }
 
+    /// Turns deferred durability on or off for this cache. On, every write
+    /// (`record`, `record_first`, `record_imported`, `remove`,
+    /// `forget_retired`, and dropping a missing layer on lookup) writes a
+    /// temp file and renames it without fsync, and the caller calls
+    /// [`StepCache::flush`] to make it durable. Off (the default), every
+    /// write is durable before it returns. A crash before the flush costs at
+    /// most cache hits, never a wrong result: see the module text.
+    ///
+    /// Set this once for the whole [`StepCache`], not per build across
+    /// concurrent builds sharing it. While it is on, the caller must flush
+    /// the store's layers before [`StepCache::flush`], a store that defers
+    /// layer durability must distrust unflushed layers across boots, and the
+    /// caller should call [`StepCache::flush`] after each build (including
+    /// one that fails or is cancelled after recording steps, or that imported
+    /// entries with `--cache-from`) and after pruning (`remove` or
+    /// `forget_retired`). Turning it off does not flush earlier deferred
+    /// writes on its own: calling [`StepCache::flush`], or making the next
+    /// durable write, makes them durable, since the file holds the whole
+    /// book.
+    pub fn set_deferred_durability(&self, on: bool) {
+        self.deferred.store(on, Ordering::SeqCst);
+    }
+
+    /// Makes the file and its folder durable, once, if a deferred write is
+    /// waiting. Does nothing when none is.
+    pub fn flush(&self) -> Result<(), Error> {
+        // Under the lock, so no write renames a new file between the two syncs.
+        let _book = self.lock();
+        if !self.dirty.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match File::open(&self.path) {
+            Ok(f) => {
+                f.sync_all()?;
+                self.syncs.fetch_add(1, Ordering::SeqCst);
+            }
+            // If `self.path` was removed outside the cache after a deferred
+            // write, syncing the folder below makes that removal durable too.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_dir()?;
+        self.dirty.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many fsyncs the cache has made since it was opened.
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::SeqCst)
+    }
+
+    fn sync_dir(&self) -> Result<(), Error> {
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        File::open(dir)?.sync_all()?;
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// The temp file a write goes through, next to the cache file.
     pub fn temp_path(&self) -> PathBuf {
         let mut name = self.path.file_name().unwrap_or_default().to_owned();
@@ -689,16 +778,25 @@ impl StepCache {
     fn write(&self, book: &Book) -> Result<(), Error> {
         let bytes = serialize(book);
         let tmp = self.temp_path();
+        let deferred = self.deferred.load(Ordering::SeqCst);
         let mut f = File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        if !deferred {
+            f.sync_all()?;
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+        }
         drop(f);
         crate::fault::point("cache-tmp");
         fs::rename(&tmp, &self.path)?;
         crate::fault::point("cache-renamed");
-        // The rename is only durable once the folder is.
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        File::open(dir)?.sync_all()?;
+        if deferred {
+            self.dirty.store(true, Ordering::SeqCst);
+        } else {
+            // The rename is only durable once the folder is. The file is
+            // the whole book, so earlier deferred writes are durable too.
+            self.sync_dir()?;
+            self.dirty.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 }

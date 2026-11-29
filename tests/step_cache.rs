@@ -490,6 +490,19 @@ mod kill_points {
     }
 
     #[test]
+    fn child_records_deferred() {
+        let Some(dir) = std::env::var_os(CHILD) else { return };
+        let cache = StepCache::open(&std::path::Path::new(&dir).join("steps")).unwrap();
+        cache.set_deferred_durability(true);
+        cache.record(key(2), CacheEntry { layer: None, config_change: "two".into() }).unwrap();
+        if std::env::var("KIRI_TEST_FAULT").as_deref() == Ok("before-flush") {
+            assert_eq!(cache.sync_count(), 0);
+            std::process::abort();
+        }
+        unreachable!("the kill point was not reached");
+    }
+
+    #[test]
     fn a_kill_at_any_point_of_a_cache_write_leaves_a_whole_cache() {
         if std::env::var_os(CHILD).is_some() {
             return;
@@ -505,9 +518,227 @@ mod kill_points {
             assert_eq!(cache.len(), if has_new { 2 } else { 1 }, "{point}");
         }
     }
+
+    #[test]
+    fn a_kill_at_any_point_or_before_flush_in_deferred_mode_leaves_a_whole_cache() {
+        if std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        for (point, has_new) in [("cache-tmp", false), ("cache-renamed", true), ("before-flush", true)] {
+            let dir = TempDir::new("cache-kill-deferred");
+            let path = dir.path().join("steps");
+            StepCache::open(&path).unwrap().record(key(1), CacheEntry { layer: None, config_change: "one".into() }).unwrap();
+            in_child(dir.path(), "child_records_deferred", point);
+            let cache = StepCache::open(&path).unwrap();
+            assert_eq!(cache.take_open_note(), None, "{point}: the file is whole");
+            assert!(!cache.temp_path().exists(), "{point}: the temp file is gone");
+            assert_eq!(cache.len(), if has_new { 2 } else { 1 }, "{point}");
+        }
+    }
 }
 
 /// The sum line of a cache file, as the cache writes it.
 fn sha256_hex(b: &[u8]) -> String {
     <sha2::Sha256 as sha2::Digest>::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn entry(layer: &Digest) -> CacheEntry {
+    CacheEntry { layer: Some(layer.clone()), config_change: "x".into() }
+}
+
+#[test]
+fn by_default_every_write_syncs_the_file_and_its_folder() {
+    let dir = TempDir::new("cache-sync-default");
+    let (_store, layer) = store_with_layer(&dir);
+    let cache = StepCache::open(&dir.path().join("steps")).unwrap();
+    assert_eq!(cache.sync_count(), 0);
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 2);
+    cache.record(step_key(&base(), &other("ENV A=1")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 4);
+    // Nothing is left to flush in the default mode.
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 4);
+}
+
+#[test]
+fn deferred_writes_do_not_sync_and_flush_syncs_once() {
+    let dir = TempDir::new("cache-sync-deferred");
+    let (_store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+    for i in 0..5 {
+        cache.record(step_key(&base(), &other(&format!("ENV A={i}"))), entry(&layer)).unwrap();
+    }
+    assert_eq!(cache.sync_count(), 0, "no fsync per step");
+    // The file is whole and readable meanwhile.
+    assert_eq!(StepCache::open(&path).unwrap().len(), 5);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "one fsync of the file, one of its folder");
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "a second flush with nothing new does nothing");
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 4);
+}
+
+#[test]
+fn a_torn_deferred_record_resets_to_empty_and_a_hit_is_checked_against_the_store() {
+    let dir = TempDir::new("cache-deferred-torn");
+    let (store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let k = step_key(&base(), &run());
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+    cache.record(k, entry(&layer)).unwrap();
+    // A crash before the flush may leave a rename without its data: cut the file short.
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    drop(cache);
+    let cache = StepCache::open(&path).unwrap();
+    assert!(cache.is_empty(), "a torn record fails its sum and is an empty cache");
+    assert!(cache.take_open_note().is_some());
+    assert!(cache.lookup(&k, &store).unwrap().is_none());
+
+    // A whole record naming a layer the store lost across a boot is dropped, never used.
+    cache.set_deferred_durability(true);
+    cache.record(k, entry(&layer)).unwrap();
+    drop(cache);
+    store.forget_layer(&layer);
+    let reopened = StepCache::open(&path).unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert!(matches!(reopened.lookup_checked(&k, &store).unwrap(), Lookup::Dropped(_)));
+    assert!(reopened.is_empty());
+}
+
+#[test]
+fn an_empty_or_zeroed_record_resets_to_empty_and_says_so() {
+    // After a power cut with the temp file not fsynced, the renamed file is
+    // typically 0 bytes long or full of NULs.
+    for (name, bytes) in [("empty", Vec::new()), ("zeroed", vec![0u8; 4096])] {
+        let dir = TempDir::new(&format!("cache-{name}"));
+        let path = dir.path().join("steps");
+        fs::write(&path, &bytes).unwrap();
+        let cache = StepCache::open(&path).expect("no error");
+        assert!(cache.is_empty(), "{name}");
+        assert!(cache.take_open_note().is_some(), "{name}: the reset is said");
+    }
+}
+
+#[test]
+fn a_durable_write_after_deferred_ones_clears_what_was_waiting_for_a_flush() {
+    let dir = TempDir::new("cache-sync-toggle");
+    let (_store, layer) = store_with_layer(&dir);
+    let cache = StepCache::open(&dir.path().join("steps")).unwrap();
+    cache.set_deferred_durability(true);
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    // Turning it off does not flush by itself; the next durable write syncs the whole book.
+    cache.set_deferred_durability(false);
+    assert_eq!(cache.sync_count(), 0);
+    cache.record(step_key(&base(), &other("ENV A=1")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 2);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "nothing was left to flush");
+}
+
+#[test]
+fn turning_deferred_off_then_flushing_syncs_pending_writes_and_toggling_mid_build_stays_sound() {
+    let dir = TempDir::new("cache-sync-toggle-flush");
+    let (_store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let cache = StepCache::open(&path).unwrap();
+
+    // Deferred write -> turn off -> flush directly with no further write.
+    cache.set_deferred_durability(true);
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    cache.set_deferred_durability(false);
+    assert_eq!(cache.sync_count(), 0);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2, "flush syncs the pending deferred write");
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 2);
+
+    // Durable write -> turn deferred back on mid-build -> deferred write -> flush.
+    cache.record(step_key(&base(), &other("ENV A=1")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 4);
+    cache.set_deferred_durability(true);
+    cache.record(step_key(&base(), &other("ENV A=2")), entry(&layer)).unwrap();
+    assert_eq!(cache.sync_count(), 4);
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 6);
+    assert_eq!(StepCache::open(&path).unwrap().len(), 3);
+}
+
+#[test]
+fn flush_handles_missing_file_and_keeps_dirty_set_when_sync_fails() {
+    let dir = TempDir::new("cache-flush-errors");
+    let (_store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+
+    // Missing file on flush: syncs the folder and clears dirty.
+    cache.record(step_key(&base(), &run()), entry(&layer)).unwrap();
+    fs::remove_file(&path).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 1, "folder synced when file was removed");
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 1, "dirty was cleared");
+
+    // Non-NotFound error (symlink loop) keeps dirty set so a retry syncs the restored file.
+    cache.record(step_key(&base(), &other("ENV B=1")), entry(&layer)).unwrap();
+    let saved = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    assert!(cache.flush().is_err(), "ELOOP propagates");
+    assert_eq!(cache.sync_count(), 1);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &saved).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), 3, "retry syncs file and folder because dirty stayed set");
+}
+
+#[test]
+fn concurrent_deferred_writes_and_flushes_keep_every_recorded_step() {
+    let dir = TempDir::new("cache-concurrent-flush");
+    let (_store, layer) = store_with_layer(&dir);
+    let path = dir.path().join("steps");
+    let cache = StepCache::open(&path).unwrap();
+    cache.set_deferred_durability(true);
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            let c = &cache;
+            let done = &done;
+            s.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.flush().unwrap();
+                    std::thread::yield_now();
+                }
+            });
+        }
+        let mut writers = Vec::new();
+        for w in 0..4u32 {
+            let c = &cache;
+            let l = layer.clone();
+            writers.push(s.spawn(move || {
+                for i in 0..20u32 {
+                    let k = step_key(&base(), &other(&format!("ENV W={w}_{i}")));
+                    c.record(k, entry(&l)).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    cache.flush().unwrap();
+    let after = cache.sync_count();
+    cache.flush().unwrap();
+    assert_eq!(cache.sync_count(), after, "nothing left unsynced after final flush");
+    assert_eq!(StepCache::open(&path).unwrap().len(), 80);
 }

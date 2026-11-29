@@ -636,9 +636,15 @@ pub struct ImageRecord {
 ///   its data is durable: one syncfs of the folder's own file system, the
 ///   rename, an fsync of the store folder, then the record written as temp
 ///   file, fsync, rename, fsync of its folder. After a crash, a layer without its record is not a
-///   layer.
-/// - `record_image` is durable the same way, and only names layers that
-///   exist and whose diff_ids are the config's `rootfs.diff_ids`.
+///   layer. A store may instead defer this to one flush after the build, if it
+///   then distrusts, across a boot, every layer it did not flush, and the
+///   caller flushes the store's layers before `StepCache::flush` (the step
+///   cache's deferred mode; every hit is checked against the store and a
+///   torn record is an empty cache).
+/// - `record_image` is always durable before it returns (temp file, fsync,
+///   rename, fsync of its folder), and only names layers whose data is
+///   already durable in the store and whose diff_ids are the config's
+///   `rootfs.diff_ids`.
 pub trait LayerStore: Send + Sync {
     /// The layer with this diff_id, if the store still has it whole.
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error>;
