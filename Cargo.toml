@@ -1,6 +1,6 @@
 [package]
 name = "kiri-forge"
-description = "Kiri Forge: one build engine for everything Kiri runs — Dockerfiles today, WebAssembly next"
+description = "Kiri Forge: the modern image builder for containers"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
