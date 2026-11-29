@@ -2978,6 +2978,15 @@ impl StepRunner for StandaloneStepRunner {
                 return linux_binfmt_platforms();
             }
         }
+        // On Apple silicon the steps run in the engine's Linux VM, which
+        // runs linux/amd64 programs (Rosetta or QEMU), as Kiri's engine
+        // reports for its own builds.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if self.daemon.is_some() || self.macos_engine_fallback {
+                return vec![Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() }];
+            }
+        }
         Vec::new()
     }
 }
