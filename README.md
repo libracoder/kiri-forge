@@ -82,6 +82,17 @@ Run each a second time without `--no-cache` to compare rebuilds.
 
 ## Install
 
+### Homebrew
+
+On macOS and Linux:
+
+```sh
+brew install libracoder/kiri/forge
+kfg version
+```
+
+On Homebrew 7 and newer, trust the tap first with `brew trust libracoder/kiri`.
+
 ### Download a release
 
 Forge is one file. Releases are built for Linux (x86_64 and aarch64) and macOS
@@ -135,6 +146,7 @@ is no uninstall command.
 
 ```sh
 kfg du                                            # optional: see what the store holds first
+brew uninstall kiri-forge                         # if installed with Homebrew
 sudo rm -f /usr/local/bin/kfg /usr/local/bin/kiri-forge
 rm -rf ~/.local/share/kiri-forge                  # your store: images and build cache
 sudo rm -rf /var/lib/kiri-forge                   # root's store, if you built with sudo
@@ -142,8 +154,8 @@ sudo rm -rf /var/lib/kiri-forge                   # root's store, if you built w
 
 If you set `KIRI_FORGE_STATE` or `XDG_DATA_HOME`, the store is there instead.
 On Ubuntu, also remove the profile if you added it:
-`sudo rm /etc/apparmor.d/kiri-forge && sudo systemctl reload apparmor`. Images
-you loaded into Docker or pushed to a registry are not touched.
+`sudo apparmor_parser -R /etc/apparmor.d/kiri-forge && sudo rm -f /etc/apparmor.d/kiri-forge`.
+Images you loaded into Docker or pushed to a registry are not touched.
 
 ### Where it runs
 
@@ -151,7 +163,7 @@ you loaded into Docker or pushed to a registry are not touched.
 |---|---|
 | Linux, as root | Everything, with zero daemon. |
 | Linux, as an ordinary user | Everything, once the kernel lets you create user namespaces. Fedora allows it out of the box. Ubuntu 24.04 and later block it with AppArmor: see below. |
-| macOS | Everything: Dockerfiles without `RUN` run on macOS alone, and `RUN` steps automatically use whichever Linux container engine is on your Mac (OrbStack, Docker Desktop, Colima, Rancher Desktop, or Kiri — respecting `DOCKER_HOST` and your active `docker context`). |
+| macOS | Everything: Dockerfiles without `RUN` run on macOS alone, and `RUN` steps automatically use whichever Linux container engine is on your Mac (OrbStack, Docker Desktop, Colima, Rancher Desktop, or Kiri, respecting `DOCKER_HOST` and your active `docker context`). |
 
 **Ubuntu.** Without a profile, a build stops with `rootless Linux container
 sandbox blocked by Ubuntu AppArmor`. Either run the build with `sudo`, or give
