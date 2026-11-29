@@ -3156,6 +3156,10 @@ pub(crate) fn discover_engine_socket_in(
     {
         return Some(ctx_sock);
     }
+    engine_socket_candidates(home).into_iter().find(|p| socket_is_alive(p))
+}
+
+fn engine_socket_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     #[cfg(target_os = "linux")]
     candidates.push(PathBuf::from("/run/kiri/docker.sock"));
@@ -3173,7 +3177,56 @@ pub(crate) fn discover_engine_socket_in(
         candidates.push(h.join(".lima/default/sock/docker.sock"));
         candidates.push(h.join(".kiri-dev/run/docker.sock"));
     }
-    candidates.into_iter().find(|p| socket_is_alive(p))
+    candidates
+}
+
+/// Lists, for an error message, every place `discover_engine_socket_in` looks
+/// for an engine, in the order it looks.
+pub(crate) fn engine_search_places_in(
+    docker_host: Option<&str>,
+    kiri_socket: Option<&str>,
+    docker_context: Option<&str>,
+    docker_config_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    let mut places = Vec::new();
+    for (name, value) in [("DOCKER_HOST", docker_host), ("KIRI_SOCKET", kiri_socket)] {
+        if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            match parse_unix_endpoint(v) {
+                Some(p) => places.push(p.display().to_string()),
+                None => places.push(format!("{name}={v} (not a Unix socket)")),
+            }
+        }
+    }
+    if let Some(sock) = docker_config_dir.and_then(|d| resolve_docker_context_socket(d, docker_context)) {
+        places.push(format!("{} (docker context)", sock.display()));
+    }
+    // The usual sockets are many: name the one people know and count the rest.
+    let usual = engine_socket_candidates(home);
+    let known = Path::new("/var/run/docker.sock");
+    if usual.len() > 1 && usual.iter().any(|p| p == known) {
+        places.push(format!("{} and {} other usual sockets", known.display(), usual.len() - 1));
+    } else {
+        places.extend(usual.iter().map(|p| p.display().to_string()));
+    }
+    places.join(", ")
+}
+
+/// Lists every place `discover_engine_socket` looks for an engine, for an
+/// error message when none answers.
+pub fn engine_search_places() -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let docker_config = std::env::var_os("DOCKER_CONFIG")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".docker")));
+    engine_search_places_in(
+        std::env::var("DOCKER_HOST").ok().as_deref(),
+        std::env::var("KIRI_SOCKET").ok().as_deref(),
+        std::env::var("DOCKER_CONTEXT").ok().as_deref(),
+        docker_config.as_deref(),
+        home.as_deref(),
+    )
 }
 
 #[cfg(target_os = "macos")]

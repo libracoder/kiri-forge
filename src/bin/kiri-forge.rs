@@ -29,7 +29,7 @@ use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
 use kiri_forge::sandbox::SANDBOX_ARG;
 use kiri_forge::standalone::{
     LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient, build_multi_oci_index,
-    discover_engine_socket_or_wake, export_docker_tar, export_local_dir, export_multi_oci_dir,
+    discover_engine_socket_or_wake, engine_search_places, export_docker_tar, export_local_dir, export_multi_oci_dir,
     export_multi_oci_tar, export_oci_dir_with_annotations, export_oci_tar_with_annotations,
     resolve_ssh_specs,
 };
@@ -2003,6 +2003,14 @@ fn run_standalone_build(
             None
         }
     });
+    let built_name = cli.tags.first().map_or(final_id.as_str(), String::as_str);
+    if cli.load && target_load_sock.is_none() {
+        eprintln!(
+            "ERROR: {built_name} was built but not loaded: --load found no Docker-compatible engine answering at {}",
+            engine_search_places()
+        );
+        return Err(1);
+    }
     if let Some(sock) = target_load_sock {
         if multi_platform {
             eprintln!("ERROR: failed to load built image: --load does not support multi-platform builds");
@@ -2013,9 +2021,9 @@ fn run_standalone_build(
             eprintln!("ERROR: failed to prepare image archive for load: {e}");
             return Err(1);
         }
-        let client = UnixHttpClient::new(sock, work.clone());
+        let client = UnixHttpClient::new(sock.clone(), work.clone());
         if let Err(e) = client.load_image_tar_file(&tar_file) {
-            eprintln!("ERROR: failed to load built image into daemon: {e}");
+            eprintln!("ERROR: {built_name} was built but not loaded into the engine at {}: {e}", sock.display());
             return Err(1);
         }
     }

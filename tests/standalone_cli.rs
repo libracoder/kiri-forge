@@ -829,3 +829,107 @@ fn cli_talks_to_kiri_daemon_and_falls_back_to_dockerd_load_on_404() {
     let loaded_manifest: Value = serde_json::from_slice(&loaded_map["manifest.json"]).unwrap();
     assert_eq!(loaded_manifest[0]["RepoTags"], json!(["dockerd-app:1"]));
 }
+
+#[test]
+fn standalone_load_fails_when_no_engine_answers_and_loads_when_one_does() {
+    // A live system socket would be found whatever the test sets, so the
+    // "no engine" cases can only be checked on a machine without one.
+    let system_engine = ["/run/kiri/docker.sock", "/var/run/docker.sock", "/run/docker.sock"]
+        .iter()
+        .any(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
+
+    let dir = TempDir::new("load-no-engine");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("hello.txt"), b"hi").unwrap();
+    fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY hello.txt /hello.txt\n").unwrap();
+    let home = dir.path().join("home");
+    let dead_sock = short_sock("dead");
+    let meta = home.join(".docker/contexts/meta/a");
+    fs::create_dir_all(&meta).unwrap();
+    fs::write(
+        meta.join("meta.json"),
+        serde_json::to_vec(&json!({
+            "Name": "nowhere",
+            "Endpoints": {"docker": {"Host": format!("unix://{}", dead_sock.display())}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let build = |docker_host: Option<&str>, context: Option<&str>| {
+        let mut cmd = Command::new(bin());
+        cmd.env("HOME", &home)
+            .env("KIRI_FORGE_STATE", dir.path().join("state"))
+            .env_remove("DOCKER_HOST")
+            .env_remove("KIRI_SOCKET")
+            .env_remove("DOCKER_CONFIG")
+            .env_remove("DOCKER_CONTEXT")
+            .args(["build", "--standalone", "-t", "load-app:1", "--load", ctx.to_str().unwrap()]);
+        if let Some(h) = docker_host {
+            cmd.env("DOCKER_HOST", h);
+        }
+        if let Some(c) = context {
+            cmd.env("DOCKER_CONTEXT", c);
+        }
+        cmd.output().unwrap()
+    };
+
+    if !system_engine {
+        for (docker_host, context) in [(None, None), (Some("tcp://127.0.0.1:1"), None), (None, Some("nowhere"))] {
+            let out = build(docker_host, context);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "--load with no engine ({docker_host:?}, {context:?}) exited 0: {stderr}");
+            assert!(
+                stderr.contains("load-app:1 was built but not loaded") && stderr.contains("/var/run/docker.sock"),
+                "{stderr}"
+            );
+            if let Some(h) = docker_host {
+                assert!(stderr.contains(&format!("DOCKER_HOST={h} (not a Unix socket)")), "{stderr}");
+            }
+            if context.is_some() {
+                assert!(stderr.contains(&format!("{} (docker context)", dead_sock.display())), "{stderr}");
+            }
+        }
+    }
+
+    let missing = format!("unix://{}", short_sock("missing").display());
+    let out = build(Some(&missing), None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("load-app:1 was built but not loaded into the engine at"), "{stderr}");
+
+    // An engine that answers still gets the image.
+    let engine_sock = short_sock("engine");
+    let listener = UnixListener::bind(&engine_sock).unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut first = String::new();
+        r.read_line(&mut first).unwrap();
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            r.read_line(&mut h).unwrap();
+            if h == "\r\n" || h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"stream\":\"Loaded\"}\n")
+            .unwrap();
+        (first, body)
+    });
+    let out = build(Some(&format!("unix://{}", engine_sock.display())), None);
+    let (first, body) = srv.join().unwrap();
+    let _ = fs::remove_file(&engine_sock);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(first.starts_with("POST /images/load"), "{first:?}");
+    let manifest: Value = serde_json::from_slice(&unpack_tar_map(&body)["manifest.json"]).unwrap();
+    assert_eq!(manifest[0]["RepoTags"], json!(["load-app:1"]));
+}
