@@ -146,6 +146,7 @@ pub struct LocalStore {
     dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
     tmp_n: Arc<AtomicU64>,
+    _active_build_lock: Option<File>,
     #[cfg(target_os = "linux")]
     ephemeral: Mutex<HashMap<Digest, Arc<EphemeralLayer>>>,
     #[cfg(target_os = "linux")]
@@ -242,9 +243,68 @@ fn store_lock(root: &Path) -> io::Result<File> {
     }
 }
 
+fn open_active_builds_lock(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(root.join("active-builds.lock"))
+}
+
+fn try_flock_nb(file: &File, op: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: `file` holds a valid open FD for `flock`.
+        if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+}
+
+fn acquire_shared_build_lock(root: &Path) -> io::Result<Option<File>> {
+    let f = open_active_builds_lock(root)?;
+    if try_flock_nb(&f, libc::LOCK_SH)? {
+        Ok(Some(f))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Attempts a non-blocking exclusive `flock` on `<store>/active-builds.lock`.
+/// Returns `Ok(Some(file))` when no live `LocalStore` holds `LOCK_SH`, or
+/// `Ok(None)` when at least one active build/store is currently running.
+pub(crate) fn try_exclusive_build_lock(root: &Path) -> io::Result<Option<File>> {
+    let f = open_active_builds_lock(root)?;
+    if try_flock_nb(&f, libc::LOCK_EX)? {
+        Ok(Some(f))
+    } else {
+        Ok(None)
+    }
+}
+
 impl LocalStore {
-    /// Opens or initializes a [`LocalStore`] at `root`.
+    /// Opens or initializes a [`LocalStore`] at `root`, acquiring a shared
+    /// `flock(LOCK_SH | LOCK_NB)` on `active-builds.lock` for concurrent GC coordination.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
+        Self::open_inner(root, true)
+    }
+
+    /// Opens `root` without holding `active-builds.lock` so `prune_store` can probe
+    /// `try_exclusive_build_lock` against genuinely external concurrent builds.
+    pub(crate) fn open_for_prune(root: &Path) -> Result<LocalStore, Error> {
+        Self::open_inner(root, false)
+    }
+
+    fn open_inner(root: &Path, take_build_lock: bool) -> Result<LocalStore, Error> {
         create_private_dir(root)?;
         for sub in ["layers", "unpacked", "images", "refs", "tmp", "sandboxes"] {
             create_private_dir(&root.join(sub))?;
@@ -255,6 +315,11 @@ impl LocalStore {
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
             }
         }
+        let active_build_lock = if take_build_lock {
+            acquire_shared_build_lock(root)?
+        } else {
+            None
+        };
         sweep_stale_sandboxes(&root.join("sandboxes"), "step-");
         sweep_stale_sandboxes(&root.join("tmp"), "step-upper-");
         let mut index = BTreeSet::new();
@@ -287,6 +352,7 @@ impl LocalStore {
             dirty: Arc::new(AtomicBool::new(false)),
             images: Mutex::new(HashMap::new()),
             tmp_n: Arc::new(AtomicU64::new(0)),
+            _active_build_lock: active_build_lock,
             #[cfg(target_os = "linux")]
             ephemeral: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]

@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -650,20 +651,30 @@ pub struct PruneReport {
 /// all build caches or oldest entries down to `opts.keep_storage`.
 pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneReport, Error> {
     let total_before = compute_du(paths)?.total_bytes;
-    let store = LocalStore::open(&paths.store)?;
+    let store = LocalStore::open_for_prune(&paths.store)?;
     let cache = StepCache::open(&paths.steps)?;
     let mut report = PruneReport {
         total_before,
         ..PruneReport::default()
     };
 
-    // 1. Always sweep stale temp files and dead-PID / unlocked sandbox leftovers.
-    clear_dir_contents(&paths.tmp);
+    // 1. Sweep stale temp files and dead-PID / unlocked sandbox leftovers.
+    //    Coordinate with active `LocalStore` builds via `<store>/active-builds.lock`:
+    //    only sweep `<store>/tmp` blindly when `LOCK_EX | LOCK_NB` succeeds; while
+    //    any concurrent build holds `LOCK_SH`, prune only old (>= 1h) unheld entries.
+    let exclusive_build_guard = crate::standalone::try_exclusive_build_lock(&paths.store)
+        .ok()
+        .flatten();
+    let temp_min_age = exclusive_build_guard
+        .is_none()
+        .then_some(Duration::from_secs(3600));
+    clear_dir_contents_with_min_age(&paths.tmp, temp_min_age);
     crate::standalone::sweep_stale_sandboxes(&paths.store.join("tmp"), "step-upper-");
-    sweep_non_live_tmp(&paths.store.join("tmp"));
+    sweep_non_live_tmp(&paths.store.join("tmp"), temp_min_age);
     crate::standalone::sweep_stale_sandboxes(&paths.store.join("sandboxes"), "step-");
-    sweep_tmp_files(&paths.compressed);
-    sweep_tmp_files(&paths.registry_cache);
+    sweep_tmp_files(&paths.compressed, temp_min_age);
+    sweep_tmp_files(&paths.registry_cache, temp_min_age);
+    drop(exclusive_build_guard);
 
     // Determine which image/index IDs are pinned by `refs/`.
     let refs = read_refs(&paths.refs);
@@ -1489,32 +1500,71 @@ fn tree_file_stats(root: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
-fn sweep_tmp_files(dir: &Path) {
+fn is_entry_older_than(path: &Path, min_age: Duration) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= min_age)
+}
+
+fn sweep_tmp_files(dir: &Path, min_age: Option<Duration>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            sweep_tmp_files(&p);
-        } else if entry.file_name().to_string_lossy().ends_with(".tmp") {
+            sweep_tmp_files(&p, min_age);
+        } else if entry.file_name().to_string_lossy().ends_with(".tmp")
+            && min_age.is_none_or(|age| is_entry_older_than(&p, age))
+        {
             let _ = fs::remove_file(&p);
         }
     }
 }
 
-fn sweep_non_live_tmp(tmp_dir: &Path) {
+fn sweep_non_live_tmp(tmp_dir: &Path, min_age: Option<Duration>) {
     let Ok(rd) = fs::read_dir(tmp_dir) else {
         return;
     };
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s.starts_with("step-upper-") {
+        if s.starts_with("step-upper-") || s.ends_with(".lock") {
             continue;
         }
-        let _ = remove_any(&entry.path());
+        let lock_path = tmp_dir.join(format!("{s}.lock"));
+        if lock_path.exists() {
+            continue;
+        }
+        let p = entry.path();
+        if min_age.is_some_and(|age| !is_entry_older_than(&p, age)) {
+            continue;
+        }
+        let _ = remove_any(&p);
     }
+}
+
+fn clear_dir_contents_with_min_age(dir: &Path, min_age: Option<Duration>) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if min_age.is_some_and(|age| !is_entry_older_than(&p, age)) {
+            continue;
+        }
+        if remove_any(&p) {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn remove_any(path: &Path) -> bool {
@@ -1622,5 +1672,50 @@ mod tests {
         assert_eq!(parse_byte_size("1GB").unwrap(), 1024 * 1024 * 1024);
         assert!(parse_byte_size("-5").is_err());
         assert!(parse_byte_size("abc").is_err());
+    }
+
+    #[test]
+    fn prune_store_preserves_fresh_tmp_while_active_store_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "kf-gc-lock-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = ensure_state_paths(Some(&dir)).unwrap();
+
+        let live_store = LocalStore::open(&paths.store).unwrap();
+        let active_tmp = paths.store.join("tmp/in-flight-layer.tar");
+        fs::write(&active_tmp, b"in-progress").unwrap();
+        let stage_tmp = paths.tmp.join("staging-file");
+        fs::write(&stage_tmp, b"staging").unwrap();
+
+        // While live_store holds shared `active-builds.lock`, exclusive probe fails and
+        // prune_store MUST keep fresh tmp artifacts untouched (M-P2-2).
+        assert!(
+            crate::standalone::try_exclusive_build_lock(&paths.store)
+                .unwrap()
+                .is_none()
+        );
+        prune_store(&paths, &PruneOptions::default()).unwrap();
+        assert!(
+            active_tmp.exists(),
+            "fresh store/tmp artifact must be preserved while active LocalStore holds LOCK_SH"
+        );
+        assert!(
+            stage_tmp.exists(),
+            "fresh root/tmp artifact must be preserved while active LocalStore holds LOCK_SH"
+        );
+
+        // Once all live LocalStore instances drop, prune_store acquires LOCK_EX and cleans them.
+        drop(live_store);
+        let ex = crate::standalone::try_exclusive_build_lock(&paths.store).unwrap();
+        assert!(ex.is_some());
+        drop(ex);
+
+        prune_store(&paths, &PruneOptions::default()).unwrap();
+        assert!(!active_tmp.exists(), "stale tmp must be swept when no build is active");
+        assert!(!stage_tmp.exists(), "stale stage tmp must be swept when no build is active");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

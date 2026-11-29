@@ -2033,3 +2033,56 @@ fn e2e_upload_redirects_307_308_201_monolithic_and_multi_challenge_auth() {
     assert_eq!(cdn_blobs.lock().unwrap().as_slice(), &[blob1]);
     assert_eq!(manifests.lock().unwrap().as_slice(), &[manifest_bytes.to_vec()]);
 }
+
+#[test]
+fn e2e_put_manifest_rejects_mismatched_docker_content_digest() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut r = BufReader::new(cloned);
+            let mut first = String::new();
+            if r.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                let _ = r.read_exact(&mut body);
+            }
+            let wrong_digest = format!("sha256:{}", "0".repeat(64));
+            let _ = write_http_reply(
+                &mut stream,
+                201,
+                "Created",
+                &[("Docker-Content-Digest", &wrong_digest)],
+                b"",
+                false,
+            );
+        }
+    });
+
+    let client = RegistryClient::new(RegistryConfig::default());
+    let target = format!("{addr}/org/app:v1");
+    let err = client
+        .push_manifest(&target, OCI_MANIFEST, br#"{"schemaVersion":2}"#)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Mismatch(_)),
+        "expected Mismatch on wrong Docker-Content-Digest header, got {err:?}"
+    );
+}

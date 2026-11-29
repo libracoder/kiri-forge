@@ -577,7 +577,8 @@ pub fn export_cache_to_local(
         .collect();
     keep_hex.insert(config_digest.hex().to_owned());
     keep_hex.insert(manifest_digest.hex().to_owned());
-    collect_kept_blobs_from_index(dest, &index_json, &mut keep_hex);
+    let mut visited_indexes = BTreeSet::new();
+    collect_kept_blobs_from_index(dest, &index_json, &mut keep_hex, &mut visited_indexes, 0);
     if let Ok(rd) = fs::read_dir(&blobs_dir) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -595,15 +596,24 @@ pub fn export_cache_to_local(
     })
 }
 
-fn collect_kept_blobs_from_index(dest: &Path, index: &Value, keep_hex: &mut BTreeSet<String>) {
+fn collect_kept_blobs_from_index(
+    dest: &Path,
+    index: &Value,
+    keep_hex: &mut BTreeSet<String>,
+    visited_indexes: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    const MAX_INDEX_DEPTH: usize = 8;
+    if depth > MAX_INDEX_DEPTH {
+        return;
+    }
     for desc in index["manifests"].as_array().into_iter().flatten() {
         let Ok(d) = Digest::parse(desc["digest"].as_str().unwrap_or_default()) else {
             continue;
         };
-        if !keep_hex.insert(d.hex().to_owned()) && desc["mediaType"].as_str() != Some(OCI_INDEX) {
-            // Avoid infinite recursion if malformed index references itself; still inspect manifests once.
-        }
-        let blob_path = dest.join("blobs/sha256").join(d.hex());
+        let hex = d.hex().to_owned();
+        keep_hex.insert(hex.clone());
+        let blob_path = dest.join("blobs/sha256").join(&hex);
         let Ok(bytes) = fs::read(&blob_path) else {
             continue;
         };
@@ -611,7 +621,9 @@ fn collect_kept_blobs_from_index(dest: &Path, index: &Value, keep_hex: &mut BTre
             continue;
         };
         if val.get("manifests").and_then(Value::as_array).is_some() {
-            collect_kept_blobs_from_index(dest, &val, keep_hex);
+            if visited_indexes.insert(hex) {
+                collect_kept_blobs_from_index(dest, &val, keep_hex, visited_indexes, depth + 1);
+            }
         } else {
             if let Ok(cfg_d) = Digest::parse(val["config"]["digest"].as_str().unwrap_or_default()) {
                 keep_hex.insert(cfg_d.hex().to_owned());
@@ -734,7 +746,15 @@ pub fn import_cache_from_local_for_platforms(
 
     let mut stats = ImportStats::default();
     let mut manifest_digests = Vec::new();
-    collect_local_manifest_digests(src, &index, target_platforms, &mut manifest_digests)?;
+    let mut visited_indexes = BTreeSet::new();
+    collect_local_manifest_digests(
+        src,
+        &index,
+        target_platforms,
+        &mut manifest_digests,
+        &mut visited_indexes,
+        0,
+    )?;
 
     for m_digest in manifest_digests {
         let m_bytes = read_verified_local_blob(src, &m_digest, None)?;
@@ -778,7 +798,13 @@ fn collect_local_manifest_digests(
     index: &Value,
     target_platforms: &[Platform],
     out: &mut Vec<Digest>,
+    visited_indexes: &mut BTreeSet<String>,
+    depth: usize,
 ) -> Result<(), Error> {
+    const MAX_INDEX_DEPTH: usize = 8;
+    if depth > MAX_INDEX_DEPTH {
+        return Ok(());
+    }
     for desc in index["manifests"].as_array().into_iter().flatten() {
         let d = Digest::parse(desc["digest"].as_str().unwrap_or_default())?;
         match desc["mediaType"].as_str() {
@@ -786,10 +812,20 @@ fn collect_local_manifest_digests(
                 if is_attestation_descriptor(desc) {
                     continue;
                 }
+                if !visited_indexes.insert(d.hex().to_owned()) {
+                    continue;
+                }
                 let bytes = read_verified_local_blob(src, &d, desc["size"].as_u64())?;
                 let sub: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| Error::Refused(format!("nested cache index {d}: {e}")))?;
-                collect_local_manifest_digests(src, &sub, target_platforms, out)?;
+                collect_local_manifest_digests(
+                    src,
+                    &sub,
+                    target_platforms,
+                    out,
+                    visited_indexes,
+                    depth + 1,
+                )?;
             }
             _ => {
                 if descriptor_matches_platforms(desc, target_platforms) && !out.contains(&d) {
@@ -2062,5 +2098,30 @@ mod tests {
             imp_store.find_layer(&foreign_diff).unwrap().is_none(),
             "foreign s390x layer must NOT be eagerly decompressed"
         );
+    }
+
+    #[test]
+    fn collect_kept_blobs_from_index_handles_cycles_and_max_depth() {
+        let dir = CeTempDir::new("l-p2-1-cycle");
+        let blobs = dir.0.join("blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let self_hex = "a".repeat(64);
+        let cyclic_idx = json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": [{
+                "mediaType": OCI_INDEX,
+                "digest": format!("sha256:{self_hex}"),
+                "size": 100
+            }]
+        });
+        fs::write(blobs.join(&self_hex), serde_json::to_vec(&cyclic_idx).unwrap()).unwrap();
+
+        let mut keep = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        collect_kept_blobs_from_index(&dir.0, &cyclic_idx, &mut keep, &mut visited, 0);
+        assert!(keep.contains(&self_hex));
+        assert!(visited.contains(&self_hex));
     }
 }

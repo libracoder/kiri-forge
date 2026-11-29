@@ -119,6 +119,67 @@ mod portable {
         targets
     }
 
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct MountOptFlags {
+        pub ro: bool,
+        pub nosuid: bool,
+        pub nodev: bool,
+        pub noexec: bool,
+        pub noatime: bool,
+        pub nodiratime: bool,
+        pub relatime: bool,
+        pub strictatime: bool,
+        pub synchronous: bool,
+        pub nosymfollow: bool,
+    }
+
+    pub(super) fn parse_mountinfo_options_for_target(
+        mountinfo: &str,
+        target: &Path,
+        target_canon: Option<&Path>,
+    ) -> Option<MountOptFlags> {
+        let mut best: Option<(usize, MountOptFlags)> = None;
+        for line in mountinfo.lines() {
+            let mut fields = line.split(' ');
+            let Some(mp_raw) = fields.nth(4) else {
+                continue;
+            };
+            let Some(opts_raw) = fields.next() else {
+                continue;
+            };
+            let mp = PathBuf::from(unescape_mountinfo_path(mp_raw));
+            let matches = mp == target
+                || target.starts_with(&mp)
+                || target_canon.is_some_and(|c| mp == c || c.starts_with(&mp));
+            if !matches {
+                continue;
+            }
+            let score = mp.as_os_str().len();
+            if best.is_some_and(|(b, _)| score < b) {
+                continue;
+            }
+            let mut parsed = MountOptFlags::default();
+            for opt in opts_raw.split(',') {
+                match opt.trim() {
+                    "ro" => parsed.ro = true,
+                    "nosuid" => parsed.nosuid = true,
+                    "nodev" => parsed.nodev = true,
+                    "noexec" => parsed.noexec = true,
+                    "noatime" => parsed.noatime = true,
+                    "nodiratime" => parsed.nodiratime = true,
+                    "relatime" => parsed.relatime = true,
+                    "strictatime" => parsed.strictatime = true,
+                    "sync" => parsed.synchronous = true,
+                    "nosymfollow" => parsed.nosymfollow = true,
+                    _ => {}
+                }
+            }
+            // Prefer later stacked mount entries on exact tie (`>=`).
+            best = Some((score, parsed));
+        }
+        best.map(|(_, f)| f)
+    }
+
     pub(super) fn resolv_conf_nameservers(content: &str) -> Vec<&str> {
         content
             .lines()
@@ -399,7 +460,7 @@ mod linux {
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Duration;
 
@@ -1087,47 +1148,28 @@ mod linux {
         Ok(())
     }
 
-    fn sweep_stale_out_dirs(work: &Path) {
-        let self_pid = std::process::id() as libc::pid_t;
-        let Ok(rd) = fs::read_dir(work) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else { continue };
-            let Some(rest) = s.strip_prefix("sandbox-out-") else {
-                continue;
-            };
-            let Some((pid_s, _)) = rest.split_once('-') else {
-                continue;
-            };
-            let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
-                continue;
-            };
-            if pid <= 0 || pid == self_pid {
-                continue;
-            }
-            // SAFETY: probing PID existence without signal delivery.
-            let dead = unsafe { libc::kill(pid, 0) } != 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if dead {
-                force_remove_all(&entry.path());
-            }
-        }
-    }
-
-    struct SshProxyGuard {
-        stop: Arc<AtomicBool>,
-        sockets: Vec<(PathBuf, PathBuf)>,
+    pub(super) struct SshProxyGuard {
+        pub(super) wakeup_writes: Vec<OwnedFd>,
+        pub(super) threads: Vec<std::thread::JoinHandle<()>>,
+        pub(super) sockets: Vec<(PathBuf, PathBuf)>,
     }
 
     impl Drop for SshProxyGuard {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            for (sock, dir) in &self.sockets {
-                let _ = UnixStream::connect(sock);
-                let _ = fs::remove_file(sock);
-                let _ = fs::remove_dir(dir);
+            for w in self.wakeup_writes.drain(..) {
+                // SAFETY: valid open pipe write end; writing/closing wakes `poll` cleanly.
+                unsafe {
+                    let b = [1u8];
+                    let _ = libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1);
+                }
+                drop(w);
+            }
+            for jh in self.threads.drain(..) {
+                let _ = jh.join();
+            }
+            for (sock, dir) in self.sockets.drain(..) {
+                let _ = fs::remove_file(&sock);
+                let _ = fs::remove_dir(&dir);
             }
         }
     }
@@ -1153,36 +1195,80 @@ mod linux {
 
     /// Starts a local Unix domain socket listener that relays only safe
     /// read-only SSH agent operations (`REQUEST_IDENTITIES` = 11 and
-    /// `SIGN_REQUEST` = 13) to `upstream_sock`.
-    fn spawn_filtered_ssh_listener(
+    /// `SIGN_REQUEST` = 13) to `upstream_sock`, woken deterministically via a
+    /// non-blocking self-pipe regardless of socket UID ownership.
+    pub(super) fn spawn_filtered_ssh_listener(
         upstream_sock: PathBuf,
         listen_path: PathBuf,
-        stop: Arc<AtomicBool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<(OwnedFd, std::thread::JoinHandle<()>)> {
         if let Some(parent) = listen_path.parent() {
             create_private_dir(parent)?;
         }
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: valid 2-element pipe buffer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fresh owned descriptors returned by `pipe2`.
+        let (shut_r, shut_w) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let _ = fs::remove_file(&listen_path);
         let listener = UnixListener::bind(&listen_path)?;
         fs::set_permissions(&listen_path, fs::Permissions::from_mode(0o600))?;
-        std::thread::Builder::new()
+        listener.set_nonblocking(true)?;
+        let jh = std::thread::Builder::new()
             .name("kiri-forge-ssh-mnt".into())
             .spawn(move || {
-                for conn in listener.incoming() {
-                    if stop.load(Ordering::SeqCst) {
+                let listen_fd = listener.as_raw_fd();
+                let shut_fd = shut_r.as_raw_fd();
+                loop {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: listen_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: shut_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: valid 2-element `pollfd` slice; both descriptors remain valid.
+                    let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if pr < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
                         break;
                     }
-                    let Ok(mut client) = conn else { break };
-                    let upstream = upstream_sock.clone();
-                    let _ = std::thread::spawn(move || {
-                        let Ok(mut agent) = UnixStream::connect(&upstream) else {
-                            return;
-                        };
-                        relay_ssh_agent(&mut client, &mut agent);
-                    });
+                    if pfds[1].revents != 0 {
+                        break;
+                    }
+                    if pfds[0].revents != 0 {
+                        loop {
+                            match listener.accept() {
+                                Ok((mut client, _)) => {
+                                    if client.set_nonblocking(false).is_ok() {
+                                        let upstream = upstream_sock.clone();
+                                        let _ = std::thread::spawn(move || {
+                                            let Ok(mut agent) = UnixStream::connect(&upstream)
+                                            else {
+                                                return;
+                                            };
+                                            relay_ssh_agent(&mut client, &mut agent);
+                                        });
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(_) => return,
+                            }
+                        }
+                    }
                 }
             })?;
-        Ok(())
+        Ok((shut_w, jh))
     }
 
     fn relay_ssh_agent(client: &mut UnixStream, agent: &mut UnixStream) {
@@ -1302,14 +1388,52 @@ mod linux {
         };
 
         create_private_dir(work)?;
-        sweep_stale_out_dirs(work);
+        crate::standalone::sweep_stale_sandboxes(work, "sandbox-out-");
+        let out_lock_path = work.join(format!("sandbox-out-{pid}-{n}.lock"));
+        let out_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&out_lock_path)?;
+        flock_exclusive(&out_lock, true)?;
         let out_dir = work.join(format!("sandbox-out-{pid}-{n}"));
         force_remove_all(&out_dir);
         create_private_dir(&out_dir)?;
 
-        let ssh_stop = Arc::new(AtomicBool::new(false));
+        struct SandboxOutGuard {
+            dir: PathBuf,
+            lock_file: Option<File>,
+            lock_path: PathBuf,
+            disarmed: bool,
+        }
+        impl SandboxOutGuard {
+            fn disarm(&mut self) {
+                self.disarmed = true;
+                let _ = fs::remove_file(&self.lock_path);
+                drop(self.lock_file.take());
+            }
+        }
+        impl Drop for SandboxOutGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    cleanup_out_and_staged(&self.dir);
+                    let _ = fs::remove_file(&self.lock_path);
+                    drop(self.lock_file.take());
+                }
+            }
+        }
+        let mut out_guard = SandboxOutGuard {
+            dir: out_dir.clone(),
+            lock_file: Some(out_lock),
+            lock_path: out_lock_path,
+            disarmed: false,
+        };
+
         let mut ssh_guard = SshProxyGuard {
-            stop: Arc::clone(&ssh_stop),
+            wakeup_writes: Vec::new(),
+            threads: Vec::new(),
             sockets: Vec::new(),
         };
         // Short path under /tmp so sockaddr_un's 108-byte sun_path limit is never exceeded.
@@ -1387,14 +1511,16 @@ mod linux {
                     let ssh_dir =
                         create_private_ssh_dir(&ssh_tmp_root, std::process::id(), n, idx)?;
                     let sock_path = ssh_dir.join("a.sock");
-                    if let Err(e) = spawn_filtered_ssh_listener(
-                        upstream.clone(),
-                        sock_path.clone(),
-                        Arc::clone(&ssh_stop),
-                    ) {
-                        let _ = fs::remove_dir(&ssh_dir);
-                        return Err(e.into());
-                    }
+                    let (shut_w, jh) =
+                        match spawn_filtered_ssh_listener(upstream.clone(), sock_path.clone()) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                let _ = fs::remove_dir(&ssh_dir);
+                                return Err(e.into());
+                            }
+                        };
+                    ssh_guard.wakeup_writes.push(shut_w);
+                    ssh_guard.threads.push(jh);
                     ssh_guard.sockets.push((sock_path.clone(), ssh_dir));
                     spec_mounts.push(SpecMount::Ssh {
                         target: m.target.clone(),
@@ -1581,7 +1707,6 @@ mod linux {
         drop(ssh_guard);
 
         if step.cancel.is_cancelled() {
-            cleanup_out_and_staged(&out_dir);
             return Ok(StepOutcome {
                 exit_code: 137,
                 changes: None,
@@ -1590,7 +1715,6 @@ mod linux {
         }
 
         if res_bytes.is_empty() {
-            cleanup_out_and_staged(&out_dir);
             use std::os::unix::process::ExitStatusExt as _;
             let detail = match status.signal() {
                 Some(sig) => format!("sandbox supervisor terminated by signal {sig}"),
@@ -1599,13 +1723,10 @@ mod linux {
             return Err(Error::Refused(detail));
         }
 
-        let reply: Value = serde_json::from_slice(&res_bytes).map_err(|e| {
-            cleanup_out_and_staged(&out_dir);
-            Error::Io(io::Error::other(format!("invalid sandbox result: {e}")))
-        })?;
+        let reply: Value = serde_json::from_slice(&res_bytes)
+            .map_err(|e| Error::Io(io::Error::other(format!("invalid sandbox result: {e}"))))?;
 
         if !reply["ok"].as_bool().unwrap_or(false) {
-            cleanup_out_and_staged(&out_dir);
             let msg = reply["error"]
                 .as_str()
                 .unwrap_or("Linux sandbox failed")
@@ -1619,7 +1740,6 @@ mod linux {
         let exit_code = reply["exit_code"].as_i64().unwrap_or(1) as i32;
         let failure = reply["failure"].as_str().map(str::to_owned);
         if exit_code != 0 || failure.is_some() {
-            cleanup_out_and_staged(&out_dir);
             return Ok(StepOutcome {
                 exit_code: if exit_code == 0 { 1 } else { exit_code },
                 changes: None,
@@ -1627,6 +1747,7 @@ mod linux {
             });
         }
 
+        out_guard.disarm();
         Ok(StepOutcome {
             exit_code: 0,
             changes: Some(WritableFolder {
@@ -1678,6 +1799,17 @@ mod linux {
         }
     }
 
+    pub(super) fn container_setup_unshare_flags(userns: bool, net_none: bool) -> libc::c_int {
+        let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+        if userns {
+            flags |= libc::CLONE_NEWUSER;
+        }
+        if net_none {
+            flags |= libc::CLONE_NEWNET;
+        }
+        flags
+    }
+
     fn serve_inner(res_fd: RawFd) -> Result<(), (bool, String)> {
         let mut raw_spec = Vec::new();
         io::stdin()
@@ -1714,11 +1846,10 @@ mod linux {
 
         if host_uid == 0 {
             let init_root = is_initial_userns_root();
-            let flags = libc::CLONE_NEWNS
-                | libc::CLONE_NEWPID
-                | libc::CLONE_NEWUTS
-                | libc::CLONE_NEWIPC
-                | net_flag;
+            // Do NOT pass `CLONE_NEWPID` yet: `unpack_layers_parallel_procs` forks short-lived
+            // workers before `pid1`, and exiting worker 0 would zap the new PID namespace (`ENOMEM`).
+            // `CLONE_NEWPID` is unshared inside `run_in_unshared_namespace` right before `pid1`.
+            let flags = container_setup_unshare_flags(false, spec.network == Network::None);
             // SAFETY: single-threaded process before any thread creation.
             if unsafe { libc::unshare(flags) } != 0 {
                 let err = io::Error::last_os_error();
@@ -1761,12 +1892,9 @@ mod linux {
             drop(c2p_r);
             drop(p2c_w);
 
-            let flags = libc::CLONE_NEWUSER
-                | libc::CLONE_NEWNS
-                | libc::CLONE_NEWPID
-                | libc::CLONE_NEWUTS
-                | libc::CLONE_NEWIPC
-                | net_flag;
+            // Defer `CLONE_NEWPID` until immediately before `pid1 = fork()` in
+            // `run_in_unshared_namespace` so parallel unpack workers cannot zap the PID namespace.
+            let flags = container_setup_unshare_flags(true, net_flag != 0);
             // SAFETY: single-threaded child unsharing user + container namespaces.
             if unsafe { libc::unshare(flags) } != 0 {
                 let err = io::Error::last_os_error();
@@ -2057,6 +2185,18 @@ mod linux {
                 .map_err(|e| (false, format!("prepare step mounts: {e}")))?;
 
         let (pid1_r, pid1_w) = pipe_cloexec().map_err(|e| (false, e.to_string()))?;
+
+        // Enter a fresh PID namespace AFTER parallel unpack workers have finished so
+        // `pid1` below is guaranteed to become PID 1 of the new PID namespace.
+        // SAFETY: single-threaded supervisor about to fork container PID 1.
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            let err = io::Error::last_os_error();
+            force_remove_all(&spec.sandbox_dir);
+            return Err((
+                true,
+                format!("unshare CLONE_NEWPID failed (refusing unsandboxed execution): {err}"),
+            ));
+        }
 
         // Fork PID 1 into the new `CLONE_NEWPID` namespace!
         // SAFETY: single-threaded fork into new PID namespace.
@@ -5410,11 +5550,24 @@ mod linux {
         target: &CStr,
         read_only: bool,
         extra_flags: libc::c_ulong,
+        mountinfo_cache: Option<&str>,
     ) -> io::Result<()> {
-        // Preserve existing `ST_NOSUID | ST_NODEV | ST_NOEXEC` (and `ST_RDONLY` when
-        // already read-only) so unprivileged user namespaces never reject `MS_REMOUNT`
-        // with `EPERM`, while keeping writable non-read-only binds (`ssh`) writable.
+        const ST_SYNCHRONOUS_BIT: libc::c_ulong = 16;
+        const ST_NOATIME_BIT: libc::c_ulong = 1024;
+        const ST_NODIRATIME_BIT: libc::c_ulong = 2048;
+        const ST_RELATIME_BIT: libc::c_ulong = 4096;
+        const ST_NOSYMFOLLOW_BIT: libc::c_ulong = 8192;
+        const MS_NOSYMFOLLOW_BIT: libc::c_ulong = 256;
+
+        // Preserve locked per-mount flags (`nosuid`, `nodev`, `noexec`, `readonly`,
+        // `noatime`, `nodiratime`, `relatime`, `strictatime`, `sync`, `nosymfollow`)
+        // from both `statvfs` and `/proc/self/mountinfo` so unprivileged userns
+        // `MS_REMOUNT` never fails with `EPERM` (`MNT_LOCK_ATIME`, etc.), while
+        // keeping writable non-read-only binds (`ssh`) writable.
         let mut keep: libc::c_ulong = 0;
+        let mut has_noatime = false;
+        let mut has_relatime = false;
+        let mut has_strictatime = false;
         // SAFETY: valid zeroed `statvfs` and CString path.
         unsafe {
             let mut st: libc::statvfs = std::mem::zeroed();
@@ -5431,24 +5584,114 @@ mod linux {
                 if read_only || (st.f_flag & libc::ST_RDONLY != 0) {
                     keep |= libc::MS_RDONLY;
                 }
+                if st.f_flag & ST_SYNCHRONOUS_BIT != 0 {
+                    keep |= libc::MS_SYNCHRONOUS;
+                }
+                if st.f_flag & ST_NOATIME_BIT != 0 {
+                    keep |= libc::MS_NOATIME;
+                    has_noatime = true;
+                }
+                if st.f_flag & ST_NODIRATIME_BIT != 0 {
+                    keep |= libc::MS_NODIRATIME;
+                }
+                if st.f_flag & ST_RELATIME_BIT != 0 {
+                    keep |= libc::MS_RELATIME;
+                    has_relatime = true;
+                }
+                if st.f_flag & ST_NOSYMFOLLOW_BIT != 0 {
+                    keep |= MS_NOSYMFOLLOW_BIT;
+                }
             }
         }
+
+        let owned_mi;
+        let mi = match mountinfo_cache {
+            Some(s) => s,
+            None => {
+                owned_mi = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                &owned_mi
+            }
+        };
+        if let Ok(target_s) = target.to_str() {
+            let p = Path::new(target_s);
+            let p_canon = p.canonicalize().ok();
+            if let Some(opts) = parse_mountinfo_options_for_target(mi, p, p_canon.as_deref()) {
+                if read_only || opts.ro {
+                    keep |= libc::MS_RDONLY;
+                }
+                if opts.nosuid {
+                    keep |= libc::MS_NOSUID;
+                }
+                if opts.nodev {
+                    keep |= libc::MS_NODEV;
+                }
+                if opts.noexec {
+                    keep |= libc::MS_NOEXEC;
+                }
+                if opts.synchronous {
+                    keep |= libc::MS_SYNCHRONOUS;
+                }
+                if opts.noatime {
+                    keep |= libc::MS_NOATIME;
+                    has_noatime = true;
+                }
+                if opts.nodiratime {
+                    keep |= libc::MS_NODIRATIME;
+                }
+                if opts.relatime && !has_noatime {
+                    keep |= libc::MS_RELATIME;
+                    has_relatime = true;
+                }
+                if opts.strictatime {
+                    has_strictatime = true;
+                }
+                if opts.nosymfollow {
+                    keep |= MS_NOSYMFOLLOW_BIT;
+                }
+            }
+        }
+        if has_strictatime && !has_noatime && !has_relatime {
+            keep |= libc::MS_STRICTATIME;
+        }
+
         let ro_bit = if read_only { libc::MS_RDONLY } else { 0 };
         let flags = libc::MS_BIND | libc::MS_REMOUNT | ro_bit | keep | extra_flags;
-        // SAFETY: valid `target` CString.
-        let r = unsafe {
-            libc::mount(
-                std::ptr::null(),
-                target.as_ptr(),
-                std::ptr::null(),
-                flags,
-                std::ptr::null(),
-            )
+        let try_mount = |fl: libc::c_ulong| -> io::Result<()> {
+            // SAFETY: valid `target` CString.
+            let r = unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    fl,
+                    std::ptr::null(),
+                )
+            };
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
         };
-        if r != 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        match try_mount(flags) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                // Retry stripping optional flags not recognized by older kernels (`nosymfollow` < 5.10,
+                // or `strictatime` if combined unexpectedly) while keeping `MS_RDONLY` and locked atime bits.
+                let without_symfollow = flags & !MS_NOSYMFOLLOW_BIT;
+                if without_symfollow != flags
+                    && let Ok(()) = try_mount(without_symfollow)
+                {
+                    return Ok(());
+                }
+                let without_opt = without_symfollow & !libc::MS_STRICTATIME;
+                if without_opt != without_symfollow {
+                    try_mount(without_opt)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -5462,7 +5705,7 @@ mod linux {
         let targets = parse_mountinfo_targets(&mountinfo, root_path, root_canon.as_deref());
         for mp in targets {
             let c = cstr_path(&mp)?;
-            remount_bind_one(&c, read_only, extra_flags)?;
+            remount_bind_one(&c, read_only, extra_flags, Some(&mountinfo))?;
         }
         Ok(())
     }
@@ -6038,5 +6281,86 @@ mod tests {
             !view.path().join(".wh.removed.txt").exists(),
             "whiteout marker .wh.removed.txt must NEVER be exposed in root_view"
         );
+    }
+
+    #[test]
+    fn parse_mountinfo_options_preserves_atime_sync_and_nosymfollow() {
+        let mountinfo = "\
+22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+29 22 0:26 / /home rw,nosuid,nodev,noatime,nodiratime - ext4 /dev/sdb1 rw
+30 29 0:27 / /home/alice/mnt\\040bind ro,nosuid,nodev,noexec,strictatime,sync,nosymfollow - ext4 /dev/sdc1 rw
+";
+        // Nested host subdir under `/home` inherits `/home`'s locked atime/nosuid/nodev flags (H-P2-1).
+        let sub_opts = parse_mountinfo_options_for_target(
+            mountinfo,
+            std::path::Path::new("/home/alice/project"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sub_opts,
+            MountOptFlags {
+                nosuid: true,
+                nodev: true,
+                noatime: true,
+                nodiratime: true,
+                ..MountOptFlags::default()
+            }
+        );
+
+        // Escaped exact bind target parses `ro`, `noexec`, `strictatime`, `sync`, `nosymfollow`.
+        let bind_opts = parse_mountinfo_options_for_target(
+            mountinfo,
+            std::path::Path::new("/home/alice/mnt bind/sub"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bind_opts,
+            MountOptFlags {
+                ro: true,
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                strictatime: true,
+                synchronous: true,
+                nosymfollow: true,
+                ..MountOptFlags::default()
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unshare_flags_defer_newpid_and_ssh_proxy_wakes_with_0000_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // C-P2-1: initial namespace setup flags MUST omit CLONE_NEWPID so parallel unpack workers
+        // cannot terminate PID 1 of the container PID namespace before `pid1 = fork()`.
+        for (userns, net_none) in [(false, false), (false, true), (true, false), (true, true)] {
+            let flags = super::linux::container_setup_unshare_flags(userns, net_none);
+            assert_eq!(flags & libc::CLONE_NEWPID, 0);
+            assert_ne!(flags & libc::CLONE_NEWNS, 0);
+        }
+
+        // M-P2-1: SshProxyGuard wakes & joins via self-pipe + poll even if socket becomes 0000 (chowned in subuid).
+        let dir = ScratchDir::new("ssh-pipe-wake");
+        let upstream = dir.0.join("upstream.sock");
+        let _up_listener = std::os::unix::net::UnixListener::bind(&upstream).unwrap();
+        let sock_dir = dir.0.join("priv");
+        let listen_sock = sock_dir.join("a.sock");
+        let (shut_w, jh) =
+            super::linux::spawn_filtered_ssh_listener(upstream, listen_sock.clone()).unwrap();
+        fs::set_permissions(&listen_sock, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let guard = super::linux::SshProxyGuard {
+            wakeup_writes: vec![shut_w],
+            threads: vec![jh],
+            sockets: vec![(listen_sock.clone(), sock_dir.clone())],
+        };
+        // Explicit drop must return promptly without connecting to `0000` socket.
+        drop(guard);
+        assert!(!listen_sock.exists());
+        assert!(!sock_dir.exists());
     }
 }

@@ -3254,6 +3254,7 @@ impl RegistryClient {
         media_type: &str,
         manifest_bytes: &[u8],
     ) -> Result<(), Error> {
+        let expected_digest = Digest::of(manifest_bytes);
         let manifest_url = format!("{base}/v2/{}/manifests/{manifest_ref}", target.repository);
         let mut put_resp = self.authed_call(target, "pull,push", base, |auth| {
             self.send_body_following(
@@ -3279,7 +3280,20 @@ impl RegistryClient {
                 "PUT {manifest_url} failed with HTTP {status}: {err_body}"
             ))));
         }
+        let header_digest = put_resp
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|s| Digest::parse(s).ok());
         drain_body(put_resp);
+        if let Some(got_digest) = header_digest
+            && got_digest != expected_digest
+        {
+            return Err(Error::Mismatch(format!(
+                "PUT {manifest_url} returned Docker-Content-Digest {got_digest}, expected {expected_digest}"
+            )));
+        }
         Ok(())
     }
 
