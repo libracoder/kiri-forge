@@ -90,11 +90,16 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --all-targets --features fault-inject --locked -- -D warnings
       - name: Unit and integration tests
-        run: cargo test --locked
+        run: |
+          umask 022
+          cargo test --profile fast --locked --no-fail-fast
       - name: Step-cache kill-point tests
-        run: cargo test --test step_cache --features fault-inject --locked
+        run: |
+          umask 022
+          cargo test --profile fast --test step_cache --features fault-inject --locked
       - name: Standalone Linux sandbox smoke test
         run: |
+          umask 022
           dir=$(mktemp -d)
           state="$dir/state"
           ctx="$dir/ctx"
@@ -107,13 +112,13 @@ jobs:
           COPY msg.txt /msg.txt
           CMD ["cat", "/msg.txt"]
           EOF
-          KIRI_FORGE_STATE="$state" target/debug/kfg build --standalone -t ci-smoke:1 "$ctx"
+          KIRI_FORGE_STATE="$state" target/fast/kfg build --standalone -t ci-smoke:1 "$ctx"
           echo "v2" > "$ctx/msg.txt"
-          KIRI_FORGE_STATE="$state" target/debug/kfg build --standalone -t ci-smoke:2 -o "type=local,dest=$out" "$ctx"
+          KIRI_FORGE_STATE="$state" target/fast/kfg build --standalone -t ci-smoke:2 -o "type=local,dest=$out" "$ctx"
           grep -qx "v2" "$out/msg.txt"
           test -s "$out/apk-ver"
-          KIRI_FORGE_STATE="$state" target/debug/kfg images | grep -q "ci-smoke:2"
-          KIRI_FORGE_STATE="$state" target/debug/kfg prune -a -f
+          KIRI_FORGE_STATE="$state" target/fast/kfg images | grep -q "ci-smoke:2"
+          KIRI_FORGE_STATE="$state" target/fast/kfg prune -a -f
           rm -rf "$dir"
 
   mac:
@@ -135,4 +140,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit and integration tests
-        run: cargo test --locked
+        run: |
+          umask 022
+          cargo test --profile fast --locked --no-fail-fast

@@ -689,9 +689,9 @@ impl Root {
             Ok(raw
                 .split(|&b| b == 0)
                 .filter(|n| {
-                    !n.is_empty()
-                        && !n.starts_with(b"com.apple.")
-                        && !(switched && n.starts_with(b"trusted."))
+                    !(n.is_empty()
+                        || n.starts_with(b"com.apple.")
+                        || (switched && n.starts_with(b"trusted.")))
                 })
                 .map(<[u8]>::to_vec)
                 .collect())

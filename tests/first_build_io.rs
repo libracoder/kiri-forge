@@ -116,7 +116,7 @@ fn a_first_build_makes_few_calls_per_file_and_many_at_once() {
     let (slow, n, took, st) = first_build(dir.path(), &ctx, "slow", delay);
     eprintln!("slow: {took:?}, {n:?}\n{st}");
     assert!(n.max_in_flight >= 16, "at most {} calls in flight: {n:?}", n.max_in_flight);
-    let serial = delay * u32::try_from(n.total()).unwrap();
+    let serial = n.slept.max(delay * u32::try_from(n.total()).unwrap());
     let waited = took.saturating_sub(fast_took);
     assert!(waited < serial / 5, "{took:?} ({fast_took:?} without the delay) for {} calls of {delay:?} ({serial:?} one after another)", n.total());
 
@@ -171,7 +171,8 @@ fn a_layer_of_files_not_kept_reads_them_ahead_many_at_once() {
     assert_eq!(stats.read, N as u64);
     assert!(n.total() <= 4 * N as u64, "{} calls for {N} files: {n:?}", n.total());
     assert!(n.max_in_flight >= 16, "{n:?}");
-    assert!(took < delay * u32::try_from(n.total()).unwrap() / 6, "{took:?}: {n:?}");
+    let serial = n.slept.max(delay * u32::try_from(n.total()).unwrap());
+    assert!(took < serial / 6, "{took:?} ({serial:?} one after another): {n:?}");
     let bytes = store.layer_bytes(&made.id);
 
     // One file at a time (too few to read ahead) gives the same bytes.

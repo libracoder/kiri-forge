@@ -154,9 +154,14 @@ fn a_child_lives_only_for_its_build() {
 /// The stand-in engine: plans in a child, and dies (abort, no clean-up)
 /// while the child waits for an image answer, after printing its pid.
 fn engine_that_dies() -> ! {
-    struct Dies;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    struct Dies(Arc<AtomicBool>);
     impl ImageSource for Dies {
         fn resolve(&self, _: &str, _: &ports::Platform) -> Result<ResolvedImage, Error> {
+            while !self.0.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             std::process::abort()
         }
         fn fetch_config(&self, _: &ResolvedImage) -> Result<Vec<u8>, Error> {
@@ -167,8 +172,10 @@ fn engine_that_dies() -> ! {
         }
     }
     let p = planner();
+    let ready = Arc::new(AtomicBool::new(false));
     {
         let p = Arc::clone(&p);
+        let ready = Arc::clone(&ready);
         std::thread::spawn(move || loop {
             let pid = p.last_child();
             if pid != 0 {
@@ -181,12 +188,14 @@ fn engine_that_dies() -> ! {
                 }
                 let holder = std::process::Command::new("sleep").arg("30").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().map_or(0, |c| c.id());
                 println!("{pid} {holder}");
+                let _ = std::io::stdout().flush();
+                ready.store(true, SeqCst);
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
         });
     }
-    let _ = p.check(b"FROM base:1\n", &opts(), &Dies);
+    let _ = p.check(b"FROM base:1\n", &opts(), &Dies(ready));
     std::process::exit(9)
 }
 

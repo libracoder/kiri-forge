@@ -12,7 +12,7 @@
 //! relaxed atomic load.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A kind of call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,7 @@ static COUNTS: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
 static IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 static MAX_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 static DELAY_NS: AtomicU64 = AtomicU64::new(0);
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// What the probe counted since [`start`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub struct Counts {
     pub link: u64,
     /// The most calls that were in flight at once.
     pub max_in_flight: u64,
+    /// Sum of the time each thread spent in the probe's sleep.
+    pub slept: Duration,
 }
 
 impl Counts {
@@ -69,6 +72,7 @@ pub fn start(delay: Duration) {
     }
     IN_FLIGHT.store(0, Ordering::Relaxed);
     MAX_IN_FLIGHT.store(0, Ordering::Relaxed);
+    SLEPT_NS.store(0, Ordering::Relaxed);
     DELAY_NS.store(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
     ON.store(true, Ordering::SeqCst);
 }
@@ -87,6 +91,7 @@ pub fn take() -> Counts {
         xattr: n(Op::Xattr),
         link: n(Op::Link),
         max_in_flight: u64::try_from(MAX_IN_FLIGHT.load(Ordering::Relaxed)).unwrap_or(0),
+        slept: Duration::from_nanos(SLEPT_NS.load(Ordering::Relaxed)),
     }
 }
 
@@ -118,7 +123,10 @@ pub fn call(op: Op) -> InFlight {
     MAX_IN_FLIGHT.fetch_max(now, Ordering::Relaxed);
     let d = DELAY_NS.load(Ordering::Relaxed);
     if d > 0 {
+        let t = Instant::now();
         std::thread::sleep(Duration::from_nanos(d));
+        let dt = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        SLEPT_NS.fetch_add(dt, Ordering::Relaxed);
     }
     InFlight(true)
 }

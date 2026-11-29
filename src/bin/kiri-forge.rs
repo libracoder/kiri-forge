@@ -1528,6 +1528,7 @@ fn run_standalone_build(
         daemon_client.clone(),
         host.clone(),
     )
+    .with_macos_engine_fallback(true)
     .with_shm_size(cli.shm_size)
     .with_ssh_sockets(ssh_sockets)
     .with_mounts_cache(state_paths.mounts_cache.clone());

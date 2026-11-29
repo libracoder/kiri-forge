@@ -94,3 +94,8 @@ strip = "debuginfo"
 
 [profile.dev]
 panic = "abort"
+
+[profile.fast]
+inherits = "dev"
+opt-level = 2
+debug = false

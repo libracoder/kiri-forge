@@ -1933,7 +1933,7 @@ fn set_meta(i: &mut Inode, hdr: &tarfmt::Header, mtime: i128, atime: i128) {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::super::{self as copy, CopyAction, MkfileAction};
+    use crate::copy::{self, CopyAction, MkfileAction};
     use super::*;
 
     struct Temp(PathBuf);

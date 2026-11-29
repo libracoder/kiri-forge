@@ -760,18 +760,31 @@ fn cli_talks_to_kiri_daemon_and_falls_back_to_dockerd_load_on_404() {
     let listener = UnixListener::bind(&docker_sock).unwrap();
     let srv_docker = std::thread::spawn(move || -> Vec<u8> {
         // 1st connection: `POST /kiri/build` -> 404 Not Found.
+        // Drain the request body before closing so Linux af_unix does not turn
+        // unread request bytes into ECONNRESET on the client's 404 read.
         {
             let (mut s, _) = listener.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
             loop {
                 let mut h = String::new();
                 r.read_line(&mut h).unwrap();
                 if h == "\r\n" || h.is_empty() {
                     break;
                 }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if len > 0 {
+                let mut req_body = vec![0u8; len];
+                let _ = r.read_exact(&mut req_body);
             }
             s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 29\r\n\r\n{\"message\":\"page not found\"}\n")
                 .unwrap();
+            let _ = s.flush();
         }
         // 2nd connection: `POST /images/load?quiet=1` -> capture loaded image tar!
         let (mut s, _) = listener.accept().unwrap();

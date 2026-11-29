@@ -2859,6 +2859,7 @@ pub struct StandaloneStepRunner {
     shm_size: i64,
     ssh_sockets: BTreeMap<String, PathBuf>,
     mounts_cache: Option<PathBuf>,
+    macos_engine_fallback: bool,
     step_n: AtomicU64,
 }
 
@@ -2877,8 +2878,14 @@ impl StandaloneStepRunner {
             shm_size: 0,
             ssh_sockets: BTreeMap::new(),
             mounts_cache: None,
+            macos_engine_fallback: false,
             step_n: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_macos_engine_fallback(mut self, enabled: bool) -> Self {
+        self.macos_engine_fallback = enabled;
+        self
     }
 
     pub fn with_shm_size(mut self, shm_size: i64) -> Self {
@@ -2940,7 +2947,9 @@ impl StepRunner for StandaloneStepRunner {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self.ssh_sockets;
-            if let Some(sock) = discover_engine_socket_or_wake() {
+            if self.macos_engine_fallback
+                && let Some(sock) = discover_engine_socket_or_wake()
+            {
                 let daemon = UnixHttpClient::new(sock, self.work.clone());
                 if daemon.ping() {
                     return daemon.run_step_container(
@@ -2956,7 +2965,7 @@ impl StepRunner for StandaloneStepRunner {
                 }
             }
             Err(Error::Refused(
-                "running Linux RUN steps on macOS requires a running container engine (Docker Desktop, OrbStack, Colima, or Kiri)"
+                "running RUN steps without a Kiri or Docker engine requires Linux namespaces"
                     .into(),
             ))
         }
@@ -3210,6 +3219,11 @@ pub fn discover_engine_socket_or_wake() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
+        if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty())
+        {
+            return None;
+        }
         wake_installed_kiri_macos()
     }
     #[cfg(not(target_os = "macos"))]
@@ -3324,19 +3338,33 @@ impl UnixHttpClient {
                 }
             }
         };
-        if chunked {
-            while let Some(c) = read_chunk(&mut r)? {
-                pending.extend_from_slice(&c);
-                drain_lines(&mut pending);
-            }
+        let body_res = if chunked {
+            (|| -> io::Result<()> {
+                while let Some(c) = read_chunk(&mut r)? {
+                    pending.extend_from_slice(&c);
+                    drain_lines(&mut pending);
+                }
+                Ok(())
+            })()
         } else if let Some(len) = headers
             .get("content-length")
             .and_then(|v| v.parse::<usize>().ok())
         {
             pending.resize(len, 0);
-            r.read_exact(&mut pending)?;
+            r.read_exact(&mut pending)
         } else if status != 204 {
-            r.read_to_end(&mut pending)?;
+            r.read_to_end(&mut pending).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = body_res
+            && (!(400..600).contains(&status)
+                || !matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+                ))
+        {
+            return Err(e);
         }
         pending.push(b'\n');
         drain_lines(&mut pending);
