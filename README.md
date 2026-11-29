@@ -128,6 +128,23 @@ cargo build --release
 sudo install -m 0755 target/release/kfg target/release/kiri-forge /usr/local/bin/
 ```
 
+### Remove it
+
+Forge is a file, a link and a folder, so removing it is deleting those. There
+is no uninstall command.
+
+```sh
+kfg du                                            # optional: see what the store holds first
+sudo rm -f /usr/local/bin/kfg /usr/local/bin/kiri-forge
+rm -rf ~/.local/share/kiri-forge                  # your store: images and build cache
+sudo rm -rf /var/lib/kiri-forge                   # root's store, if you built with sudo
+```
+
+If you set `KIRI_FORGE_STATE` or `XDG_DATA_HOME`, the store is there instead.
+On Ubuntu, also remove the profile if you added it:
+`sudo rm /etc/apparmor.d/kiri-forge && sudo systemctl reload apparmor`. Images
+you loaded into Docker or pushed to a registry are not touched.
+
 ### Where it runs
 
 | System | What works |
