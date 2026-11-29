@@ -22,10 +22,19 @@ use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 
-use kiri_forge::ports::{Digest, LayerStore as _, Platform};
-use kiri_forge::registry::{RegistryClient, RegistryConfig};
+use kiri_forge::build::{self, Event, Outcome, Ports};
+use kiri_forge::cache::StepCache;
+use kiri_forge::cache_export::{
+    CACHE_CONFIG_MEDIA_TYPE, INLINE_CACHE_ANNOTATION, LazyCacheStore, OCI_INDEX, OCI_MANIFEST,
+    RegistryCacheBackend, import_cache_metadata_from_registry,
+};
+use kiri_forge::ports::{
+    Digest, Error, LayerStore as _, Platform, StepOutcome, StepRequest, StepRunner, Stream,
+};
+use kiri_forge::registry::{RegistryClient, RegistryConfig, RegistrySource};
 use kiri_forge::rpc::b64;
-use kiri_forge::standalone::LocalStore;
+use kiri_forge::standalone::{LocalStore, StandaloneImageSource};
+use kiri_forge::store_gc::ensure_state_paths;
 use support::TempDir;
 
 fn bin() -> &'static str {
@@ -132,6 +141,7 @@ struct RegistryState {
     /// Counters for assertions
     token_requests: Vec<String>,
     head_blob_hits: usize,
+    blob_gets: Vec<(String, String)>,
     uploaded_blob_digests: Vec<String>,
     pushed_manifests: Vec<(String, String, String)>,
 }
@@ -585,7 +595,7 @@ fn handle_registry_conn(
             }
         }
         ("GET", "blobs") => {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
             let Some(b) = st
                 .blobs
                 .get(&(repo.to_owned(), op_tail.to_owned()))
@@ -600,6 +610,7 @@ fn handle_registry_conn(
                     false,
                 );
             };
+            st.blob_gets.push((repo.to_owned(), op_tail.to_owned()));
             drop(st);
             write_http_reply(
                 &mut stream,
@@ -694,31 +705,53 @@ fn handle_registry_conn(
                 }
             };
             let mut st = state.lock().unwrap();
-            let cfg_dig = m_val["config"]["digest"].as_str().unwrap_or_default();
-            if !st
-                .blobs
-                .contains_key(&(repo.to_owned(), cfg_dig.to_owned()))
-            {
-                return write_http_reply(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    &[],
-                    b"CONFIG_BLOB_UNKNOWN",
-                    false,
-                );
-            }
-            for l in m_val["layers"].as_array().into_iter().flatten() {
-                let l_dig = l["digest"].as_str().unwrap_or_default();
-                if !st.blobs.contains_key(&(repo.to_owned(), l_dig.to_owned())) {
+            let is_index = ct.contains("index")
+                || ct.contains("manifest.list")
+                || m_val.get("manifests").is_some_and(Value::is_array);
+            if is_index {
+                for desc in m_val["manifests"].as_array().into_iter().flatten() {
+                    let child_dig = desc["digest"].as_str().unwrap_or_default();
+                    if !st
+                        .manifests
+                        .contains_key(&(repo.to_owned(), child_dig.to_owned()))
+                    {
+                        return write_http_reply(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &[],
+                            b"MANIFEST_UNKNOWN",
+                            false,
+                        );
+                    }
+                }
+            } else {
+                let cfg_dig = m_val["config"]["digest"].as_str().unwrap_or_default();
+                if !st
+                    .blobs
+                    .contains_key(&(repo.to_owned(), cfg_dig.to_owned()))
+                {
                     return write_http_reply(
                         &mut stream,
                         400,
                         "Bad Request",
                         &[],
-                        b"LAYER_BLOB_UNKNOWN",
+                        b"CONFIG_BLOB_UNKNOWN",
                         false,
                     );
+                }
+                for l in m_val["layers"].as_array().into_iter().flatten() {
+                    let l_dig = l["digest"].as_str().unwrap_or_default();
+                    if !st.blobs.contains_key(&(repo.to_owned(), l_dig.to_owned())) {
+                        return write_http_reply(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &[],
+                            b"LAYER_BLOB_UNKNOWN",
+                            false,
+                        );
+                    }
                 }
             }
             let m_dig = Digest::of(&body).to_string();
@@ -1039,11 +1072,21 @@ COPY app/server.sh ./server.sh
     );
 
     let downstream_local = dir.path().join("downstream-rootfs");
-    let xdg_cache = dir.path().join("xdg-cache");
-    let out4 = Command::new(bin())
-        .env_remove("KIRI_FORGE_STATE")
-        .env("XDG_CACHE_HOME", &xdg_cache)
-        .env("DOCKER_CONFIG", &inline_docker_cfg)
+    let xdg_data = dir.path().join("xdg-data");
+    // SAFETY: `geteuid` has no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut cmd4 = Command::new(bin());
+    cmd4.env_remove("KIRI_FORGE_STATE")
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("DOCKER_CONFIG", &inline_docker_cfg);
+    let expected_state = if is_root {
+        let s = dir.path().join("root-state");
+        cmd4.env("KIRI_FORGE_STATE", &s);
+        s
+    } else {
+        xdg_data.join("kiri-forge")
+    };
+    let out4 = cmd4
         .args([
             "build",
             "--standalone",
@@ -1067,10 +1110,8 @@ COPY app/server.sh ./server.sh
         b"from-remote-url-context\n"
     );
     assert!(
-        xdg_cache
-            .join("kiri-forge/store/registry-cache/blobs")
-            .is_dir(),
-        "XDG_CACHE_HOME/kiri-forge/store/registry-cache must be populated"
+        expected_state.join("store/registry-cache/blobs").is_dir(),
+        "state_root/store/registry-cache must be populated"
     );
 }
 
@@ -1286,4 +1327,452 @@ COPY --from=first /local/greeting.txt /combined/greeting.txt
             .manifests
             .contains_key(&("combined/out".into(), "latest".into()))
     );
+}
+
+#[test]
+fn e2e_multiplatform_push_with_inline_cache_and_images_index() {
+    let dir = TempDir::new("e2e-multiarch-push");
+    let registry = MockRegistry::start(None);
+    registry.seed_multiarch_base("base/runtime", "3.21");
+
+    let state = dir.path().join("state");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("payload.txt"), b"multi-arch-app\n").unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        format!(
+            "\
+FROM {reg}/base/runtime:3.21
+ARG TARGETARCH
+WORKDIR /srv
+COPY payload.txt /srv/payload.txt
+ENV BUILT_ARCH=${{TARGETARCH}}
+",
+            reg = registry.addr
+        ),
+    )
+    .unwrap();
+
+    let target_ref = format!("{}/org/app:multi", registry.addr);
+    let iid_file = dir.path().join("multi.iid");
+    let out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--platform",
+            "linux/amd64,linux/arm64",
+            "-t",
+            &target_ref,
+            "--cache-to",
+            "type=inline",
+            "--push",
+            "--iidfile",
+            iid_file.to_str().unwrap(),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "multi-platform push failed:\n{stderr}");
+
+    let idx_iid = fs::read_to_string(&iid_file).unwrap().trim().to_owned();
+    assert!(idx_iid.starts_with("sha256:"));
+    let pushed_prefix = format!("pushed {target_ref} (");
+    let pushed_digest = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix(&pushed_prefix)?.strip_suffix(')'))
+        .expect("stderr should report pushed multi-platform index digest")
+        .to_owned();
+
+    // Inspect the pushed OCI Image Index and both platform child manifests in MockRegistry.
+    let (idx_mt, idx_bytes, pushed_manifests, amd_cfg, arm_cfg, amd_ann, arm_ann) = {
+        let st = registry.state.lock().unwrap();
+        let (mt, bytes) = st
+            .manifests
+            .get(&("org/app".into(), "multi".into()))
+            .expect("multi-platform index must be pushed to :multi")
+            .clone();
+        assert_eq!(Digest::of(&bytes).as_str(), pushed_digest);
+        let idx_val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(idx_val["mediaType"], OCI_INDEX);
+        let entries = idx_val["manifests"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "expected 2 platform manifests: {idx_val}");
+
+        let find_plat = |arch: &str| {
+            entries
+                .iter()
+                .find(|m| m["platform"]["architecture"].as_str() == Some(arch))
+                .expect("platform entry missing")
+        };
+        let amd_desc = find_plat("amd64");
+        let arm_desc = find_plat("arm64");
+        assert_eq!(amd_desc["platform"]["os"], "linux");
+        assert_eq!(arm_desc["platform"]["os"], "linux");
+        assert_eq!(arm_desc["platform"]["architecture"], "arm64");
+
+        let read_child = |digest: &str| {
+            let (cm_mt, cm_bytes) = st
+                .manifests
+                .get(&("org/app".into(), digest.to_owned()))
+                .expect("child platform manifest must be PUT before index")
+                .clone();
+            assert_eq!(cm_mt, OCI_MANIFEST);
+            let cm: Value = serde_json::from_slice(&cm_bytes).unwrap();
+            let cfg_d = cm["config"]["digest"].as_str().unwrap().to_owned();
+            let cfg_b = st.blobs.get(&("org/app".into(), cfg_d)).unwrap().clone();
+            let cfg_v: Value = serde_json::from_slice(&cfg_b).unwrap();
+            let inline_ann = cm["annotations"][INLINE_CACHE_ANNOTATION]
+                .as_str()
+                .map(str::to_owned);
+            (cfg_v, inline_ann)
+        };
+
+        let (amd_cfg, amd_ann) = read_child(amd_desc["digest"].as_str().unwrap());
+        let (arm_cfg, arm_ann) = read_child(arm_desc["digest"].as_str().unwrap());
+        (
+            mt,
+            bytes,
+            st.pushed_manifests.clone(),
+            amd_cfg,
+            arm_cfg,
+            amd_ann,
+            arm_ann,
+        )
+    };
+
+    assert_eq!(idx_mt, OCI_INDEX);
+    assert!(!idx_bytes.is_empty());
+    assert_eq!(amd_cfg["architecture"], "amd64");
+    assert_eq!(arm_cfg["architecture"], "arm64");
+    assert!(
+        amd_cfg["config"]["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "BUILT_ARCH=amd64")
+    );
+    assert!(
+        arm_cfg["config"]["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "BUILT_ARCH=arm64")
+    );
+    assert!(
+        amd_ann.is_some() && arm_ann.is_some(),
+        "both child manifests must carry inline cache annotations"
+    );
+    assert!(
+        pushed_manifests.len() >= 3,
+        "expected 2 platform manifests + 1 multi-arch index pushed, got {pushed_manifests:?}"
+    );
+
+    // `kiri-forge images --json` records the multi-platform OCI index too.
+    let imgs_out = Command::new(bin())
+        .args(["images", "--json", "--state", state.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(imgs_out.status.success());
+    let imgs: Vec<Value> = serde_json::from_slice(&imgs_out.stdout).unwrap();
+    assert!(
+        imgs.iter().any(|img| {
+            img["is_index"] == true
+                && img["platform"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("linux/amd64") && p.contains("linux/arm64"))
+        }),
+        "expected multi-arch index in `images --json`: {imgs:?}"
+    );
+
+    // Verify a completely clean machine imports inline cache straight from `:multi`!
+    let clean_state = dir.path().join("clean-inline-state");
+    let out_cached = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &clean_state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--platform",
+            &format!("linux/{}", host_arch()),
+            "--cache-from",
+            &format!("type=registry,ref={target_ref}"),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr_cached = String::from_utf8_lossy(&out_cached.stderr);
+    assert!(
+        out_cached.status.success(),
+        "inline cache import from multi-arch index failed:\n{stderr_cached}"
+    );
+    assert!(
+        stderr_cached.contains("CACHED"),
+        "expected inline cache from pushed multi-arch index to cache COPY step:\n{stderr_cached}"
+    );
+}
+
+#[test]
+fn e2e_registry_cache_max_wipe_state_and_lazy_cache_from_hit() {
+    let dir = TempDir::new("e2e-reg-cache-lazy");
+    let registry = MockRegistry::start(None);
+    registry.seed_multiarch_base("base/runtime", "3.21");
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("input.txt"), b"stage-artifact-v1\n").unwrap();
+    fs::write(ctx.join("unused.txt"), b"intermediate-max-layer\n").unwrap();
+    let dockerfile = format!(
+        "\
+FROM {reg}/base/runtime:3.21 AS builder
+WORKDIR /work
+COPY input.txt /work/input.txt
+COPY unused.txt /work/unused.txt
+
+FROM scratch
+COPY --from=builder /work/input.txt /out/input.txt
+",
+        reg = registry.addr
+    );
+    fs::write(ctx.join("Dockerfile"), &dockerfile).unwrap();
+
+    let state = dir.path().join("forge-state");
+    let cache_ref = format!("{}/org/app:buildcache", registry.addr);
+    let image_ref = format!("{}/org/app:v1", registry.addr);
+    let iid1 = dir.path().join("1.iid");
+
+    // 1. Cold build exporting remote registry cache (`type=registry,ref=...,mode=max`).
+    let out1 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "-t",
+            &image_ref,
+            "--iidfile",
+            iid1.to_str().unwrap(),
+            "--cache-to",
+            &format!("type=registry,ref={cache_ref},mode=max"),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "cache-to type=registry failed:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let digest1 = fs::read_to_string(&iid1).unwrap().trim().to_owned();
+
+    // Confirm MockRegistry holds the BuildKit cache config manifest & compressed layer blobs.
+    {
+        let st = registry.state.lock().unwrap();
+        let (ct, cm_bytes) = st
+            .manifests
+            .get(&("org/app".into(), "buildcache".into()))
+            .expect("cache manifest must be pushed to :buildcache");
+        assert_eq!(ct, OCI_MANIFEST);
+        let cm: Value = serde_json::from_slice(cm_bytes).unwrap();
+        assert_eq!(cm["config"]["mediaType"], CACHE_CONFIG_MEDIA_TYPE);
+        assert!(
+            cm["layers"].as_array().is_some_and(|l| l.len() >= 2),
+            "expected mode=max cache manifest to upload layer blobs: {cm}"
+        );
+    }
+
+    // 2. Completely wipe `KIRI_FORGE_STATE` and rebuild via CLI with `--cache-from type=registry`.
+    fs::remove_dir_all(&state).unwrap();
+    let iid2 = dir.path().join("2.iid");
+    let out_tar = dir.path().join("rebuilt.tar");
+    let out2 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "-t",
+            &image_ref,
+            "--iidfile",
+            iid2.to_str().unwrap(),
+            "--cache-from",
+            &format!("type=registry,ref={cache_ref}"),
+            "-o",
+            &format!("type=tar,dest={}", out_tar.display()),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        out2.status.success(),
+        "cache-from type=registry rebuild failed:\n{stderr2}"
+    );
+    let digest2 = fs::read_to_string(&iid2).unwrap().trim().to_owned();
+    assert_eq!(
+        digest1, digest2,
+        "cached rebuild must produce exact same image ID"
+    );
+    assert!(
+        stderr2.contains("CACHED"),
+        "expected 100% cache hit in stderr:\n{stderr2}"
+    );
+    assert!(
+        !stderr2.lines().any(|l| l.contains("DONE ")
+            && (l.contains("COPY input.txt")
+                || l.contains("COPY unused.txt")
+                || l.contains("COPY --from=builder"))),
+        "cached build must NOT re-execute COPY steps:\n{stderr2}"
+    );
+
+    // Verify exported image tar actually has `/out/input.txt` from lazily pulled cache layer!
+    let mut exported_file = None;
+    for e in tar::Archive::new(fs::File::open(&out_tar).unwrap())
+        .entries()
+        .unwrap()
+    {
+        let mut e = e.unwrap();
+        let name = e.path().unwrap().to_string_lossy().into_owned();
+        if name.ends_with(".tar") && !name.ends_with("manifest.json") {
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            let files = unpack_tar_files(&buf);
+            if let Some(v) = files.get("out/input.txt") {
+                exported_file = Some(v.clone());
+            }
+        }
+    }
+    assert_eq!(exported_file.as_deref(), Some(&b"stage-artifact-v1\n"[..]));
+
+    // 3. Prove `import_cache_metadata_from_registry` + `LazyCacheStore` fetches ONLY config upfront
+    //    and downloads matched cached layers lazily (plus works with ForbidRunRunner)!
+    #[derive(Debug)]
+    struct ForbidRunner(Arc<AtomicUsize>);
+    impl StepRunner for ForbidRunner {
+        fn run(
+            &self,
+            _step: StepRequest,
+            _output: &mut dyn FnMut(Stream, &[u8]),
+        ) -> Result<StepOutcome, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Refused("ForbidRunner must not execute RUN".into()))
+        }
+    }
+
+    let state3 = dir.path().join("lazy-proof-state");
+    let paths3 = ensure_state_paths(Some(&state3)).unwrap();
+    let store3 = Arc::new(LocalStore::open(&paths3.store).unwrap());
+    let cache3 = StepCache::open(&paths3.steps).unwrap();
+    let client = RegistryClient::new(RegistryConfig::default());
+    let backend: Arc<dyn RegistryCacheBackend> = Arc::new(client.clone());
+
+    registry.state.lock().unwrap().blob_gets.clear();
+    let mut pending = HashMap::new();
+    let stats = import_cache_metadata_from_registry(
+        &cache_ref,
+        backend,
+        &store3,
+        &cache3,
+        &mut pending,
+    )
+    .unwrap();
+    assert!(stats.imported_records >= 3);
+    assert!(!pending.is_empty());
+
+    // Metadata import MUST only fetch the cache config blob, zero layer blobs upfront!
+    let gets_after_meta = registry.state.lock().unwrap().blob_gets.clone();
+    assert_eq!(
+        gets_after_meta.len(),
+        1,
+        "import_cache_metadata_from_registry must fetch ONLY cache config blob upfront, got {gets_after_meta:?}"
+    );
+    assert_eq!(
+        store3.layers_list().len(),
+        0,
+        "no layer tars should exist in LocalStore before LazyCacheStore::find_layer"
+    );
+
+    let lazy_store = LazyCacheStore::new(Arc::clone(&store3), pending);
+    let images3 = StandaloneImageSource::with_registry(
+        None,
+        None,
+        RegistrySource::new(client, Some(Arc::clone(&store3))),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runner3 = ForbidRunner(Arc::clone(&calls));
+    let mut opts3 = build::Options::for_engine(Platform {
+        os: "linux".into(),
+        architecture: host_arch().into(),
+        variant: if host_arch() == "arm64" {
+            "v8".into()
+        } else {
+            String::new()
+        },
+    });
+    opts3.work = dir.path().join("lazy-drv-work");
+    let outcome3 = build::build(
+        dockerfile.as_bytes(),
+        &ctx,
+        &opts3,
+        Ports {
+            runner: &runner3,
+            store: &lazy_store,
+            images: &images3,
+            cache: &cache3,
+        },
+        &mut |_: Event<'_>| {},
+    )
+    .unwrap();
+    let Outcome::Built(built3) = outcome3 else {
+        panic!("expected Built");
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(built3.steps.iter().all(|s| s.cached));
+    assert!(
+        !store3.layers_list().is_empty(),
+        "matched cache layers must be lazily pulled into LocalStore on hit"
+    );
+
+    // 4. Verify `du --json` and `prune --all --force --json` account for and clean all
+    //    standalone directories (`compressed`, `registry_cache`, `unpacked*`, `steps`, `mounts_cache`).
+    fs::create_dir_all(state.join("mounts-cache/.locks")).unwrap();
+    fs::write(state.join("mounts-cache/.locks/npm.lock"), b"").unwrap();
+    fs::create_dir_all(state.join("mounts-cache/npm")).unwrap();
+    fs::write(state.join("mounts-cache/npm/pkg.tgz"), vec![b'P'; 16 * 1024]).unwrap();
+
+    let du_out = Command::new(bin())
+        .args(["du", "--json", "--state", state.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(du_out.status.success());
+    let du_val: Value = serde_json::from_slice(&du_out.stdout).unwrap();
+    assert_eq!(
+        du_val["mounts_cache"]["entries"], 1,
+        "dot-prefixed .locks dir must not count as mount entry: {du_val}"
+    );
+    assert!(du_val["compressed"]["files"].is_u64());
+    assert!(du_val["registry_cache"]["bytes"].as_u64().unwrap() > 0);
+    assert!(du_val["steps"]["bytes"].as_u64().unwrap() > 0);
+
+    let prune_out = Command::new(bin())
+        .args([
+            "prune",
+            "--all",
+            "--json",
+            "--state",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(prune_out.status.success());
+    let prune_val: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+    assert!(prune_val["removed_registry_cache"].as_u64().unwrap() > 0);
+    assert!(prune_val["removed_mounts"].as_u64().unwrap() > 0);
+    assert!(prune_val["removed_steps"].as_u64().unwrap() > 0);
 }

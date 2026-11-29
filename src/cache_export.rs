@@ -13,9 +13,11 @@
 //!   OCI registry client (`type=registry,ref=<ref>[,mode=min|max]`, `--push`, `-o type=registry`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
@@ -24,7 +26,11 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::cache::{CacheEntry, CacheKey, StepCache};
-use crate::ports::{Digest, Error, LayerStore};
+use crate::ports::{
+    CopyLayer, Digest, Error, FolderTime, ImageRecord, LayerId, LayerStore, NewLayer,
+    PreviousLayer, RootView, StepLayerMode, WritableFolder,
+};
+use crate::splice::{Bodies, Run};
 use crate::standalone::{LocalStore, write_atomic};
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -665,18 +671,12 @@ pub fn export_cache_to_registry(
     result
 }
 
-/// Imports build cache records and layer blobs from a remote registry backend.
-pub fn import_cache_from_registry(
+fn fetch_registry_cache_manifests(
     reference: &str,
     backend: &dyn RegistryCacheBackend,
-    store: &LocalStore,
-    cache: &StepCache,
-) -> Result<ImportStats, Error> {
+) -> Result<Option<Vec<Value>>, Error> {
     let Some(root_bytes) = backend.fetch_manifest(reference)? else {
-        return Ok(ImportStats {
-            missing_source: true,
-            ..ImportStats::default()
-        });
+        return Ok(None);
     };
     let root_val: Value = serde_json::from_slice(&root_bytes)
         .map_err(|e| Error::Refused(format!("registry cache manifest {reference}: {e}")))?;
@@ -686,7 +686,8 @@ pub fn import_cache_from_registry(
         Some(OCI_INDEX | DOCKER_LIST) => {
             for desc in root_val["manifests"].as_array().into_iter().flatten() {
                 let d = Digest::parse(desc["digest"].as_str().unwrap_or_default())?;
-                let sub_ref = format!("{reference}@{d}");
+                let base_ref = reference.split('@').next().unwrap_or(reference);
+                let sub_ref = format!("{base_ref}@{d}");
                 if let Some(bytes) = backend.fetch_manifest(&sub_ref)? {
                     if Digest::of(&bytes) != d {
                         return Err(Error::Mismatch(format!(
@@ -701,6 +702,22 @@ pub fn import_cache_from_registry(
         }
         _ => manifests.push(root_val),
     }
+    Ok(Some(manifests))
+}
+
+/// Imports build cache records and layer blobs eagerly from a remote registry backend.
+pub fn import_cache_from_registry(
+    reference: &str,
+    backend: &dyn RegistryCacheBackend,
+    store: &LocalStore,
+    cache: &StepCache,
+) -> Result<ImportStats, Error> {
+    let Some(manifests) = fetch_registry_cache_manifests(reference, backend)? else {
+        return Ok(ImportStats {
+            missing_source: true,
+            ..ImportStats::default()
+        });
+    };
 
     let mut stats = ImportStats::default();
     for manifest in &manifests {
@@ -737,6 +754,265 @@ pub fn import_cache_from_registry(
         )?;
     }
     Ok(stats)
+}
+
+/// A remote registry cache layer deferred until [`LazyCacheStore::find_layer`] hits it.
+#[derive(Clone)]
+pub struct PendingRemoteLayer {
+    pub reference: String,
+    pub digest: Digest,
+    pub media_type: String,
+    pub backend: Arc<dyn RegistryCacheBackend>,
+}
+
+impl fmt::Debug for PendingRemoteLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRemoteLayer")
+            .field("reference", &self.reference)
+            .field("digest", &self.digest)
+            .field("media_type", &self.media_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pulls ONLY the cache manifest(s) and config from `reference`, recording step
+/// cache entries in `cache` and queueing missing layer descriptors in `pending`
+/// so [`LazyCacheStore`] downloads only matched layers lazily on cache hit.
+pub fn import_cache_metadata_from_registry(
+    reference: &str,
+    backend: Arc<dyn RegistryCacheBackend>,
+    store: &LocalStore,
+    cache: &StepCache,
+    pending: &mut HashMap<Digest, PendingRemoteLayer>,
+) -> Result<ImportStats, Error> {
+    let Some(manifests) = fetch_registry_cache_manifests(reference, &*backend)? else {
+        return Ok(ImportStats {
+            missing_source: true,
+            ..ImportStats::default()
+        });
+    };
+
+    let mut stats = ImportStats::default();
+    for manifest in &manifests {
+        let Some(plan) = parse_manifest_cache_plan(manifest, &mut |d| {
+            let mut buf = Vec::new();
+            backend.fetch_blob(reference, d, &mut buf)?;
+            let got = Digest::of(&buf);
+            if &got != d {
+                return Err(Error::Mismatch(format!(
+                    "registry cache blob {d} hashed to {got}"
+                )));
+            }
+            Ok(buf)
+        })?
+        else {
+            continue;
+        };
+
+        for diff_id in &plan.needed_diff_ids {
+            if store.find_layer(diff_id)?.is_some() {
+                stats.skipped_existing_layers += 1;
+                continue;
+            }
+            let Some(desc) = plan.blob_by_diff_id.get(diff_id) else {
+                return Err(Error::NotFound(format!(
+                    "cache manifest missing blob descriptor for layer {diff_id}"
+                )));
+            };
+            pending
+                .entry(diff_id.clone())
+                .or_insert_with(|| PendingRemoteLayer {
+                    reference: reference.to_owned(),
+                    digest: desc.digest.clone(),
+                    media_type: desc.media_type.clone(),
+                    backend: Arc::clone(&backend),
+                });
+        }
+        stats.imported_records += cache.record_imported(&plan.records, store)?;
+    }
+    Ok(stats)
+}
+
+/// [`LayerStore`] wrapper around [`LocalStore`] that lazily downloads, verifies,
+/// and unpacks matched `--cache-from type=registry` layers only when a step
+/// cache hit actually asks for them via [`LayerStore::find_layer`].
+pub struct LazyCacheStore {
+    inner: Arc<LocalStore>,
+    remote: Mutex<HashMap<Digest, PendingRemoteLayer>>,
+    inflight: Mutex<HashMap<Digest, Arc<Mutex<()>>>>,
+}
+
+impl fmt::Debug for LazyCacheStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending = self
+            .remote
+            .lock()
+            .map_or(0, |m| m.len());
+        f.debug_struct("LazyCacheStore")
+            .field("inner", &self.inner)
+            .field("pending_layers", &pending)
+            .finish()
+    }
+}
+
+impl LazyCacheStore {
+    pub fn new(inner: Arc<LocalStore>, remote: HashMap<Digest, PendingRemoteLayer>) -> Self {
+        LazyCacheStore {
+            inner,
+            remote: Mutex::new(remote),
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl LayerStore for LazyCacheStore {
+    fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+        if let Some(found) = self.inner.find_layer(diff_id)? {
+            return Ok(Some(found));
+        }
+        let pending = self
+            .remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(diff_id)
+            .cloned();
+        let Some(remote_layer) = pending else {
+            return Ok(None);
+        };
+
+        let layer_lock = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(diff_id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = layer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = self.inner.find_layer(diff_id)? {
+            self.remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(diff_id);
+            return Ok(Some(found));
+        }
+
+        let tmp_dir = self.inner.root().join("tmp");
+        fs::create_dir_all(&tmp_dir)?;
+        let spool_path = tmp_dir.join(format!(
+            "lazy-cache-{}-{}.blob",
+            std::process::id(),
+            crate::private::random_hex(6)
+        ));
+        struct RemoveFileGuard(PathBuf);
+        impl Drop for RemoveFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _rm_guard = RemoveFileGuard(spool_path.clone());
+
+        let mut spool = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&spool_path)?;
+        {
+            let mut hw = HashingPassThrough {
+                out: &mut spool,
+                hasher: Sha256::new(),
+            };
+            remote_layer
+                .backend
+                .fetch_blob(&remote_layer.reference, &remote_layer.digest, &mut hw)?;
+            let got = Digest::from_hash(&hw.hasher.finalize());
+            if got != remote_layer.digest {
+                return Err(Error::Mismatch(format!(
+                    "registry cache blob {} hashed to {got}",
+                    remote_layer.digest
+                )));
+            }
+        }
+        spool.seek(SeekFrom::Start(0))?;
+        let imported = self.inner.import_layer(diff_id, &mut |out| {
+            decompress_layer_reader(&remote_layer.media_type, &mut spool, out)
+        })?;
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(diff_id);
+        Ok(Some(imported))
+    }
+
+    fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
+        self.inner.diff_id(layer)
+    }
+
+    fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
+        self.inner.read_layer(layer, out)
+    }
+
+    fn take_step_layer(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+    ) -> Result<NewLayer, Error> {
+        self.inner.take_step_layer(folder, lower)
+    }
+
+    fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: StepLayerMode,
+    ) -> Result<NewLayer, Error> {
+        self.inner.take_step_layer_mode(folder, lower, mode)
+    }
+
+    fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error> {
+        self.inner.take_copy_layer(copy)
+    }
+
+    fn take_copy_layer_from(
+        &self,
+        copy: CopyLayer,
+        previous: Option<PreviousLayer>,
+    ) -> Result<(NewLayer, Option<Bodies>), Error> {
+        self.inner.take_copy_layer_from(copy, previous)
+    }
+
+    fn take_copy_layer_patched(
+        &self,
+        copy: &CopyLayer,
+        previous: PreviousLayer,
+        runs: &[Run],
+    ) -> Result<(NewLayer, Option<Bodies>), Error> {
+        self.inner.take_copy_layer_patched(copy, previous, runs)
+    }
+
+    fn import_layer(
+        &self,
+        diff_id: &Digest,
+        fill: &mut dyn FnMut(&mut dyn Write) -> Result<(), Error>,
+    ) -> Result<LayerId, Error> {
+        self.inner.import_layer(diff_id, fill)
+    }
+
+    fn record_image(&self, image: ImageRecord) -> Result<Digest, Error> {
+        self.inner.record_image(image)
+    }
+
+    fn layer_file(&self, layer: &LayerId) -> Option<PathBuf> {
+        self.inner.layer_file(layer)
+    }
+
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[FolderTime]],
+        work: &Path,
+    ) -> Result<RootView, Error> {
+        self.inner.root_view(layers, times, work)
+    }
 }
 
 // ---- Shared manifest serialization & import core ----
@@ -843,14 +1119,16 @@ struct BlobDescriptor {
     media_type: String,
 }
 
-fn import_one_manifest(
+struct ParsedCacheManifestPlan {
+    blob_by_diff_id: HashMap<Digest, BlobDescriptor>,
+    records: Vec<(CacheKey, CacheEntry, Option<u64>)>,
+    needed_diff_ids: BTreeSet<Digest>,
+}
+
+fn parse_manifest_cache_plan(
     manifest: &Value,
     read_small_blob: &mut dyn FnMut(&Digest) -> Result<Vec<u8>, Error>,
-    stream_blob: &mut dyn FnMut(&Digest, &mut dyn Write) -> Result<(), Error>,
-    store: &LocalStore,
-    cache: &StepCache,
-    stats: &mut ImportStats,
-) -> Result<(), Error> {
+) -> Result<Option<ParsedCacheManifestPlan>, Error> {
     let cfg_digest = Digest::parse(manifest["config"]["digest"].as_str().unwrap_or_default())?;
     let cfg_bytes = read_small_blob(&cfg_digest)?;
     let cfg_val: Value = serde_json::from_slice(&cfg_bytes)
@@ -913,10 +1191,9 @@ fn import_one_manifest(
         records_arr = inline_val["records"].as_array().cloned().unwrap_or_default();
     } else {
         // Not a Forge cache manifest (no cache config or inline cache annotation).
-        return Ok(());
+        return Ok(None);
     }
 
-    // Collect all referenced `diff_id`s and import missing layers into `store`.
     let mut parsed_records: Vec<(CacheKey, CacheEntry, Option<u64>)> = Vec::new();
     let mut needed_diff_ids: BTreeSet<Digest> = blob_by_diff_id.keys().cloned().collect();
 
@@ -945,12 +1222,31 @@ fn import_one_manifest(
         parsed_records.push((key, CacheEntry { layer, config_change }, last_used));
     }
 
-    for diff_id in &needed_diff_ids {
+    Ok(Some(ParsedCacheManifestPlan {
+        blob_by_diff_id,
+        records: parsed_records,
+        needed_diff_ids,
+    }))
+}
+
+fn import_one_manifest(
+    manifest: &Value,
+    read_small_blob: &mut dyn FnMut(&Digest) -> Result<Vec<u8>, Error>,
+    stream_blob: &mut dyn FnMut(&Digest, &mut dyn Write) -> Result<(), Error>,
+    store: &LocalStore,
+    cache: &StepCache,
+    stats: &mut ImportStats,
+) -> Result<(), Error> {
+    let Some(plan) = parse_manifest_cache_plan(manifest, read_small_blob)? else {
+        return Ok(());
+    };
+
+    for diff_id in &plan.needed_diff_ids {
         if store.find_layer(diff_id)?.is_some() {
             stats.skipped_existing_layers += 1;
             continue;
         }
-        let Some(desc) = blob_by_diff_id.get(diff_id) else {
+        let Some(desc) = plan.blob_by_diff_id.get(diff_id) else {
             return Err(Error::NotFound(format!(
                 "cache manifest missing blob descriptor for layer {diff_id}"
             )));
@@ -958,16 +1254,20 @@ fn import_one_manifest(
         let mut raw_blob = Vec::new();
         stream_blob(&desc.digest, &mut raw_blob)?;
         store.import_layer(diff_id, &mut |out| {
-            decompress_layer(&desc.media_type, &raw_blob, out)
+            decompress_layer_reader(&desc.media_type, &raw_blob[..], out)
         })?;
         stats.imported_layers += 1;
     }
 
-    stats.imported_records += cache.record_imported(&parsed_records, store)?;
+    stats.imported_records += cache.record_imported(&plan.records, store)?;
     Ok(())
 }
 
-fn decompress_layer(media_type: &str, blob: &[u8], out: &mut dyn Write) -> Result<(), Error> {
+fn decompress_layer_reader(
+    media_type: &str,
+    mut blob: impl Read,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
         io::copy(&mut MultiGzDecoder::new(blob), out)?;
     } else if media_type.ends_with("+zstd") {
@@ -977,7 +1277,7 @@ fn decompress_layer(media_type: &str, blob: &[u8], out: &mut dyn Write) -> Resul
     } else if media_type.ends_with(".tar")
         || media_type == "application/vnd.docker.image.rootfs.diff.tar"
     {
-        out.write_all(blob)?;
+        io::copy(&mut blob, out)?;
     } else {
         return Err(Error::Unsupported(format!(
             "unsupported cache layer media type {media_type}"

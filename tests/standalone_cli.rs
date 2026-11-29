@@ -579,6 +579,113 @@ fn linux_overlay_upper_tar_extraction_preserves_whiteouts_opaque_hardlinks_and_s
     assert!(entries.contains(&("usr/bin/app-link".into(), tar::EntryType::Symlink)));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_take_step_layer_mode_ephemeral_and_pipelined_fast_path() {
+    use kiri_forge::ports::{LayerStore, Removals, StepLayerMode, WritableFolder};
+    use kiri_forge::standalone::LocalStore;
+
+    let dir = TempDir::new("linux-step-mode-fastpath");
+    let store_root = dir.path().join("store");
+    let real_d = {
+        let store = LocalStore::open(&store_root).unwrap();
+
+        // 1. Ephemeral staged upper -> O(1) rename into `unpacked/eph-*` without writing `.tar`.
+        let staged_eph = store_root.join("tmp/staged-eph");
+        let unpacked_root = store_root.join("unpacked");
+        fs::create_dir_all(staged_eph.join("opt/tool")).unwrap();
+        fs::write(staged_eph.join("opt/tool/bin"), b"ephemeral-binary\n").unwrap();
+        let out_eph = dir.path().join("out-eph");
+        fs::create_dir_all(&out_eph).unwrap();
+        fs::write(
+            out_eph.join(".staged_upper.json"),
+            json!({
+                "upper": staged_eph.to_string_lossy(),
+                "unpacked_root": unpacked_root.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let eph_nl = store
+            .take_step_layer_mode(
+                WritableFolder {
+                    path: out_eph,
+                    removals: Removals::Overlay,
+                },
+                &[],
+                StepLayerMode::Ephemeral,
+            )
+            .unwrap();
+        assert!(
+            store.layers_list().is_empty(),
+            "Ephemeral mode must NOT write layer tar to layers.index"
+        );
+        let synth_dig = store.diff_id(&eph_nl.id).unwrap();
+        assert!(store.find_layer(&synth_dig).unwrap().is_none());
+        let eph_dir = unpacked_root.join(format!("eph-{}", synth_dig.hex()));
+        assert_eq!(
+            fs::read(eph_dir.join("opt/tool/bin")).unwrap(),
+            b"ephemeral-binary\n"
+        );
+        // Lazy `read_layer` fallback works on demand if tree_view ever needs it.
+        let mut tar_out = Vec::new();
+        store.read_layer(&eph_nl.id, &mut tar_out).unwrap();
+        assert!(!tar_out.is_empty());
+
+        // 2. Pipelined staged upper -> immediate return + background tar commit + drop promotion.
+        let staged_pipe = store_root.join("tmp/staged-pipe");
+        fs::create_dir_all(staged_pipe.join("etc")).unwrap();
+        fs::write(staged_pipe.join("etc/piped.conf"), b"fast=1\n").unwrap();
+        let out_pipe = dir.path().join("out-pipe");
+        fs::create_dir_all(&out_pipe).unwrap();
+        fs::write(
+            out_pipe.join(".staged_upper.json"),
+            json!({
+                "upper": staged_pipe.to_string_lossy(),
+                "unpacked_root": unpacked_root.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pipe_nl = store
+            .take_step_layer_mode(
+                WritableFolder {
+                    path: out_pipe,
+                    removals: Removals::Overlay,
+                },
+                &[],
+                StepLayerMode::Pipelined,
+            )
+            .unwrap();
+        let d = store.diff_id(&pipe_nl.id).unwrap();
+        assert!(store.layers_list().contains(&d));
+        assert!(store_root.join("layers").join(format!("{}.tar", d.hex())).is_file());
+        (d, eph_dir)
+    };
+
+    let (real_d, eph_dir) = real_d;
+    assert!(
+        !eph_dir.exists(),
+        "Drop must remove Ephemeral unpacked directory"
+    );
+    assert!(
+        store_root
+            .join("unpacked")
+            .join(real_d.hex())
+            .join("etc/piped.conf")
+            .is_file(),
+        "Drop must promote completed Pipelined upperdir into unpacked/<hex>"
+    );
+    assert!(
+        store_root
+            .join("unpacked")
+            .join(format!("{}.done", real_d.hex()))
+            .is_file()
+    );
+}
+
 #[test]
 fn cli_talks_to_kiri_daemon_and_falls_back_to_dockerd_load_on_404() {
     let dir = TempDir::new("daemon-modes");

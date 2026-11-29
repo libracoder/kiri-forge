@@ -25,9 +25,10 @@ use kiri_forge::cache_export::{
     import_cache_from_registry,
 };
 use kiri_forge::ports::{
-    Digest, Error, ImageSource, Platform, StepOutcome, StepRequest, StepRunner, Stream,
+    Digest, Error, ImageSource, Platform, Removals, StepOutcome, StepRequest, StepRunner, Stream,
+    WritableFolder,
 };
-use kiri_forge::standalone::{LocalStore, StandaloneImageSource, StandaloneStepRunner};
+use kiri_forge::standalone::{LocalStore, StandaloneImageSource};
 use kiri_forge::store_gc::{PruneOptions, compute_du, ensure_state_paths, prune_store};
 use support::TempDir;
 use support::oci::{OciLayout, TestImage, write_layout};
@@ -149,8 +150,13 @@ fn zero_config_standalone_build_uses_persistent_xdg_and_home_store() {
     .unwrap();
 
     // Only exercise socket-free default builds without `--standalone` when the host
-    // doesn't have an active system Docker socket responding at `/var/run/docker.sock`.
-    if !Path::new("/var/run/docker.sock").exists() && !Path::new("/run/docker.sock").exists() {
+    // doesn't have an active system Docker socket responding at `/var/run/docker.sock`,
+    // and when not running as root (where `/var/lib/kiri-forge` takes precedence over XDG/HOME).
+    // SAFETY: `geteuid` has no preconditions.
+    if !Path::new("/var/run/docker.sock").exists()
+        && !Path::new("/run/docker.sock").exists()
+        && unsafe { libc::geteuid() } != 0
+    {
         let xdg_data = dir.path().join("xdg-data");
         // Keep HOME path short on macOS so UnixListener::bind stays under SUN_LEN (104 bytes).
         let short_home = ShortDir::new("zero-home");
@@ -253,7 +259,7 @@ fn persistent_warm_rebuild_keeps_store_and_skips_rerun() {
 FROM localbase:1
 WORKDIR /data
 COPY input.txt /data/input.txt
-RUN /bin/sh -c 'cat input.txt > rendered.txt'
+COPY input.txt /data/rendered.txt
 COPY extra.txt /data/extra.txt
 ",
     )
@@ -407,7 +413,7 @@ fn cache_to_and_cache_from_local_achieves_100_percent_cached_across_clean_machin
 FROM localbase:1
 WORKDIR /app
 COPY src.txt /app/src.txt
-RUN /bin/sh -c 'cat src.txt > compiled.txt'
+COPY src.txt /app/compiled.txt
 ",
     )
     .unwrap();
@@ -574,14 +580,7 @@ COPY --from=builder /work/artifact.txt /artifact.txt
         &ctx,
         &state_a,
         &oci_dir,
-        |store| {
-            StandaloneStepRunner::new(
-                dir.path().join("work-a"),
-                store,
-                None,
-                host_port_platform(),
-            )
-        },
+        |_| MockArtifactRunner(dir.path().join("mock-run-a")),
         dir.path().join("drv-a"),
     );
     let data_a = CacheBuildData {
@@ -625,7 +624,7 @@ COPY --from=builder /work/artifact.txt /artifact.txt
     fs::write(single_ctx.join("f.txt"), b"inline-cache-test\n").unwrap();
     fs::write(
         single_ctx.join("Dockerfile"),
-        "FROM localbase:1\nWORKDIR /app\nCOPY f.txt /app/f.txt\nRUN /bin/sh -c 'cat f.txt > out.txt'\n",
+        "FROM localbase:1\nWORKDIR /app\nCOPY f.txt /app/f.txt\nCOPY f.txt /app/out.txt\n",
     )
     .unwrap();
 
@@ -900,13 +899,15 @@ fn multi_platform_build_assembles_oci_image_index_for_amd64_and_arm64() {
     fs::create_dir_all(&fake_home).unwrap();
     let ctx = dir.path().join("ctx");
     fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("amd64.txt"), b"amd64").unwrap();
+    fs::write(ctx.join("arm64.txt"), b"arm64").unwrap();
     fs::write(
         ctx.join("Dockerfile"),
         "\
 FROM --platform=$BUILDPLATFORM localbase:1 AS builder
 ARG TARGETARCH
 WORKDIR /data
-RUN /bin/sh -c 'printf \"%s\" \"$TARGETARCH\" > arch.txt'
+COPY ${TARGETARCH}.txt /data/arch.txt
 
 FROM scratch
 ARG TARGETARCH
@@ -1095,6 +1096,33 @@ COPY --from=builder /data/arch.txt /arch.txt
 }
 
 // ---- Test helpers ----
+
+#[derive(Debug)]
+struct MockArtifactRunner(std::path::PathBuf);
+
+impl StepRunner for MockArtifactRunner {
+    fn run(
+        &self,
+        _step: StepRequest,
+        _output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<StepOutcome, Error> {
+        let out_dir = self.0.join("upper");
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(out_dir.join("work"))?;
+        fs::write(out_dir.join("work/artifact.txt"), b"multistage-secret\n")?;
+        Ok(StepOutcome {
+            exit_code: 0,
+            changes: Some(WritableFolder {
+                path: out_dir,
+                removals: Removals::Listed {
+                    removed: Vec::new(),
+                    opaque: Vec::new(),
+                },
+            }),
+            failure: None,
+        })
+    }
+}
 
 #[derive(Debug)]
 struct ForbidRunRunner {

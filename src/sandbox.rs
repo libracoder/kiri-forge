@@ -60,6 +60,15 @@ mod linux {
     const DEFAULT_SHM_BYTES: u64 = 64 << 20;
     const PREBUILT_TAR: &str = ".prebuilt.tar";
     const PREBUILT_DIFF_ID: &str = ".prebuilt.diff_id";
+    const STAGED_UPPER_META: &str = ".staged_upper.json";
+
+    /// Staged overlayfs `upperdir` handed back by `kiri-forge __run-step` for O(1)
+    /// `Ephemeral` / `Pipelined` / `Persistent` adoption inside `LocalStore`.
+    #[derive(Debug, Clone)]
+    pub struct StagedUpper {
+        pub upper_dir: PathBuf,
+        pub unpacked_root: PathBuf,
+    }
 
     /// Standard Docker/BuildKit bounding capability keep-list; all other caps
     /// (including `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`,
@@ -101,6 +110,8 @@ mod linux {
     struct LayerSpec {
         diff_id: String,
         tar_path: PathBuf,
+        unpacked_dir: Option<PathBuf>,
+        has_wh: bool,
     }
 
     #[derive(Debug)]
@@ -150,11 +161,22 @@ mod linux {
         },
     }
 
+    fn default_mounts_cache_dir(store_root: &Path) -> PathBuf {
+        if store_root.file_name() == Some(OsStr::new("store"))
+            && let Some(parent) = store_root.parent()
+        {
+            return parent.join("mounts-cache");
+        }
+        store_root.join("mounts-cache")
+    }
+
     #[derive(Debug)]
     struct SandboxSpec {
         store_root: PathBuf,
+        mounts_cache_dir: PathBuf,
         sandbox_dir: PathBuf,
         out_dir: PathBuf,
+        parent_pid: u32,
         root_layers: Vec<LayerSpec>,
         argv: Vec<String>,
         env: Vec<String>,
@@ -174,6 +196,8 @@ mod linux {
                 json!({
                     "diff_id": l.diff_id,
                     "tar_path": l.tar_path.to_string_lossy(),
+                    "unpacked_dir": l.unpacked_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "has_wh": l.has_wh,
                 })
             };
             let mounts: Vec<Value> = self
@@ -278,8 +302,10 @@ mod linux {
 
             json!({
                 "store_root": self.store_root.to_string_lossy(),
+                "mounts_cache_dir": self.mounts_cache_dir.to_string_lossy(),
                 "sandbox_dir": self.sandbox_dir.to_string_lossy(),
                 "out_dir": self.out_dir.to_string_lossy(),
+                "parent_pid": self.parent_pid,
                 "root_layers": self.root_layers.iter().map(layer_json).collect::<Vec<_>>(),
                 "argv": self.argv,
                 "env": self.env,
@@ -311,6 +337,11 @@ mod linux {
                     .map(|l| LayerSpec {
                         diff_id: s(l, "diff_id"),
                         tar_path: PathBuf::from(s(l, "tar_path")),
+                        unpacked_dir: l["unpacked_dir"]
+                            .as_str()
+                            .filter(|x| !x.is_empty())
+                            .map(PathBuf::from),
+                        has_wh: l["has_wh"].as_bool().unwrap_or(false),
                     })
                     .collect()
             };
@@ -386,10 +417,21 @@ mod linux {
                     }
                 }
             }
+            let store_root = PathBuf::from(s(v, "store_root"));
+            let mounts_cache_dir = v["mounts_cache_dir"]
+                .as_str()
+                .filter(|x| !x.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_mounts_cache_dir(&store_root));
             Ok(SandboxSpec {
-                store_root: PathBuf::from(s(v, "store_root")),
+                store_root,
+                mounts_cache_dir,
                 sandbox_dir: PathBuf::from(s(v, "sandbox_dir")),
                 out_dir: PathBuf::from(s(v, "out_dir")),
+                parent_pid: v["parent_pid"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or_else(std::process::id),
                 root_layers: parse_layers(&v["root_layers"]),
                 argv: v["argv"]
                     .as_array()
@@ -458,6 +500,15 @@ mod linux {
     ) -> Result<Vec<LayerSpec>, Error> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
+            if let Some((unpacked_dir, has_wh)) = store.layer_unpacked_hint(id) {
+                out.push(LayerSpec {
+                    diff_id: id.0.clone(),
+                    tar_path: PathBuf::new(),
+                    unpacked_dir: Some(unpacked_dir),
+                    has_wh,
+                });
+                continue;
+            }
             let diff_id = store.diff_id(id)?;
             let tar_path = store
                 .layer_file(id)
@@ -465,6 +516,8 @@ mod linux {
             out.push(LayerSpec {
                 diff_id: diff_id.to_string(),
                 tar_path,
+                unpacked_dir: None,
+                has_wh: false,
             });
         }
         Ok(out)
@@ -571,16 +624,31 @@ mod linux {
         }
     }
 
+    /// Execution context for running one step inside the Linux container sandbox.
+    #[derive(Debug, Clone, Copy)]
+    pub struct SandboxStepEnv<'a> {
+        pub work: &'a Path,
+        pub store: &'a LocalStore,
+        pub seq: u64,
+        pub shm_size: i64,
+        pub ssh_sockets: &'a BTreeMap<String, PathBuf>,
+        pub mounts_cache_dir: Option<&'a Path>,
+    }
+
     /// Runs `step` inside a Linux namespace + `pivot_root` container sandbox.
     pub fn run_step(
-        work: &Path,
-        store: &LocalStore,
-        n: u64,
-        shm_size: i64,
-        ssh_sockets: &BTreeMap<String, PathBuf>,
+        step_env: SandboxStepEnv<'_>,
         step: StepRequest,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<StepOutcome, Error> {
+        let SandboxStepEnv {
+            work,
+            store,
+            seq: n,
+            shm_size,
+            ssh_sockets,
+            mounts_cache_dir,
+        } = step_env;
         if step.argv.is_empty() {
             return Err(Error::Refused("empty step argv".into()));
         }
@@ -727,10 +795,15 @@ mod linux {
             }
         }
 
+        let resolved_mounts_cache = mounts_cache_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_mounts_cache_dir(store.root_path()));
         let spec = SandboxSpec {
             store_root: store.root_path().to_path_buf(),
+            mounts_cache_dir: resolved_mounts_cache,
             sandbox_dir: sandbox_dir.clone(),
             out_dir: out_dir.clone(),
+            parent_pid: std::process::id(),
             root_layers,
             argv: step.argv,
             env: step.env,
@@ -865,7 +938,7 @@ mod linux {
         drop(ssh_guard);
 
         if step.cancel.is_cancelled() {
-            force_remove_all(&out_dir);
+            cleanup_out_and_staged(&out_dir);
             return Ok(StepOutcome {
                 exit_code: 137,
                 changes: None,
@@ -874,7 +947,7 @@ mod linux {
         }
 
         if res_bytes.is_empty() {
-            force_remove_all(&out_dir);
+            cleanup_out_and_staged(&out_dir);
             use std::os::unix::process::ExitStatusExt as _;
             let detail = match status.signal() {
                 Some(sig) => format!("sandbox supervisor terminated by signal {sig}"),
@@ -884,12 +957,12 @@ mod linux {
         }
 
         let reply: Value = serde_json::from_slice(&res_bytes).map_err(|e| {
-            force_remove_all(&out_dir);
+            cleanup_out_and_staged(&out_dir);
             Error::Io(io::Error::other(format!("invalid sandbox result: {e}")))
         })?;
 
         if !reply["ok"].as_bool().unwrap_or(false) {
-            force_remove_all(&out_dir);
+            cleanup_out_and_staged(&out_dir);
             let msg = reply["error"]
                 .as_str()
                 .unwrap_or("Linux sandbox failed")
@@ -903,7 +976,7 @@ mod linux {
         let exit_code = reply["exit_code"].as_i64().unwrap_or(1) as i32;
         let failure = reply["failure"].as_str().map(str::to_owned);
         if exit_code != 0 || failure.is_some() {
-            force_remove_all(&out_dir);
+            cleanup_out_and_staged(&out_dir);
             return Ok(StepOutcome {
                 exit_code: if exit_code == 0 { 1 } else { exit_code },
                 changes: None,
@@ -1424,6 +1497,43 @@ mod linux {
             .filter_map(|x| Some((x[0].as_str()?.to_owned(), x[1].as_bool().unwrap_or(false))))
             .collect();
 
+        // Fast path for root & single-UID rootless overlay runs: hand back `upper_dir`
+        // on the store's own filesystem via O(1) `rename` so `take_step_layer_mode`
+        // can skip tar+hash completely for `Ephemeral` stages or run them concurrently
+        // in background for `Pipelined` stages! (`full_subuids` builds tar inside userns.)
+        if used_overlay && !full_subuids {
+            cleanup_mount_stubs(&upper_dir, &stubs);
+            let _ = fs::set_permissions(&upper_dir, fs::Permissions::from_mode(0o755));
+            strip_non_opaque_overlay_xattrs(&upper_dir);
+            let store_tmp = spec.store_root.join("tmp");
+            if fs::create_dir_all(&store_tmp).is_ok() {
+                let staged_dir = store_tmp.join(format!(
+                    "step-upper-{}-{}-{}",
+                    spec.parent_pid,
+                    std::process::id(),
+                    crate::private::random_hex(4)
+                ));
+                force_remove_all(&staged_dir);
+                if fs::rename(&upper_dir, &staged_dir).is_ok() {
+                    let meta = json!({
+                        "upper": staged_dir.to_string_lossy(),
+                        "unpacked_root": unpacked_root.to_string_lossy(),
+                    });
+                    fs::write(
+                        spec.out_dir.join(STAGED_UPPER_META),
+                        meta.to_string().as_bytes(),
+                    )
+                    .map_err(|e| (false, format!("write staged upper meta: {e}")))?;
+                    force_remove_all(&spec.sandbox_dir);
+                    return Ok(json!({
+                        "ok": true,
+                        "exit_code": 0,
+                        "failure": Value::Null,
+                    }));
+                }
+            }
+        }
+
         let tar_out_path = spec.out_dir.join(PREBUILT_TAR);
         let diff_out_path = spec.out_dir.join(PREBUILT_DIFF_ID);
 
@@ -1522,8 +1632,9 @@ mod linux {
         held_locks: &mut Vec<File>,
     ) -> io::Result<Vec<PreparedMount>> {
         let mut indexed: Vec<(usize, PreparedMount)> = Vec::with_capacity(spec.mounts.len());
-        let cache_root = spec.store_root.join("cache-mounts");
-        fs::create_dir_all(&cache_root)?;
+        let cache_root = &spec.mounts_cache_dir;
+        let cache_locks = cache_root.join(".locks");
+        fs::create_dir_all(&cache_locks)?;
 
         for (idx, m) in spec.mounts.iter().enumerate() {
             let pm = match m {
@@ -1555,7 +1666,8 @@ mod linux {
                 } => {
                     let id_hash = Digest::of(id.as_bytes());
                     let hex = id_hash.hex();
-                    let lock_path = cache_root.join(format!("{hex}.lock"));
+                    let lock_path = cache_locks.join(format!("{hex}.lock"));
+                    let mut is_private_fallback = false;
                     let cache_dir = match sharing {
                         Sharing::Locked => {
                             let f = File::create(&lock_path)?;
@@ -1569,15 +1681,20 @@ mod linux {
                                 held_locks.push(f);
                                 cache_root.join(hex)
                             } else {
+                                is_private_fallback = true;
                                 spec.sandbox_dir.join(format!("private-cache-{idx}"))
                             }
                         }
                         Sharing::Shared => cache_root.join(hex),
                     };
 
-                    let init_lock_file = File::create(cache_root.join(format!("{hex}.init")))?;
+                    let init_lock_file = File::create(cache_locks.join(format!("{hex}.init")))?;
                     flock_exclusive(&init_lock_file, true)?;
-                    let seeded_mark = cache_dir.with_extension("seeded");
+                    let seeded_mark = if is_private_fallback {
+                        cache_dir.with_extension("seeded")
+                    } else {
+                        cache_locks.join(format!("{hex}.seeded"))
+                    };
                     if *prune_first && cache_dir.exists() {
                         force_remove_all(&cache_dir);
                         let _ = fs::remove_file(&seeded_mark);
@@ -2981,6 +3098,11 @@ mod linux {
         layer: &LayerSpec,
         in_userns: bool,
     ) -> io::Result<(PathBuf, bool)> {
+        if let Some(pre) = &layer.unpacked_dir
+            && pre.is_dir()
+        {
+            return Ok((pre.clone(), layer.has_wh));
+        }
         let hex = layer
             .diff_id
             .strip_prefix("sha256:")
@@ -4371,6 +4493,96 @@ mod linux {
         Ok(())
     }
 
+    /// Checks if `out_dir` references a staged overlay upperdir handed back by
+    /// `kiri-forge __run-step`.
+    pub fn take_staged_upper(out_dir: &Path) -> Option<StagedUpper> {
+        let meta_path = out_dir.join(STAGED_UPPER_META);
+        let raw = fs::read(&meta_path).ok()?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        let upper_dir = PathBuf::from(v["upper"].as_str()?);
+        let unpacked_root = PathBuf::from(v["unpacked_root"].as_str()?);
+        upper_dir.is_dir().then_some(StagedUpper {
+            upper_dir,
+            unpacked_root,
+        })
+    }
+
+    /// Removes `out_dir` and any unconsumed `.staged_upper` referenced by it.
+    pub fn cleanup_out_and_staged(out_dir: &Path) {
+        if let Some(staged) = take_staged_upper(out_dir) {
+            force_remove_all(&staged.upper_dir);
+        }
+        force_remove_all(out_dir);
+    }
+
+    /// Best-effort pre-unpack of an imported tar layer on host root so `FROM`
+    /// multi-layer base images unpack concurrently while siblings stream down.
+    pub fn pre_unpack_if_root(store_root: &Path, diff_id: &Digest, tar_path: &Path) {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        if !tar_path.metadata().is_ok_and(|m| m.len() >= 1024) {
+            return;
+        }
+        let unpacked_root = store_root.join("unpacked");
+        if fs::create_dir_all(&unpacked_root).is_err() {
+            return;
+        }
+        let spec = LayerSpec {
+            diff_id: diff_id.to_string(),
+            tar_path: tar_path.to_path_buf(),
+            unpacked_dir: None,
+            has_wh: false,
+        };
+        let _ = unpack_layer_cached(&unpacked_root, &spec, false);
+    }
+
+    /// Adopts `upper_dir` into `unpacked_root/<entry_name>` in O(1) `rename`
+    /// for `Ephemeral` or `Pipelined` execution without creating `.done` yet.
+    pub fn adopt_staged_dir(
+        unpacked_root: &Path,
+        entry_name: &str,
+        upper_dir: &Path,
+    ) -> io::Result<(PathBuf, bool)> {
+        fs::create_dir_all(unpacked_root)?;
+        let dst = unpacked_root.join(entry_name);
+        if dst.exists() {
+            force_remove_all(&dst);
+        }
+        let _ = fs::set_permissions(upper_dir, fs::Permissions::from_mode(0o755));
+        strip_non_opaque_overlay_xattrs(upper_dir);
+        let has_wh = dir_contains_wh_marker(upper_dir);
+        fs::rename(upper_dir, &dst)?;
+        Ok((dst, has_wh))
+    }
+
+    /// Promotes a completed `Pipelined` unpacked directory into `<unpacked_root>/<hex>`
+    /// atomically once its background tar worker has verified `diff_id`.
+    pub fn finalize_pipelined_dir(unpacked_root: &Path, diff_id: &Digest, staged_dir: &Path) {
+        if fs::create_dir_all(unpacked_root).is_err() || !staged_dir.exists() {
+            force_remove_all(staged_dir);
+            return;
+        }
+        let _ = adopt_upper_dir(unpacked_root, diff_id, staged_dir);
+    }
+
+    /// Adopts `upper_dir` into `unpacked_root/<hex>` for persistent reuse by
+    /// subsequent `RUN` steps.
+    pub fn adopt_upper_into_unpacked_root(
+        unpacked_root: &Path,
+        diff_id: &Digest,
+        upper_dir: &Path,
+    ) {
+        if fs::create_dir_all(unpacked_root).is_err() {
+            force_remove_all(upper_dir);
+            return;
+        }
+        if adopt_upper_dir(unpacked_root, diff_id, upper_dir).is_err() {
+            force_remove_all(upper_dir);
+        }
+    }
+
     /// Checks if `folder_path` holds a pre-built verified layer tar from `run_step`.
     pub fn take_prebuilt_step_tar(folder_path: &Path) -> Option<(PathBuf, Digest)> {
         let tar = folder_path.join(PREBUILT_TAR);
@@ -4487,8 +4699,14 @@ mod linux {
         let mut seen = BTreeSet::new();
         let mut unpacked_dirs = Vec::with_capacity(specs.len());
         for s in &specs {
-            let (dir, _) = unpack_layer_cached(&unpacked_root, s, false)?;
-            unpacked_dirs.push((s.diff_id.clone(), dir));
+            if let Some(dir) = &s.unpacked_dir
+                && dir.is_dir()
+            {
+                unpacked_dirs.push((s.diff_id.clone(), dir.clone()));
+            } else {
+                let (dir, _) = unpack_layer_cached(&unpacked_root, s, false)?;
+                unpacked_dirs.push((s.diff_id.clone(), dir));
+            }
         }
         for (d, dir) in unpacked_dirs.iter().rev() {
             if seen.insert(d.as_str()) {
@@ -4982,6 +5200,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    adopt_upper_into_unpacked, force_remove_all, mount_readonly_view, run_step, serve,
-    take_prebuilt_step_tar, write_overlay_upper_tar,
+    SandboxStepEnv, StagedUpper, adopt_staged_dir, adopt_upper_into_unpacked,
+    adopt_upper_into_unpacked_root, finalize_pipelined_dir, force_remove_all, mount_readonly_view,
+    pre_unpack_if_root, run_step, serve, take_prebuilt_step_tar, take_staged_upper,
+    write_overlay_upper_tar,
 };

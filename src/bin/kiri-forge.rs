@@ -1,6 +1,6 @@
 //! `kiri-forge`: standalone Dockerfile build engine and persistent RPC worker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -12,14 +12,14 @@ use serde_json::{Map, Value, json};
 use kiri_forge::build::{self, Event, NamedContext, Outcome, Plain};
 use kiri_forge::cache::StepCache;
 use kiri_forge::cache_export::{
-    CacheBuildData, CacheExportSpec, CacheImportSpec, INLINE_CACHE_ANNOTATION,
+    CacheBuildData, CacheExportSpec, CacheImportSpec, INLINE_CACHE_ANNOTATION, LazyCacheStore,
     RegistryCacheBackend, RegistryImageBackend, build_inline_cache_annotation,
     export_cache_to_local, export_cache_to_registry, import_cache_from_local,
-    import_cache_from_registry, parse_cache_from, parse_cache_to,
+    import_cache_metadata_from_registry, parse_cache_from, parse_cache_to,
 };
 use kiri_forge::convert::platform as conv_platform;
 use kiri_forge::isolate::{Planner, SERVE_ARG};
-use kiri_forge::ports::{Digest, ImageSource as _, Network, Platform, Ulimit};
+use kiri_forge::ports::{Digest, ImageSource as _, LayerStore, Network, Platform, Ulimit};
 use kiri_forge::registry::{RegistryClient, RegistryConfig, RegistryRef, RegistrySource};
 use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
 use kiri_forge::sandbox::SANDBOX_ARG;
@@ -1098,12 +1098,12 @@ fn run_engine_build(
     Err(1)
 }
 
-fn registry_cache_backend() -> Option<Box<dyn RegistryCacheBackend>> {
-    None
+fn registry_cache_backend(client: &RegistryClient) -> Option<Arc<dyn RegistryCacheBackend>> {
+    Some(Arc::new(client.clone()))
 }
 
-fn registry_image_backend() -> Option<Box<dyn RegistryImageBackend>> {
-    None
+fn registry_image_backend(client: &RegistryClient) -> Option<Box<dyn RegistryImageBackend>> {
+    Some(Box::new(client.clone()))
 }
 
 fn host_platform_for_standalone(using_daemon: bool) -> Platform {
@@ -1198,7 +1198,18 @@ fn run_standalone_build(
         }
     };
 
+    let mut reg_cfg = RegistryConfig::from_env();
+    for h in &cli.insecure_registries {
+        reg_cfg.add_insecure_host(h);
+    }
+    if cli.output_insecure {
+        reg_cfg.allow_insecure = true;
+    }
+    let reg_client = RegistryClient::new(reg_cfg);
+    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)));
+
     // Import external caches (`--cache-from`) before solving any build steps.
+    let mut pending_remote_layers = HashMap::new();
     for spec in &cli.cache_from {
         match spec {
             CacheImportSpec::Local {
@@ -1234,7 +1245,7 @@ fn run_standalone_build(
                 ignore_error,
                 ..
             } => {
-                let Some(backend) = registry_cache_backend() else {
+                let Some(backend) = registry_cache_backend(&reg_client) else {
                     if *ignore_error {
                         if !cli.quiet {
                             eprintln!(
@@ -1248,7 +1259,13 @@ fn run_standalone_build(
                     );
                     return Err(1);
                 };
-                match import_cache_from_registry(reference, &*backend, &store, &cache) {
+                match import_cache_metadata_from_registry(
+                    reference,
+                    backend,
+                    &store,
+                    &cache,
+                    &mut pending_remote_layers,
+                ) {
                     Ok(_) => {}
                     Err(e) if *ignore_error => {
                         if !cli.quiet {
@@ -1265,6 +1282,11 @@ fn run_standalone_build(
             }
         }
     }
+    let active_store: Arc<dyn LayerStore> = if pending_remote_layers.is_empty() {
+        Arc::clone(&store) as Arc<dyn LayerStore>
+    } else {
+        Arc::new(LazyCacheStore::new(Arc::clone(&store), pending_remote_layers))
+    };
 
     let daemon_client = if let Some(sock) = &load_into_socket {
         Some(UnixHttpClient::new(sock.clone(), work.clone()))
@@ -1275,16 +1297,6 @@ fn run_standalone_build(
     } else {
         None
     };
-
-    let mut reg_cfg = RegistryConfig::from_env();
-    for h in &cli.insecure_registries {
-        reg_cfg.add_insecure_host(h);
-    }
-    if cli.output_insecure {
-        reg_cfg.allow_insecure = true;
-    }
-    let reg_client = RegistryClient::new(reg_cfg);
-    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)));
 
     let ssh_sockets = if cli.ssh.is_empty() {
         BTreeMap::new()
@@ -1481,7 +1493,7 @@ fn run_standalone_build(
             &opts,
             build::Ports {
                 runner: &runner,
-                store: &*store,
+                store: &*active_store,
                 images: &images,
                 cache: &cache,
             },
@@ -1682,15 +1694,24 @@ fn run_standalone_build(
                 push_refs.push(r.clone());
             }
         }
-        if let Some(backend) = registry_image_backend() {
-            if let Err(e) = backend.push_images(
+        if let Some(backend) = registry_image_backend(&reg_client) {
+            match backend.push_images(
                 &store,
                 &built_ids,
                 &push_refs,
                 &per_platform_annotations,
             ) {
-                eprintln!("ERROR: failed to push image: {e}");
-                return Err(1);
+                Ok(pushed_digest) => {
+                    if !cli.quiet {
+                        for r in &push_refs {
+                            eprintln!("pushed {r} ({pushed_digest})");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to push image: {e}");
+                    return Err(1);
+                }
             }
         } else if multi_platform {
             eprintln!(
@@ -1742,7 +1763,7 @@ fn run_standalone_build(
                 ignore_error,
                 ..
             } => {
-                let Some(backend) = registry_cache_backend() else {
+                let Some(backend) = registry_cache_backend(&reg_client) else {
                     if *ignore_error {
                         if !cli.quiet {
                             eprintln!(

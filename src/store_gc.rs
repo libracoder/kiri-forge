@@ -20,6 +20,8 @@ pub struct StatePaths {
     pub store: PathBuf,
     pub layers: PathBuf,
     pub unpacked: PathBuf,
+    pub compressed: PathBuf,
+    pub registry_cache: PathBuf,
     pub images: PathBuf,
     pub refs: PathBuf,
     pub indexes: PathBuf,
@@ -36,6 +38,8 @@ impl StatePaths {
         StatePaths {
             layers: store.join("layers"),
             unpacked: store.join("unpacked"),
+            compressed: store.join("compressed"),
+            registry_cache: store.join("registry-cache"),
             images: store.join("images"),
             refs: store.join("refs"),
             indexes: store.join("indexes"),
@@ -207,6 +211,10 @@ pub struct DiskUsage {
     pub reclaimable_layers_bytes: u64,
     pub unpacked_count: usize,
     pub unpacked_bytes: u64,
+    pub compressed_files: usize,
+    pub compressed_bytes: u64,
+    pub registry_cache_files: usize,
+    pub registry_cache_bytes: u64,
     pub images_count: usize,
     pub images_bytes: u64,
     pub refs_count: usize,
@@ -344,7 +352,39 @@ pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
         }
     }
 
-    let (unpacked_count, unpacked_bytes) = dir_entries_stats(&paths.unpacked);
+    let (mut unpacked_count, mut unpacked_bytes) = (0usize, 0u64);
+    for uroot in unpacked_roots(paths) {
+        if let Ok(rd) = fs::read_dir(&uroot) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() && !name.starts_with('.') {
+                    unpacked_count += 1;
+                }
+                unpacked_bytes += tree_bytes(&p);
+            }
+        }
+    }
+
+    let (compressed_files, compressed_bytes) = dir_entries_stats(&paths.compressed);
+    let mut reclaimable_compressed_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(&paths.compressed) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let sz = tree_bytes(&p);
+            let active = name
+                .strip_suffix(".tgz")
+                .or_else(|| name.strip_suffix(".json"))
+                .and_then(|h| Digest::parse(&format!("sha256:{h}")).ok())
+                .is_some_and(|d| step_referenced_layers.contains(&d) || image_referenced_layers.contains(&d));
+            if !active {
+                reclaimable_compressed_bytes += sz;
+            }
+        }
+    }
+
+    let (registry_cache_files, registry_cache_bytes) = tree_file_stats(&paths.registry_cache);
     let (_, images_json_bytes) = dir_entries_stats(&paths.images);
     let (_, refs_bytes) = dir_entries_stats(&paths.refs);
     let (_, indexes_bytes) = dir_entries_stats(&paths.indexes);
@@ -354,31 +394,42 @@ pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
         .map(|m| m.len())
         .unwrap_or(0);
     let (copy_index_files, copy_index_bytes) = dir_entries_stats(&paths.copy_index);
-    let (mounts_cache_entries, mounts_cache_bytes) = dir_entries_stats(&paths.mounts_cache);
+    let mut mounts_cache_entries = 0usize;
+    let mut mounts_cache_bytes = 0u64;
     if let Ok(rd) = fs::read_dir(&paths.mounts_cache) {
         for entry in rd.flatten() {
             let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
             let sz = tree_bytes(&p);
+            mounts_cache_bytes += sz;
+            if name.starts_with('.') {
+                continue;
+            }
+            mounts_cache_entries += 1;
             let mtime = fs::symlink_metadata(&p)
                 .ok()
                 .map(|m| m.mtime().max(0) as u64);
             records.push(DuRecord {
-                id: entry.file_name().to_string_lossy().into_owned(),
+                id: name.clone(),
                 kind: "exec.cachemount".into(),
                 size: sz,
                 reclaimable: true,
                 last_used: mtime,
-                description: format!("cache mount {}", entry.file_name().to_string_lossy()),
+                description: format!("cache mount {name}"),
             });
         }
     }
 
-    let tmp_bytes = tree_bytes(&paths.tmp) + tree_bytes(&paths.store.join("tmp"));
+    let tmp_bytes = tree_bytes(&paths.tmp)
+        + tree_bytes(&paths.store.join("tmp"))
+        + tree_bytes(&paths.store.join("sandboxes"));
 
     let _ = store;
     let total_bytes = layers_bytes
         + store_meta_bytes
         + unpacked_bytes
+        + compressed_bytes
+        + registry_cache_bytes
         + images_bytes
         + steps_bytes
         + copy_index_bytes
@@ -409,7 +460,10 @@ pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
             .sum::<u64>();
 
     let dangling_images_bytes = images_bytes.saturating_sub(pinned_meta_bytes);
-    let reclaimable_bytes = reclaimable_layers_bytes + tmp_bytes + dangling_images_bytes;
+    let reclaimable_bytes = reclaimable_layers_bytes
+        + reclaimable_compressed_bytes
+        + tmp_bytes
+        + dangling_images_bytes;
     let reclaimable_all_bytes =
         total_bytes.saturating_sub(pinned_layers_bytes + pinned_meta_bytes + store_meta_bytes);
 
@@ -425,6 +479,10 @@ pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
         reclaimable_layers_bytes,
         unpacked_count,
         unpacked_bytes,
+        compressed_files,
+        compressed_bytes,
+        registry_cache_files,
+        registry_cache_bytes,
         images_count: images.len(),
         images_bytes,
         refs_count: refs.len(),
@@ -478,6 +536,16 @@ pub fn format_du_text(du: &DiskUsage, verbose: bool) -> String {
         format_bytes(du.unpacked_bytes)
     ));
     out.push_str(&format!(
+        "Compressed:     {} files ({})\n",
+        du.compressed_files,
+        format_bytes(du.compressed_bytes)
+    ));
+    out.push_str(&format!(
+        "Registry cache: {} files ({})\n",
+        du.registry_cache_files,
+        format_bytes(du.registry_cache_bytes)
+    ));
+    out.push_str(&format!(
         "Images/Refs:    {} images, {} indexes, {} tags ({})\n",
         du.images_count,
         du.indexes_count,
@@ -529,6 +597,8 @@ pub fn du_to_json(du: &DiskUsage) -> Value {
             "reclaimable_bytes": du.reclaimable_layers_bytes,
         },
         "unpacked": { "count": du.unpacked_count, "bytes": du.unpacked_bytes },
+        "compressed": { "files": du.compressed_files, "bytes": du.compressed_bytes },
+        "registry_cache": { "files": du.registry_cache_files, "bytes": du.registry_cache_bytes },
         "images": { "count": du.images_count, "indexes": du.indexes_count, "refs": du.refs_count, "bytes": du.images_bytes },
         "steps": { "count": du.steps_count, "retired": du.retired_count, "bytes": du.steps_bytes },
         "copy_index": { "files": du.copy_index_files, "bytes": du.copy_index_bytes },
@@ -564,6 +634,8 @@ pub struct PruneReport {
     pub removed_steps: usize,
     pub removed_layers: usize,
     pub removed_unpacked: usize,
+    pub removed_compressed: usize,
+    pub removed_registry_cache: usize,
     pub removed_images: usize,
     pub removed_mounts: usize,
     pub removed_copy_index: usize,
@@ -584,9 +656,12 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
         ..PruneReport::default()
     };
 
-    // 1. Always sweep stale temp files.
+    // 1. Always sweep stale temp files and dead-PID sandbox leftovers.
     clear_dir_contents(&paths.tmp);
     clear_dir_contents(&paths.store.join("tmp"));
+    sweep_dead_sandboxes(&paths.store.join("sandboxes"));
+    sweep_tmp_files(&paths.compressed);
+    sweep_tmp_files(&paths.registry_cache);
 
     // Determine which image/index IDs are pinned by `refs/`.
     let refs = read_refs(&paths.refs);
@@ -626,7 +701,7 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
         }
     }
 
-    // 2. If `--all`, clear all StepCache records, copy-index, mounts-cache, and unpacked caches.
+    // 2. If `--all`, clear all StepCache records, copy-index, mounts-cache, unpacked*, compressed, and registry-cache.
     if opts.all {
         let all_keys: Vec<CacheKey> = cache.records().into_iter().map(|r| r.key).collect();
         if !all_keys.is_empty() {
@@ -638,7 +713,9 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
         }
         report.removed_copy_index += clear_dir_contents(&paths.copy_index);
         report.removed_mounts += clear_dir_contents(&paths.mounts_cache);
-        report.removed_unpacked += clear_dir_contents(&paths.unpacked);
+        report.removed_unpacked += clear_all_unpacked(paths);
+        report.removed_compressed += clear_dir_contents(&paths.compressed);
+        report.removed_registry_cache += clear_dir_contents(&paths.registry_cache);
     }
 
     // 3. Remove layers not referenced by any surviving StepCache entry or image.
@@ -648,7 +725,15 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
     if let Some(limit) = opts.keep_storage {
         let mut cur = compute_du(paths)?.total_bytes;
         if cur > limit {
-            report.removed_unpacked += clear_dir_contents(&paths.unpacked);
+            report.removed_unpacked += clear_all_unpacked(paths);
+            cur = compute_du(paths)?.total_bytes;
+        }
+        if cur > limit {
+            report.removed_compressed += clear_dir_contents(&paths.compressed);
+            cur = compute_du(paths)?.total_bytes;
+        }
+        if cur > limit {
+            report.removed_registry_cache += clear_dir_contents(&paths.registry_cache);
             cur = compute_du(paths)?.total_bytes;
         }
         if cur > limit {
@@ -767,15 +852,39 @@ fn remove_unreferenced_layers(
             report.removed_ids.push(format!("layer:{d}"));
         }
     }
-    // Clean any orphaned unpacked layer directories.
-    if let Ok(rd) = fs::read_dir(&paths.unpacked) {
+    // Clean any orphaned unpacked layer directories and markers across `store/unpacked*`.
+    for uroot in unpacked_roots(paths) {
+        if let Ok(rd) = fs::read_dir(&uroot) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let hex = name
+                    .strip_suffix(".done")
+                    .or_else(|| name.strip_suffix(".wh"))
+                    .or_else(|| name.strip_suffix(".lock"))
+                    .unwrap_or(&name);
+                let is_kept = Digest::parse(&format!("sha256:{hex}"))
+                    .ok()
+                    .is_some_and(|d| keep.contains(&d));
+                if !is_kept && remove_any(&entry.path()) {
+                    report.removed_unpacked += 1;
+                }
+            }
+        }
+        if uroot != paths.unpacked && fs::read_dir(&uroot).is_ok_and(|mut r| r.next().is_none()) {
+            let _ = fs::remove_dir(&uroot);
+        }
+    }
+    // Clean any orphaned compressed layer blobs (`<store>/compressed/<hex>.{tgz,json}`).
+    if let Ok(rd) = fs::read_dir(&paths.compressed) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let is_kept = Digest::parse(&format!("sha256:{name}"))
-                .ok()
+            let is_kept = name
+                .strip_suffix(".tgz")
+                .or_else(|| name.strip_suffix(".json"))
+                .and_then(|hex| Digest::parse(&format!("sha256:{hex}")).ok())
                 .is_some_and(|d| keep.contains(&d));
             if !is_kept && remove_any(&entry.path()) {
-                report.removed_unpacked += 1;
+                report.removed_compressed += 1;
             }
         }
     }
@@ -796,7 +905,7 @@ pub fn format_prune_text(r: &PruneReport, verbose: bool) -> String {
         }
     }
     out.push_str(&format!(
-        "Reclaimed: {} (steps: {}, layers: {}, images: {}, mounts: {}, copy-index: {}, unpacked: {})\n",
+        "Reclaimed: {} (steps: {}, layers: {}, images: {}, mounts: {}, copy-index: {}, unpacked: {}, compressed: {}, registry-cache: {})\n",
         format_bytes(r.reclaimed_bytes),
         r.removed_steps,
         r.removed_layers,
@@ -804,6 +913,8 @@ pub fn format_prune_text(r: &PruneReport, verbose: bool) -> String {
         r.removed_mounts,
         r.removed_copy_index,
         r.removed_unpacked,
+        r.removed_compressed,
+        r.removed_registry_cache,
     ));
     out.push_str(&format!(
         "Total storage: {} -> {}\n",
@@ -819,6 +930,8 @@ pub fn prune_to_json(r: &PruneReport) -> Value {
         "removed_steps": r.removed_steps,
         "removed_layers": r.removed_layers,
         "removed_unpacked": r.removed_unpacked,
+        "removed_compressed": r.removed_compressed,
+        "removed_registry_cache": r.removed_registry_cache,
         "removed_images": r.removed_images,
         "removed_mounts": r.removed_mounts,
         "removed_copy_index": r.removed_copy_index,
@@ -1316,12 +1429,120 @@ fn tree_bytes(path: &Path) -> u64 {
     total
 }
 
+fn unpacked_roots(paths: &StatePaths) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(rd) = fs::read_dir(&paths.store) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name == "unpacked" || name.starts_with("unpacked-")) && p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    if roots.is_empty() && paths.unpacked.is_dir() {
+        roots.push(paths.unpacked.clone());
+    }
+    roots
+}
+
+fn clear_all_unpacked(paths: &StatePaths) -> usize {
+    let mut removed = 0usize;
+    for uroot in unpacked_roots(paths) {
+        removed += clear_dir_contents(&uroot);
+        if uroot != paths.unpacked {
+            let _ = fs::remove_dir(&uroot);
+        }
+    }
+    removed
+}
+
+fn tree_file_stats(root: &Path) -> (usize, u64) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return (0, 0);
+    };
+    if !meta.is_dir() {
+        return (1, meta.len());
+    }
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.is_dir() {
+                stack.push(p);
+            } else {
+                files += 1;
+                bytes += m.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn sweep_tmp_files(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            sweep_tmp_files(&p);
+        } else if entry.file_name().to_string_lossy().ends_with(".tmp") {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn sweep_dead_sandboxes(sandboxes_dir: &Path) {
+    let Ok(rd) = fs::read_dir(sandboxes_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("step-") else {
+            continue;
+        };
+        let Some((pid_s, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if dead {
+            let _ = remove_any(&entry.path());
+        }
+    }
+}
+
 fn remove_any(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if meta.is_dir() {
-        fs::remove_dir_all(path).is_ok()
+        #[cfg(target_os = "linux")]
+        {
+            crate::sandbox::force_remove_all(path);
+            !path.exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::remove_dir_all(path).is_ok()
+        }
     } else {
         fs::remove_file(path).is_ok()
     }
@@ -1348,6 +1569,9 @@ fn prune_dir_oldest_first(dir: &Path, mut to_free: u64) -> usize {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
+            if e.file_name().to_string_lossy().starts_with('.') {
+                return None;
+            }
             let m = fs::symlink_metadata(&p).ok()?;
             let sz = tree_bytes(&p);
             Some((m.mtime(), p, sz))

@@ -10,7 +10,7 @@
     warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -31,8 +31,10 @@ use ureq::unversioned::transport::{
     RustlsConnector, ShutdownHandle, Transport,
 };
 
+use crate::cache_export::{RegistryCacheBackend, RegistryImageBackend};
 use crate::ports::{
-    Digest, Error, HttpReply, ImageSource, LayerBlob, LayerStore, Platform, ResolvedImage,
+    Digest, Error, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerStore, Platform,
+    ResolvedImage,
 };
 use crate::rpc::b64;
 use crate::standalone::LocalStore;
@@ -1084,6 +1086,9 @@ static TOKEN_CACHE: LazyLock<Mutex<HashMap<TokenCacheKey, (String, Instant)>>> =
 /// Remembered `(realm, service)` per registry `api_host`, avoiding extra unauthenticated round-trips.
 static REALM_CACHE: LazyLock<Mutex<HashMap<String, (String, String)>>> =
     LazyLock::new(Default::default);
+
+/// Remembered HTTP Basic auth `api_host`s, avoiding extra 401 round-trips on non-seekable `PUT`s.
+static BASIC_AUTH_HOSTS: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
 
 /// Remembered HTTP vs HTTPS scheme per insecure registry `api_host`.
 static SCHEME_CACHE: LazyLock<Mutex<HashMap<String, (&'static str, Instant)>>> =
@@ -2235,6 +2240,13 @@ impl RegistryClient {
         {
             return Some(format!("Bearer {}", c.registry_token));
         }
+        if BASIC_AUTH_HOSTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(rref.api_host())
+        {
+            return creds.and_then(Credentials::basic_header);
+        }
         let (realm, service) = REALM_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2307,6 +2319,10 @@ impl RegistryClient {
                                     "authentication required for {rref} (Basic)"
                                 ))
                             })?;
+                        BASIC_AUTH_HOSTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(rref.api_host().to_owned());
                         override_auth = Some(basic);
                     }
                     AuthChallenge::Bearer {
@@ -2356,13 +2372,25 @@ impl RegistryClient {
         manifest_ref: &str,
         cache_dir: Option<&Path>,
     ) -> Result<(Vec<u8>, String), Error> {
+        self.fetch_manifest_bytes_opt(rref, manifest_ref, cache_dir)?
+            .ok_or_else(|| {
+                Error::NotFound(format!("manifest for {rref} ({manifest_ref}) not found"))
+            })
+    }
+
+    fn fetch_manifest_bytes_opt(
+        &self,
+        rref: &RegistryRef,
+        manifest_ref: &str,
+        cache_dir: Option<&Path>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
         let pinned = Digest::parse(manifest_ref).ok();
         if let (Some(dir), Some(d)) = (cache_dir, pinned.as_ref())
             && let Some(cached) = read_verified_cache_blob(dir, d)
         {
             let v: Value = serde_json::from_slice(&cached).unwrap_or(Value::Null);
             let mt = v["mediaType"].as_str().unwrap_or_default().to_owned();
-            return Ok((cached, mt));
+            return Ok(Some((cached, mt)));
         }
 
         let base = self.base_url(rref.api_host());
@@ -2396,9 +2424,7 @@ impl RegistryClient {
             .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
 
         if status == 404 {
-            return Err(Error::NotFound(format!(
-                "manifest for {rref} ({manifest_ref}) not found"
-            )));
+            return Ok(None);
         }
         if status == 401 || status == 403 {
             return Err(Error::NotFound(format!(
@@ -2425,7 +2451,7 @@ impl RegistryClient {
             write_cache_blob(dir, &d, &bytes);
             save_origin(dir, &d, rref);
         }
-        Ok((bytes, content_type))
+        Ok(Some((bytes, content_type)))
     }
 
     fn fetch_verified_blob_bytes(
@@ -2759,15 +2785,19 @@ impl RegistryClient {
         image_id: &Digest,
         target_ref: &str,
     ) -> Result<PushedImage, Error> {
+        self.push_single_image_with_annotations(store, image_id, target_ref, &BTreeMap::new())
+    }
+
+    fn collect_image_push_plan(
+        store: &LocalStore,
+        image_id: &Digest,
+        unique_layers: &mut Vec<(Digest, PathBuf)>,
+        seen_diffs: &mut BTreeSet<Digest>,
+    ) -> Result<(ImageRecord, Vec<Digest>), Error> {
         let rec = store
             .recorded_image(image_id)
             .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
-        let target = RegistryRef::parse(target_ref)?;
-
-        // 1. Ensure every unique layer is gzip-compressed in `<store>/compressed/` in parallel.
         let mut ordered_layers = Vec::with_capacity(rec.layers.len());
-        let mut unique_layers: Vec<(Digest, PathBuf)> = Vec::new();
-        let mut seen_diffs = BTreeSet::new();
         for l in &rec.layers {
             let diff_id = store.diff_id(l)?;
             let tar_path = store
@@ -2778,7 +2808,13 @@ impl RegistryClient {
                 unique_layers.push((diff_id, tar_path));
             }
         }
+        Ok((rec, ordered_layers))
+    }
 
+    fn compress_unique_layers(
+        store: &LocalStore,
+        unique_layers: &[(Digest, PathBuf)],
+    ) -> Result<HashMap<Digest, (Digest, u64, PathBuf)>, Error> {
         let compressed_map: Mutex<HashMap<Digest, (Digest, u64, PathBuf)>> =
             Mutex::new(HashMap::with_capacity(unique_layers.len()));
         let comp_err: Mutex<Option<Error>> = Mutex::new(None);
@@ -2820,25 +2856,37 @@ impl RegistryClient {
         if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
-        let compressed_map = compressed_map
+        Ok(compressed_map
             .into_inner()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(|p| p.into_inner()))
+    }
 
-        // 2. Upload each unique layer blob + config blob (checking `HEAD` first).
-        let base = self.base_url(target.api_host());
+    fn upload_image_blobs_and_build_manifest(
+        &self,
+        target: &RegistryRef,
+        base: &str,
+        plan: &ImageManifestPlan<'_>,
+        compressed_map: &HashMap<Digest, (Digest, u64, PathBuf)>,
+        pushed_digests: &mut BTreeSet<Digest>,
+    ) -> Result<(Vec<u8>, Digest, Digest, usize, usize), Error> {
+        let ImageManifestPlan {
+            image_id,
+            rec,
+            ordered_layers,
+            annotations: manifest_annotations,
+        } = *plan;
         let mut uploaded_blobs = 0usize;
         let mut skipped_blobs = 0usize;
-        let mut pushed_digests = BTreeSet::new();
 
-        for diff_id in &ordered_layers {
+        for diff_id in ordered_layers {
             let (c_digest, c_size, tgz_path) = compressed_map
                 .get(diff_id)
                 .ok_or_else(|| Error::NotFound(format!("compressed layer for {diff_id}")))?;
             if pushed_digests.insert(c_digest.clone()) {
-                if self.blob_exists(&target, &base, c_digest)? {
+                if self.blob_exists(target, base, c_digest)? {
                     skipped_blobs += 1;
                 } else {
-                    self.upload_blob_file(&target, &base, c_digest, *c_size, tgz_path)?;
+                    self.upload_blob_file(target, base, c_digest, *c_size, tgz_path)?;
                     uploaded_blobs += 1;
                 }
             }
@@ -2851,17 +2899,16 @@ impl RegistryClient {
             )));
         }
         if pushed_digests.insert(config_digest.clone()) {
-            if self.blob_exists(&target, &base, &config_digest)? {
+            if self.blob_exists(target, base, &config_digest)? {
                 skipped_blobs += 1;
             } else {
-                self.upload_blob_bytes(&target, &base, &config_digest, &rec.config)?;
+                self.upload_blob_bytes(target, base, &config_digest, &rec.config)?;
                 uploaded_blobs += 1;
             }
         }
 
-        // 3. Construct and PUT OCI Image Manifest (`application/vnd.oci.image.manifest.v1+json`).
         let mut layer_descriptors = Vec::with_capacity(ordered_layers.len());
-        for diff_id in &ordered_layers {
+        for diff_id in ordered_layers {
             let (c_digest, c_size, _) = &compressed_map[diff_id];
             layer_descriptors.push(json!({
                 "mediaType": OCI_LAYER_GZIP,
@@ -2869,7 +2916,7 @@ impl RegistryClient {
                 "size": c_size,
             }));
         }
-        let manifest_json = json!({
+        let mut manifest_json = json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST,
             "config": {
@@ -2879,33 +2926,44 @@ impl RegistryClient {
             },
             "layers": layer_descriptors,
         });
+        if !manifest_annotations.is_empty() {
+            let ann: serde_json::Map<String, Value> = manifest_annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            manifest_json["annotations"] = Value::Object(ann);
+        }
         let manifest_bytes =
             serde_json::to_vec(&manifest_json).map_err(|e| io::Error::other(e.to_string()))?;
         let manifest_digest = Digest::of(&manifest_bytes);
+        Ok((
+            manifest_bytes,
+            manifest_digest,
+            config_digest,
+            uploaded_blobs,
+            skipped_blobs,
+        ))
+    }
 
-        if let Some(want_digest) = &target.digest
-            && want_digest != &manifest_digest
-        {
-            return Err(Error::Mismatch(format!(
-                "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
-            )));
-        }
-
-        let manifest_url = format!(
-            "{base}/v2/{}/manifests/{}",
-            target.repository,
-            target.manifest_ref()
-        );
-        let mut put_resp = self.authed_call(&target, "pull,push", &base, |auth| {
+    fn put_manifest_bytes(
+        &self,
+        target: &RegistryRef,
+        base: &str,
+        manifest_ref: &str,
+        media_type: &str,
+        manifest_bytes: &[u8],
+    ) -> Result<(), Error> {
+        let manifest_url = format!("{base}/v2/{}/manifests/{manifest_ref}", target.repository);
+        let mut put_resp = self.authed_call(target, "pull,push", base, |auth| {
             let mut req = self
                 .agent_for_url(&manifest_url, Some(target.api_host()))
                 .put(&manifest_url)
-                .header("Content-Type", OCI_MANIFEST)
+                .header("Content-Type", media_type)
                 .header("Content-Length", &manifest_bytes.len().to_string());
             if let Some(a) = auth {
                 req = req.header("Authorization", a);
             }
-            req.send(&manifest_bytes[..])
+            req.send(manifest_bytes)
         })?;
         let status = put_resp.status().as_u16();
         if !(200..300).contains(&status) {
@@ -2920,6 +2978,53 @@ impl RegistryClient {
             ))));
         }
         drain_body(put_resp);
+        Ok(())
+    }
+
+    fn push_single_image_with_annotations(
+        &self,
+        store: &LocalStore,
+        image_id: &Digest,
+        target_ref: &str,
+        manifest_annotations: &BTreeMap<String, String>,
+    ) -> Result<PushedImage, Error> {
+        let target = RegistryRef::parse(target_ref)?;
+        let mut unique_layers = Vec::new();
+        let mut seen_diffs = BTreeSet::new();
+        let (rec, ordered_layers) =
+            Self::collect_image_push_plan(store, image_id, &mut unique_layers, &mut seen_diffs)?;
+        let compressed_map = Self::compress_unique_layers(store, &unique_layers)?;
+        let base = self.base_url(target.api_host());
+        let mut pushed_digests = BTreeSet::new();
+        let (manifest_bytes, manifest_digest, config_digest, uploaded_blobs, skipped_blobs) = self
+            .upload_image_blobs_and_build_manifest(
+                &target,
+                &base,
+                &ImageManifestPlan {
+                    image_id,
+                    rec: &rec,
+                    ordered_layers: &ordered_layers,
+                    annotations: manifest_annotations,
+                },
+                &compressed_map,
+                &mut pushed_digests,
+            )?;
+
+        if let Some(want_digest) = &target.digest
+            && want_digest != &manifest_digest
+        {
+            return Err(Error::Mismatch(format!(
+                "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
+            )));
+        }
+
+        self.put_manifest_bytes(
+            &target,
+            &base,
+            target.manifest_ref(),
+            OCI_MANIFEST,
+            &manifest_bytes,
+        )?;
 
         Ok(PushedImage {
             reference: target_ref.to_owned(),
@@ -3143,6 +3248,286 @@ impl RegistryClient {
             });
         }
         Err(Error::Io(io::Error::other("stopped after 10 redirects")))
+    }
+}
+
+struct ImageManifestPlan<'a> {
+    image_id: &'a Digest,
+    rec: &'a ImageRecord,
+    ordered_layers: &'a [Digest],
+    annotations: &'a BTreeMap<String, String>,
+}
+
+fn extract_platform_from_config(config_bytes: &[u8]) -> serde_json::Map<String, Value> {
+    let cfg_json: Value = serde_json::from_slice(config_bytes).unwrap_or(Value::Null);
+    let mut platform = serde_json::Map::new();
+    if let Some(os) = cfg_json["os"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("os".into(), json!(os));
+    }
+    if let Some(arch) = cfg_json["architecture"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("architecture".into(), json!(arch));
+    }
+    if let Some(var) = cfg_json["variant"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("variant".into(), json!(var));
+    }
+    if let Some(os_ver) = cfg_json["os.version"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("os.version".into(), json!(os_ver));
+    }
+    if let Some(feats) = cfg_json["os.features"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        platform.insert("os.features".into(), Value::Array(feats.clone()));
+    }
+    platform
+}
+
+impl RegistryImageBackend for RegistryClient {
+    fn push_images(
+        &self,
+        store: &LocalStore,
+        image_ids: &[Digest],
+        tags: &[String],
+        per_platform_annotations: &[BTreeMap<String, String>],
+    ) -> Result<Digest, Error> {
+        if image_ids.is_empty() {
+            return Err(Error::Refused(
+                "push requires at least one built image".into(),
+            ));
+        }
+        if tags.is_empty() {
+            return Err(Error::Refused(
+                "push requires at least one target reference".into(),
+            ));
+        }
+
+        let mut unique_layers: Vec<(Digest, PathBuf)> = Vec::new();
+        let mut seen_diffs = BTreeSet::new();
+        let mut plans = Vec::with_capacity(image_ids.len());
+        for id in image_ids {
+            let (rec, ordered_layers) =
+                Self::collect_image_push_plan(store, id, &mut unique_layers, &mut seen_diffs)?;
+            plans.push((id, rec, ordered_layers));
+        }
+        let compressed_map = Self::compress_unique_layers(store, &unique_layers)?;
+
+        let empty_ann = BTreeMap::new();
+        let mut pushed_per_repo: HashMap<(String, String), BTreeSet<Digest>> = HashMap::new();
+        let mut last_digest: Option<Digest> = None;
+
+        for target_ref in tags {
+            let target = RegistryRef::parse(target_ref)?;
+            let base = self.base_url(target.api_host());
+            let repo_key = (target.api_host().to_owned(), target.repository.clone());
+            let pushed_digests = pushed_per_repo.entry(repo_key).or_default();
+
+            if plans.len() == 1 {
+                let (image_id, rec, ordered_layers) = &plans[0];
+                let ann = per_platform_annotations.first().unwrap_or(&empty_ann);
+                let (manifest_bytes, manifest_digest, _, _, _) = self
+                    .upload_image_blobs_and_build_manifest(
+                        &target,
+                        &base,
+                        &ImageManifestPlan {
+                            image_id,
+                            rec,
+                            ordered_layers,
+                            annotations: ann,
+                        },
+                        &compressed_map,
+                        pushed_digests,
+                    )?;
+                if let Some(want_digest) = &target.digest
+                    && want_digest != &manifest_digest
+                {
+                    return Err(Error::Mismatch(format!(
+                        "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
+                    )));
+                }
+                self.put_manifest_bytes(
+                    &target,
+                    &base,
+                    target.manifest_ref(),
+                    OCI_MANIFEST,
+                    &manifest_bytes,
+                )?;
+                last_digest = Some(manifest_digest);
+            } else {
+                let mut platform_descs = Vec::with_capacity(plans.len());
+                for (idx, (image_id, rec, ordered_layers)) in plans.iter().enumerate() {
+                    let ann = per_platform_annotations.get(idx).unwrap_or(&empty_ann);
+                    let (manifest_bytes, manifest_digest, _, _, _) = self
+                        .upload_image_blobs_and_build_manifest(
+                            &target,
+                            &base,
+                            &ImageManifestPlan {
+                                image_id,
+                                rec,
+                                ordered_layers,
+                                annotations: ann,
+                            },
+                            &compressed_map,
+                            pushed_digests,
+                        )?;
+                    if pushed_digests.insert(manifest_digest.clone()) {
+                        self.put_manifest_bytes(
+                            &target,
+                            &base,
+                            manifest_digest.as_str(),
+                            OCI_MANIFEST,
+                            &manifest_bytes,
+                        )?;
+                    }
+                    let platform = extract_platform_from_config(&rec.config);
+                    let mut desc = json!({
+                        "mediaType": OCI_MANIFEST,
+                        "digest": manifest_digest.as_str(),
+                        "size": manifest_bytes.len(),
+                    });
+                    if !platform.is_empty() {
+                        desc["platform"] = Value::Object(platform);
+                    }
+                    platform_descs.push(desc);
+                }
+
+                let index_val = json!({
+                    "schemaVersion": 2,
+                    "mediaType": OCI_INDEX,
+                    "manifests": platform_descs,
+                });
+                let index_bytes =
+                    serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
+                let index_digest = Digest::of(&index_bytes);
+                if let Some(want_digest) = &target.digest
+                    && want_digest != &index_digest
+                {
+                    return Err(Error::Mismatch(format!(
+                        "pushed index digest {index_digest} does not match pinned target digest {want_digest}"
+                    )));
+                }
+                self.put_manifest_bytes(
+                    &target,
+                    &base,
+                    target.manifest_ref(),
+                    OCI_INDEX,
+                    &index_bytes,
+                )?;
+                last_digest = Some(index_digest);
+            }
+        }
+
+        last_digest.ok_or_else(|| Error::Refused("push requires at least one target".into()))
+    }
+}
+
+impl RegistryCacheBackend for RegistryClient {
+    fn fetch_manifest(&self, reference: &str) -> Result<Option<Vec<u8>>, Error> {
+        let rref = RegistryRef::parse(reference)?;
+        Ok(self
+            .fetch_manifest_bytes_opt(&rref, rref.manifest_ref(), None)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    fn fetch_blob(
+        &self,
+        reference: &str,
+        digest: &Digest,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let base = self.base_url(rref.api_host());
+        let url = format!("{base}/v2/{}/blobs/{digest}", rref.repository);
+        let mut resp = self.authed_call(&rref, "pull", &base, |auth| {
+            self.send_following(false, &url, rref.api_host(), auth, &[], &[])
+        })?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Err(Error::NotFound(format!(
+                "blob {digest} not found in {rref}"
+            )));
+        }
+        if !(200..300).contains(&status) {
+            drain_body(resp);
+            return Err(Error::Io(io::Error::other(format!(
+                "GET {url} returned HTTP {status}"
+            ))));
+        }
+        let mut reader = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_LAYER_UNPACK_BYTES)
+            .reader();
+        let mut buf = vec![0u8; 128 << 10];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            out.write_all(&buf[..n])?;
+        }
+        Ok(())
+    }
+
+    fn has_blob(&self, reference: &str, digest: &Digest) -> Result<bool, Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let base = self.base_url(rref.api_host());
+        self.blob_exists(&rref, &base, digest)
+    }
+
+    fn push_blob(
+        &self,
+        reference: &str,
+        digest: &Digest,
+        size: u64,
+        _media_type: &str,
+        data: &mut dyn Read,
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let base = self.base_url(rref.api_host());
+        let put_url = self.start_blob_upload(&rref, &base, digest)?;
+        let send_auth = origin_of(&put_url).is_some() && origin_of(&put_url) == origin_of(&base);
+        let creds = self.credentials_for(&rref.registry);
+        let auth = send_auth
+            .then(|| self.cached_auth_for(&rref, "pull,push", creds.as_ref()))
+            .flatten();
+        let mut req = self
+            .agent_for_url(&put_url, Some(rref.api_host()))
+            .put(&put_url)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", &size.to_string());
+        if let Some(a) = &auth {
+            req = req.header("Authorization", a);
+        }
+        let mut resp = req
+            .send(ureq::SendBody::from_reader(data))
+            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(64 << 10)
+                .read_to_string()
+                .unwrap_or_default();
+            return Err(Error::Io(io::Error::other(format!(
+                "PUT {put_url} failed with HTTP {status}: {body}"
+            ))));
+        }
+        drain_body(resp);
+        Ok(())
+    }
+
+    fn push_manifest(
+        &self,
+        reference: &str,
+        media_type: &str,
+        manifest_bytes: &[u8],
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let base = self.base_url(rref.api_host());
+        self.put_manifest_bytes(&rref, &base, rref.manifest_ref(), media_type, manifest_bytes)
     }
 }
 
