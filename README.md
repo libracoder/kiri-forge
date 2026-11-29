@@ -415,8 +415,22 @@ cache. How much that saves depends on the runner:
   are not run. With nothing cached at all, expect the last row of the table:
   about twice as fast as BuildKit.
 
-The steps are the same on any Linux runner: install the binary, log in, build
-with `--standalone`. On GitHub Actions:
+On GitHub Actions, [one step](https://github.com/libracoder/kiri-forge-action)
+installs Forge, checks the download and builds:
+
+```yaml
+- uses: libracoder/kiri-forge-action@v1
+  with:
+    tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+    push: true
+    cache-registry: ghcr.io/${{ github.repository }}:cache
+```
+
+It is tested on GitHub's Linux runners, x86_64 and arm64. Log in to your
+registry in a step before it.
+
+Without the action, the steps are the same on any Linux runner: install the
+binary, log in, build with `--standalone`. As a GitHub Actions workflow:
 
 ```yaml
 name: image
