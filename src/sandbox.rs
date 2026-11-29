@@ -6478,15 +6478,27 @@ mod tests {
             .unwrap();
 
         let view = store.root_view(&[l0, l1], &[], &dir.0).unwrap();
-        assert_eq!(fs::read(view.path().join("keep.txt")).unwrap(), b"stay");
-        assert!(
-            !view.path().join("removed.txt").exists(),
-            "whiteout must hide removed.txt"
-        );
-        assert!(
-            !view.path().join(".wh.removed.txt").exists(),
-            "whiteout marker .wh.removed.txt must NEVER be exposed in root_view"
-        );
+        if let Some(tree) = view.tree() {
+            assert_eq!(tree.read_file("keep.txt").unwrap(), b"stay");
+            assert!(
+                tree.lookup("removed.txt").is_none(),
+                "whiteout must hide removed.txt"
+            );
+            assert!(
+                tree.lookup(".wh.removed.txt").is_none(),
+                "whiteout marker .wh.removed.txt must NEVER be exposed in root_view"
+            );
+        } else {
+            assert_eq!(fs::read(view.path().join("keep.txt")).unwrap(), b"stay");
+            assert!(
+                !view.path().join("removed.txt").exists(),
+                "whiteout must hide removed.txt"
+            );
+            assert!(
+                !view.path().join(".wh.removed.txt").exists(),
+                "whiteout marker .wh.removed.txt must NEVER be exposed in root_view"
+            );
+        }
     }
 
     #[test]

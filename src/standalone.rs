@@ -4041,17 +4041,27 @@ mod tests {
         // Ephemeral step layer mode marks the layer as ephemeral (M2).
         #[cfg(target_os = "linux")]
         {
-            let eph_dir = dir.0.join("eph-upper");
-            fs::create_dir_all(&eph_dir).unwrap();
-            fs::write(eph_dir.join("ephemeral.txt"), b"scratch").unwrap();
+            let eph_upper = dir.0.join("eph-upper");
+            let eph_out = dir.0.join("eph-out");
+            let eph_unpacked = store_path.join("unpacked");
+            fs::create_dir_all(&eph_upper).unwrap();
+            fs::create_dir_all(&eph_out).unwrap();
+            fs::create_dir_all(&eph_unpacked).unwrap();
+            fs::write(eph_upper.join("ephemeral.txt"), b"scratch").unwrap();
+            fs::write(
+                eph_out.join(".staged_upper.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "upper": eph_upper.to_string_lossy(),
+                    "unpacked_root": eph_unpacked.to_string_lossy(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
             let eph_new = s3
                 .take_step_layer_mode(
                     WritableFolder {
-                        path: eph_dir,
-                        removals: Removals::Listed {
-                            removed: Vec::new(),
-                            opaque: Vec::new(),
-                        },
+                        path: eph_out,
+                        removals: Removals::Overlay,
                     },
                     &[],
                     StepLayerMode::Ephemeral,
