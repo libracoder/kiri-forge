@@ -1321,6 +1321,14 @@ fn is_stale_connection(e: &ureq::Error) -> bool {
     )
 }
 
+fn is_transient_dns_error(e: &ureq::Error) -> bool {
+    let ureq::Error::Io(ioe) = e else {
+        return false;
+    };
+    let msg = ioe.to_string();
+    msg.contains("Try again") || msg.contains("Temporary failure in name resolution")
+}
+
 // ---- 7. Strict streaming gzip & multi-frame zstd layer decompressors ----
 
 const ZSTD_FRAME_MAGIC: u32 = 0xFD2F_B528;
@@ -2381,43 +2389,41 @@ impl RegistryClient {
         let mut current = url.to_owned();
         let mut keep_auth = true;
         for hop in 0..=MAX_REDIRECTS {
-            let agent = self.agent_for_url(&current, Some(owner_host));
-            let mut req = if head {
-                agent.head(&current)
-            } else {
-                agent.get(&current)
-            };
-            if hop == 0 {
-                for (k, v) in query {
-                    req = req.query(*k, *v);
-                }
-            }
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            if let Some(a) = auth.filter(|_| keep_auth) {
-                req = req.header("Authorization", a);
-            }
-            let mut resp = match req.call() {
-                Err(e) if hop == 0 && is_stale_connection(&e) => {
-                    let agent2 = self.agent_for_url(&current, Some(owner_host));
-                    let mut req2 = if head {
-                        agent2.head(&current)
-                    } else {
-                        agent2.get(&current)
-                    };
+            let dispatch = |target_url: &str, send_query: bool| {
+                let agent = self.agent_for_url(target_url, Some(owner_host));
+                let mut req = if head {
+                    agent.head(target_url)
+                } else {
+                    agent.get(target_url)
+                };
+                if send_query {
                     for (k, v) in query {
-                        req2 = req2.query(*k, *v);
+                        req = req.query(*k, *v);
                     }
-                    for (k, v) in headers {
-                        req2 = req2.header(*k, *v);
-                    }
-                    if let Some(a) = auth.filter(|_| keep_auth) {
-                        req2 = req2.header("Authorization", a);
-                    }
-                    req2.call()?
                 }
-                r => r?,
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                if let Some(a) = auth.filter(|_| keep_auth) {
+                    req = req.header("Authorization", a);
+                }
+                req.call()
+            };
+            let mut resp = {
+                let mut attempt = 0u32;
+                loop {
+                    match dispatch(&current, hop == 0) {
+                        Ok(r) => break r,
+                        Err(e) if attempt == 0 && hop == 0 && is_stale_connection(&e) => {
+                            attempt += 1;
+                        }
+                        Err(e) if attempt < 3 && is_transient_dns_error(&e) => {
+                            attempt += 1;
+                            std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             };
             let status = resp.status().as_u16();
             let loc = is_redirect_status(status)
@@ -4751,6 +4757,25 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
                 .read_to_end(&mut Vec::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn transient_dns_error_detection_matches_eai_again_only() {
+        let try_again = ureq::Error::Io(io::Error::other(
+            "failed to lookup address information: Try again",
+        ));
+        assert!(is_transient_dns_error(&try_again));
+
+        let temp_res = ureq::Error::Io(io::Error::other(
+            "Temporary failure in name resolution",
+        ));
+        assert!(is_transient_dns_error(&temp_res));
+
+        let refused = ureq::Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert!(!is_transient_dns_error(&refused));
     }
 
     #[test]

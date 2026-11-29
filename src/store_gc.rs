@@ -239,6 +239,11 @@ pub struct DiskUsage {
 pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
     let store = LocalStore::open(&paths.store)?;
     let cache = StepCache::open(&paths.steps)?;
+    let _ = store;
+    compute_du_inner(paths, &cache)
+}
+
+fn compute_du_inner(paths: &StatePaths, cache: &StepCache) -> Result<DiskUsage, Error> {
     let refs = read_refs(&paths.refs);
     let images = read_images(&paths.images);
     let indexes = read_indexes(&paths.indexes);
@@ -426,7 +431,6 @@ pub fn compute_du(paths: &StatePaths) -> Result<DiskUsage, Error> {
         + tree_bytes(&paths.store.join("tmp"))
         + tree_bytes(&paths.store.join("sandboxes"));
 
-    let _ = store;
     let total_bytes = layers_bytes
         + store_meta_bytes
         + unpacked_bytes
@@ -650,9 +654,9 @@ pub struct PruneReport {
 /// Reclaims unused layers, retired cache entries, temp files, and optionally
 /// all build caches or oldest entries down to `opts.keep_storage`.
 pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneReport, Error> {
-    let total_before = compute_du(paths)?.total_bytes;
     let store = LocalStore::open_for_prune(&paths.store)?;
     let cache = StepCache::open(&paths.steps)?;
+    let total_before = compute_du_inner(paths, &cache)?.total_bytes;
     let mut report = PruneReport {
         total_before,
         ..PruneReport::default()
@@ -660,8 +664,10 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
 
     // 1. Sweep stale temp files and dead-PID / unlocked sandbox leftovers.
     //    Coordinate with active `LocalStore` builds via `<store>/active-builds.lock`:
-    //    only sweep `<store>/tmp` blindly when `LOCK_EX | LOCK_NB` succeeds; while
-    //    any concurrent build holds `LOCK_SH`, prune only old (>= 1h) unheld entries.
+    //    acquire `LOCK_EX | LOCK_NB` and keep the guard held across the entire
+    //    destructive GC phase; while any concurrent build holds `LOCK_SH`, sweep only
+    //    old (>= 1h) unheld temp files and NEVER delete in-flight images, layers, or
+    //    `<store>/unpacked*` entries (`pend-*` / `eph-*` / newly pulled bases).
     let exclusive_build_guard = crate::standalone::try_exclusive_build_lock(&paths.store)
         .ok()
         .flatten();
@@ -674,7 +680,12 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
     crate::standalone::sweep_stale_sandboxes(&paths.store.join("sandboxes"), "step-");
     sweep_tmp_files(&paths.compressed, temp_min_age);
     sweep_tmp_files(&paths.registry_cache, temp_min_age);
-    drop(exclusive_build_guard);
+
+    if exclusive_build_guard.is_none() {
+        report.total_after = compute_du_inner(paths, &cache)?.total_bytes;
+        report.reclaimed_bytes = report.total_before.saturating_sub(report.total_after);
+        return Ok(report);
+    }
 
     // Determine which image/index IDs are pinned by `refs/`.
     let refs = read_refs(&paths.refs);
@@ -736,26 +747,26 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
 
     // 4. Enforce `--keep-storage` if total usage still exceeds the budget.
     if let Some(limit) = opts.keep_storage {
-        let mut cur = compute_du(paths)?.total_bytes;
+        let mut cur = compute_du_inner(paths, &cache)?.total_bytes;
         if cur > limit {
             report.removed_unpacked += clear_all_unpacked(paths);
-            cur = compute_du(paths)?.total_bytes;
+            cur = compute_du_inner(paths, &cache)?.total_bytes;
         }
         if cur > limit {
             report.removed_compressed += clear_dir_contents(&paths.compressed);
-            cur = compute_du(paths)?.total_bytes;
+            cur = compute_du_inner(paths, &cache)?.total_bytes;
         }
         if cur > limit {
             report.removed_registry_cache += clear_dir_contents(&paths.registry_cache);
-            cur = compute_du(paths)?.total_bytes;
+            cur = compute_du_inner(paths, &cache)?.total_bytes;
         }
         if cur > limit {
             report.removed_copy_index += prune_dir_oldest_first(&paths.copy_index, cur - limit);
-            cur = compute_du(paths)?.total_bytes;
+            cur = compute_du_inner(paths, &cache)?.total_bytes;
         }
         if cur > limit {
             report.removed_mounts += prune_dir_oldest_first(&paths.mounts_cache, cur - limit);
-            cur = compute_du(paths)?.total_bytes;
+            cur = compute_du_inner(paths, &cache)?.total_bytes;
         }
         if cur > limit {
             let mut records = cache.records();
@@ -776,7 +787,7 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
                     let before_layers = report.removed_layers;
                     remove_unreferenced_layers(paths, &store, &cache, &mut report)?;
                     if report.removed_layers > before_layers || cur > limit {
-                        cur = compute_du(paths)?.total_bytes;
+                        cur = compute_du_inner(paths, &cache)?.total_bytes;
                     }
                 }
             }
@@ -806,12 +817,12 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
                     report.removed_ids.push(format!("image:{}", img.id));
                 }
                 remove_unreferenced_layers(paths, &store, &cache, &mut report)?;
-                cur = compute_du(paths)?.total_bytes;
+                cur = compute_du_inner(paths, &cache)?.total_bytes;
             }
         }
     }
 
-    report.total_after = compute_du(paths)?.total_bytes;
+    report.total_after = compute_du_inner(paths, &cache)?.total_bytes;
     report.reclaimed_bytes = report.total_before.saturating_sub(report.total_after);
     Ok(report)
 }
@@ -1086,6 +1097,8 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
     let indexes = read_indexes(&paths.indexes);
     let mut removed = Vec::new();
 
+    let mut targeted_ids: BTreeSet<Digest> = BTreeSet::new();
+
     for target in targets {
         let mut matched_any = false;
         let normalized = crate::convert::reference::parse_normalized_named(target)
@@ -1097,6 +1110,10 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
                 || r.raw_ref == *target
                 || normalized.as_deref() == Some(r.raw_ref.as_str())
             {
+                targeted_ids.insert(r.id.clone());
+                for m in &r.manifests {
+                    targeted_ids.insert(m.clone());
+                }
                 if fs::remove_file(&r.path).is_ok() {
                     removed.push(format!("untagged {}", r.familiar));
                 }
@@ -1124,6 +1141,7 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
                 )));
             }
             for (is_idx, id) in id_matches {
+                targeted_ids.insert(id.clone());
                 for r in &refs {
                     if r.id == id || r.manifests.contains(&id) {
                         let _ = fs::remove_file(&r.path);
@@ -1146,9 +1164,12 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
         }
     }
 
-    // Remove unpinned image/index files left without refs and reclaim unreferenced layers.
-    let store = LocalStore::open(&paths.store)?;
-    let cache = StepCache::open(&paths.steps)?;
+    // Open without taking `LOCK_SH` so we can probe `LOCK_EX | LOCK_NB` against
+    // genuinely concurrent builds holding `active-builds.lock`.
+    let store = LocalStore::open_for_prune(&paths.store)?;
+    let exclusive_build_guard = crate::standalone::try_exclusive_build_lock(&paths.store)
+        .ok()
+        .flatten();
     let remaining_refs = read_refs(&paths.refs);
     let mut pinned: BTreeSet<Digest> = BTreeSet::new();
     for r in &remaining_refs {
@@ -1157,8 +1178,13 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
             pinned.insert(m.clone());
         }
     }
+    // Delete unpinned image/index metadata belonging to explicitly removed targets
+    // immediately; only sweep unrelated dangling metadata and reclaim shared
+    // layers / unpacked caches when NO concurrent build is active (`LOCK_EX`).
+    let can_sweep_all = exclusive_build_guard.is_some();
     for img in read_images(&paths.images) {
         if !pinned.contains(&img.id)
+            && (can_sweep_all || targeted_ids.contains(&img.id))
             && fs::remove_file(paths.images.join(format!("{}.json", img.id.hex()))).is_ok()
         {
             removed.push(format!("deleted {}", img.id));
@@ -1166,13 +1192,18 @@ pub fn remove_images(paths: &StatePaths, targets: &[String]) -> Result<Vec<Strin
     }
     for idx in read_indexes(&paths.indexes) {
         if !pinned.contains(&idx.id)
+            && (can_sweep_all || targeted_ids.contains(&idx.id))
             && fs::remove_file(paths.indexes.join(format!("{}.json", idx.id.hex()))).is_ok()
         {
             removed.push(format!("deleted {}", idx.id));
         }
     }
-    let mut gc_report = PruneReport::default();
-    remove_unreferenced_layers(paths, &store, &cache, &mut gc_report)?;
+    if exclusive_build_guard.is_some() {
+        let cache = StepCache::open(&paths.steps)?;
+        let mut gc_report = PruneReport::default();
+        remove_unreferenced_layers(paths, &store, &cache, &mut gc_report)?;
+    }
+    drop(exclusive_build_guard);
     Ok(removed)
 }
 
@@ -1716,6 +1747,97 @@ mod tests {
         prune_store(&paths, &PruneOptions::default()).unwrap();
         assert!(!active_tmp.exists(), "stale tmp must be swept when no build is active");
         assert!(!stage_tmp.exists(), "stale stage tmp must be swept when no build is active");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rmi_and_prune_preserve_in_flight_layers_and_unpacked_while_build_active() {
+        use crate::ports::{ImageRecord, LayerStore as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kf-gc-rmi-lock-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = ensure_state_paths(Some(&dir)).unwrap();
+
+        // Seed an existing tagged image (`victim:v1`) whose shared base layer is
+        // ALSO in use by a second concurrent build, plus an in-progress `pend-*` dir.
+        let tar_bytes = vec![0u8; 1024];
+        let shared_layer_d = Digest::of(&tar_bytes);
+        let setup_store = LocalStore::open(&paths.store).unwrap();
+        let lid = setup_store
+            .import_layer(&shared_layer_d, &mut |w| {
+                w.write_all(&tar_bytes)?;
+                Ok(())
+            })
+            .unwrap();
+        let cfg = serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [shared_layer_d.as_str()] },
+        })
+        .to_string()
+        .into_bytes();
+        let _victim_id = setup_store
+            .record_image(ImageRecord {
+                config: cfg,
+                layers: vec![lid],
+                names: vec!["docker.io/library/victim:v1".into()],
+            })
+            .unwrap();
+        drop(setup_store);
+
+        let unpacked_shared = paths.unpacked.join(shared_layer_d.hex());
+        fs::create_dir_all(&unpacked_shared).unwrap();
+        fs::write(paths.unpacked.join(format!("{}.done", shared_layer_d.hex())), shared_layer_d.as_str()).unwrap();
+        let live_pend = paths.unpacked.join("pend-deadbeef");
+        fs::create_dir_all(&live_pend).unwrap();
+        fs::write(live_pend.join("openssl"), b"elf").unwrap();
+
+        // Simulate an active build holding `LOCK_SH` on `active-builds.lock`.
+        let live_build = LocalStore::open(&paths.store).unwrap();
+        let removed = remove_images(&paths, &["victim:v1".into()]).unwrap();
+        assert!(!removed.is_empty());
+        assert!(list_images(&paths).unwrap().is_empty(), "victim tag/image must be removed");
+        assert!(
+            paths.layers.join(format!("{}.tar", shared_layer_d.hex())).is_file(),
+            "concurrent rmi must NOT delete shared layer tar while active build holds LOCK_SH"
+        );
+        assert!(
+            unpacked_shared.is_dir(),
+            "concurrent rmi must NOT delete shared unpacked dir while active build holds LOCK_SH"
+        );
+        assert!(
+            live_pend.is_dir(),
+            "concurrent rmi must NOT delete live pend-* dir while active build holds LOCK_SH"
+        );
+
+        prune_store(
+            &paths,
+            &PruneOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            paths.layers.join(format!("{}.tar", shared_layer_d.hex())).is_file()
+                && unpacked_shared.is_dir()
+                && live_pend.is_dir(),
+            "concurrent prune --all must preserve active build layers and unpacked dirs"
+        );
+
+        // Once the concurrent build exits (`LOCK_SH` released), prune reclaims them cleanly.
+        drop(live_build);
+        prune_store(&paths, &PruneOptions::default()).unwrap();
+        assert!(
+            !paths.layers.join(format!("{}.tar", shared_layer_d.hex())).exists(),
+            "idle prune must reclaim unreferenced layer tar"
+        );
+        assert!(!unpacked_shared.exists(), "idle prune must reclaim orphaned unpacked dir");
+        assert!(!live_pend.exists(), "idle prune must reclaim leftover pend-* dir");
         let _ = fs::remove_dir_all(&dir);
     }
 }

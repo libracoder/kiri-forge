@@ -2228,6 +2228,7 @@ mod linux {
                     "ok": true,
                     "exit_code": done.exit_code,
                     "used_overlay": done.used_overlay,
+                    "used_userxattr": done.xattr_ns == OverlayXattrNs::User,
                     "stubs": done.stubs,
                     "before": done.before_snapshot,
                     "failure": done.failure,
@@ -2290,6 +2291,14 @@ mod linux {
         }
 
         let used_overlay = pid1_val["used_overlay"].as_bool().unwrap_or(true);
+        let used_userxattr = pid1_val["used_userxattr"]
+            .as_bool()
+            .unwrap_or(effective_userns);
+        let xattr_ns = if used_userxattr {
+            OverlayXattrNs::User
+        } else {
+            OverlayXattrNs::Trusted
+        };
         let stubs: Vec<(String, bool)> = pid1_val["stubs"]
             .as_array()
             .into_iter()
@@ -2303,10 +2312,10 @@ mod linux {
         // concurrently on `Pipelined` stages! Inside any userns (`in_userns` or outer
         // userns `!init_root`), `.prebuilt.tar` is built here while `CAP_DAC_OVERRIDE`
         // inside the userns is active so mode-0000 files never hit `EACCES`.
-        if should_stage_upper_outside_userns(used_overlay, in_userns, init_root) {
+        if !used_userxattr && should_stage_upper_outside_userns(used_overlay, in_userns, init_root) {
             cleanup_mount_stubs(&upper_dir, &stubs);
             let _ = fs::set_permissions(&upper_dir, fs::Permissions::from_mode(0o755));
-            strip_non_opaque_overlay_xattrs(&upper_dir);
+            strip_non_opaque_overlay_xattrs(&upper_dir, xattr_ns);
             let store_tmp = spec.store_root.join("tmp");
             if create_private_dir(&store_tmp).is_ok() {
                 let staged_dir = store_tmp.join(format!(
@@ -2341,18 +2350,18 @@ mod linux {
 
         let diff_id = if used_overlay {
             cleanup_mount_stubs(&upper_dir, &stubs);
-            let d = build_tar_from_overlay_upper(&upper_dir, &tar_out_path)
+            let d = build_tar_from_overlay_upper(&upper_dir, &tar_out_path, xattr_ns)
                 .map_err(|e| (false, format!("archive overlay upper: {e}")))?;
             // Adopt `<upper>` directly into `<unpacked_root>/<hex>` in O(1) rename so
             // subsequent `RUN` steps mount this layer without re-unpacking!
-            let _ = adopt_upper_dir(&unpacked_root, &d, &upper_dir);
+            let _ = adopt_upper_dir(&unpacked_root, &d, &upper_dir, xattr_ns);
             d
         } else {
             cleanup_mount_stubs(&merged_dir, &stubs);
             let before = deserialize_snapshot(&pid1_val["before"]);
             let d = build_tar_from_tree_diff(&merged_dir, &upper_dir, &before, &tar_out_path)
                 .map_err(|e| (false, format!("archive diff upper: {e}")))?;
-            let _ = adopt_upper_dir(&unpacked_root, &d, &upper_dir);
+            let _ = adopt_upper_dir(&unpacked_root, &d, &upper_dir, xattr_ns);
             d
         };
 
@@ -2387,9 +2396,57 @@ mod linux {
 
     // ---- Container PID 1 Setup, `pivot_root`, Hardening & Supervision ----
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum OverlayXattrNs {
+        Trusted,
+        User,
+        Any,
+    }
+
+    impl OverlayXattrNs {
+        pub(super) fn is_opaque(self, name: &str) -> bool {
+            match self {
+                OverlayXattrNs::Trusted => name == "trusted.overlay.opaque",
+                OverlayXattrNs::User => name == "user.overlay.opaque",
+                OverlayXattrNs::Any => {
+                    name == "trusted.overlay.opaque" || name == "user.overlay.opaque"
+                }
+            }
+        }
+
+        fn is_redirect(self, name: &str) -> bool {
+            match self {
+                OverlayXattrNs::Trusted => name == "trusted.overlay.redirect",
+                OverlayXattrNs::User => name == "user.overlay.redirect",
+                OverlayXattrNs::Any => {
+                    name == "trusted.overlay.redirect" || name == "user.overlay.redirect"
+                }
+            }
+        }
+
+        fn keep_on_adopt(self, name: &[u8]) -> bool {
+            match self {
+                OverlayXattrNs::Trusted => {
+                    matches!(name, b"trusted.overlay.opaque" | b"trusted.overlay.whiteout")
+                }
+                OverlayXattrNs::User => {
+                    matches!(name, b"user.overlay.opaque" | b"user.overlay.whiteout")
+                }
+                OverlayXattrNs::Any => matches!(
+                    name,
+                    b"trusted.overlay.opaque"
+                        | b"user.overlay.opaque"
+                        | b"trusted.overlay.whiteout"
+                        | b"user.overlay.whiteout"
+                ),
+            }
+        }
+    }
+
     struct Pid1Outcome {
         exit_code: i32,
         used_overlay: bool,
+        xattr_ns: OverlayXattrNs,
         stubs: Vec<(String, bool)>,
         before_snapshot: Value,
         failure: Option<String>,
@@ -2696,7 +2753,7 @@ mod linux {
         remount_private_root().map_err(|e| (true, format_mount_refusal(&e, in_userns)))?;
 
         // 1. Mount container root (`overlayfs`, or hardlink-tree + bind mount fallback).
-        let (used_overlay, before_snapshot) = mount_container_rootfs(
+        let (used_overlay, xattr_ns, before_snapshot) = mount_container_rootfs(
             &spec.sandbox_dir,
             root_unpacked,
             any_wh_marker,
@@ -2770,6 +2827,7 @@ mod linux {
         Ok(Pid1Outcome {
             exit_code,
             used_overlay,
+            xattr_ns,
             stubs,
             before_snapshot,
             failure,
@@ -2784,7 +2842,7 @@ mod linux {
         work_dir: &Path,
         merged_dir: &Path,
         in_userns: bool,
-    ) -> io::Result<(bool, Value)> {
+    ) -> io::Result<(bool, OverlayXattrNs, Value)> {
         // Deduplicate identical layers keeping the topmost occurrence (`root_unpacked`
         // is bottom-first, while `overlayfs` `lowerdir=` requires top-first).
         let mut lowers_top_first: Vec<String> = Vec::with_capacity(root_unpacked.len().max(1));
@@ -2811,16 +2869,14 @@ mod linux {
             lowers_top_first.push(empty.to_string_lossy().into_owned());
         }
 
-        if mount_overlay_rw(
+        if let Ok(xattr_ns) = mount_overlay_rw(
             merged_dir,
             &lowers_top_first,
             upper_dir,
             work_dir,
             in_userns,
-        )
-        .is_ok()
-        {
-            return Ok((true, Value::Null));
+        ) {
+            return Ok((true, xattr_ns, Value::Null));
         }
 
         // Clean fallback when the backing filesystem rejects `overlayfs` (e.g. nested
@@ -2842,7 +2898,12 @@ mod linux {
             libc::MS_BIND | libc::MS_REC,
             None,
         )?;
-        Ok((false, serialize_snapshot(&snap)))
+        let default_ns = if in_userns {
+            OverlayXattrNs::User
+        } else {
+            OverlayXattrNs::Trusted
+        };
+        Ok((false, default_ns, serialize_snapshot(&snap)))
     }
 
     fn mount_overlay_rw(
@@ -2851,7 +2912,7 @@ mod linux {
         upper: &Path,
         work: &Path,
         in_userns: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<OverlayXattrNs> {
         const USERXATTR_SETS: &[&str] = &[
             ",userxattr,index=off,redirect_dir=nofollow,metacopy=off,volatile",
             ",userxattr,index=off,redirect_dir=nofollow,metacopy=off",
@@ -2877,7 +2938,7 @@ mod linux {
         ];
 
         let base_rest = format!(",upperdir={},workdir={}", upper.display(), work.display());
-        let try_sets = |sets: &[&str]| -> Result<(), io::Error> {
+        let try_sets = |sets: &[&str]| -> Result<OverlayXattrNs, io::Error> {
             let mut last_err = None;
             for feat in sets {
                 // `overlayfs` requires `workdir` to be empty on each mount attempt
@@ -2891,7 +2952,11 @@ mod linux {
                             last_err = Some(io::Error::from_raw_os_error(libc::EROFS));
                             continue;
                         }
-                        return Ok(());
+                        return Ok(if feat.contains("userxattr") {
+                            OverlayXattrNs::User
+                        } else {
+                            OverlayXattrNs::Trusted
+                        });
                     }
                     Err(e) => last_err = Some(e),
                 }
@@ -2903,7 +2968,7 @@ mod linux {
             return try_sets(USERXATTR_SETS);
         }
         match try_sets(ROOT_SETS) {
-            Ok(()) => Ok(()),
+            Ok(ns) => Ok(ns),
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -3938,7 +4003,11 @@ mod linux {
         xattrs: Vec<(String, Vec<u8>)>,
     }
 
-    fn unpack_tar_into_dir(tar_path: &Path, dest: &Path, in_userns: bool) -> io::Result<bool> {
+    pub(super) fn unpack_tar_into_dir(
+        tar_path: &Path,
+        dest: &Path,
+        in_userns: bool,
+    ) -> io::Result<bool> {
         let file = File::open(tar_path)?;
         let mut archive = tar::Archive::new(file);
         let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
@@ -3979,8 +4048,8 @@ mod linux {
                 if wh_rest == b".wh..opq" {
                     let set_trusted = !in_userns
                         && set_xattr_nofollow(&parent, c"trusted.overlay.opaque", b"y").is_ok();
-                    let set_user =
-                        set_xattr_nofollow(&parent, c"user.overlay.opaque", b"y").is_ok();
+                    let set_user = !set_trusted
+                        && set_xattr_nofollow(&parent, c"user.overlay.opaque", b"y").is_ok();
                     if !set_trusted && !set_user {
                         fs::write(parent.join(".wh..wh..opq"), b"")?;
                         has_wh_markers = true;
@@ -4394,7 +4463,9 @@ mod linux {
                 continue;
             }
             let m = e.path().symlink_metadata()?;
-            if (m.file_type().is_char_device() && m.rdev() == 0) || has_whiteout_xattr(&e.path()) {
+            if (m.file_type().is_char_device() && m.rdev() == 0)
+                || has_whiteout_xattr(&e.path(), OverlayXattrNs::Any)
+            {
                 force_remove_all(&dst_dir.join(&name));
             }
         }
@@ -4407,7 +4478,9 @@ mod linux {
             }
             let src = e.path();
             let m = src.symlink_metadata()?;
-            if (m.file_type().is_char_device() && m.rdev() == 0) || has_whiteout_xattr(&src) {
+            if (m.file_type().is_char_device() && m.rdev() == 0)
+                || has_whiteout_xattr(&src, OverlayXattrNs::Any)
+            {
                 continue;
             }
             let dst = dst_dir.join(&name);
@@ -4599,7 +4672,14 @@ mod linux {
 
         let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
         let mut tar_inodes: HashMap<(u64, u64), String> = HashMap::new();
-        walk_overlay_upper_inner(upper, "", false, &mut tar_inodes, &mut items)?;
+        walk_overlay_upper_inner(
+            upper,
+            "",
+            false,
+            OverlayXattrNs::Any,
+            &mut tar_inodes,
+            &mut items,
+        )?;
         for r in &removed {
             check_layer_rel_path(r)?;
             items.insert(sort_key(r), OverlayItem::Whiteout(r.clone()));
@@ -4982,7 +5062,14 @@ mod linux {
     pub fn write_overlay_upper_tar(upper_dir: &Path, out: &mut dyn Write) -> Result<(), Error> {
         let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
         let mut inodes: HashMap<(u64, u64), String> = HashMap::new();
-        walk_overlay_upper_inner(upper_dir, "", true, &mut inodes, &mut items)?;
+        walk_overlay_upper_inner(
+            upper_dir,
+            "",
+            true,
+            OverlayXattrNs::Any,
+            &mut inodes,
+            &mut items,
+        )?;
         let mut head = Vec::with_capacity(3 * layertar::BLOCK);
         for item in items.values() {
             item.write_to(out, &mut head)?;
@@ -4991,10 +5078,14 @@ mod linux {
         Ok(())
     }
 
-    fn build_tar_from_overlay_upper(upper_dir: &Path, tar_out: &Path) -> Result<Digest, Error> {
+    pub(super) fn build_tar_from_overlay_upper(
+        upper_dir: &Path,
+        tar_out: &Path,
+        xattr_ns: OverlayXattrNs,
+    ) -> Result<Digest, Error> {
         let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
         let mut inodes: HashMap<(u64, u64), String> = HashMap::new();
-        walk_overlay_upper_inner(upper_dir, "", true, &mut inodes, &mut items)?;
+        walk_overlay_upper_inner(upper_dir, "", true, xattr_ns, &mut inodes, &mut items)?;
         write_items_to_hashed_tar(&items, tar_out)
     }
 
@@ -5036,6 +5127,7 @@ mod linux {
         root: &Path,
         rel: &str,
         overlay_whiteouts: bool,
+        xattr_ns: OverlayXattrNs,
         seen_inodes: &mut HashMap<(u64, u64), String>,
         items: &mut BTreeMap<Vec<Vec<u8>>, OverlayItem>,
     ) -> Result<(), Error> {
@@ -5067,7 +5159,8 @@ mod linux {
             }
 
             if overlay_whiteouts
-                && ((ft.is_char_device() && m.rdev() == 0) || has_whiteout_xattr(&full))
+                && ((ft.is_char_device() && m.rdev() == 0)
+                    || has_whiteout_xattr(&full, xattr_ns))
             {
                 check_layer_rel_path(&path)?;
                 items.insert(sort_key(&path), OverlayItem::Whiteout(path));
@@ -5076,7 +5169,7 @@ mod linux {
 
             check_layer_rel_path(&path)?;
 
-            let (opaque, has_redirect, xattrs) = inspect_entry_xattrs(&full)?;
+            let (opaque, has_redirect, xattrs) = inspect_entry_xattrs(&full, xattr_ns)?;
             if has_redirect {
                 return Err(Error::Refused(format!(
                     "/{path}: overlayfs redirect attribute in upperdir is not supported"
@@ -5099,7 +5192,14 @@ mod linux {
                         xattrs,
                     },
                 );
-                walk_overlay_upper_inner(root, &path, overlay_whiteouts, seen_inodes, items)?;
+                walk_overlay_upper_inner(
+                    root,
+                    &path,
+                    overlay_whiteouts,
+                    xattr_ns,
+                    seen_inodes,
+                    items,
+                )?;
             } else if ft.is_symlink() {
                 let target = fs::read_link(&full)?.into_os_string().into_vec();
                 items.insert(
@@ -5213,7 +5313,7 @@ mod linux {
             force_remove_all(&dst);
         }
         let _ = fs::set_permissions(upper_dir, fs::Permissions::from_mode(0o755));
-        strip_non_opaque_overlay_xattrs(upper_dir);
+        strip_non_opaque_overlay_xattrs(upper_dir, OverlayXattrNs::Trusted);
         let has_wh = dir_contains_wh_marker(upper_dir);
         fs::rename(upper_dir, &dst)?;
         Ok((dst, has_wh))
@@ -5226,7 +5326,7 @@ mod linux {
             force_remove_all(staged_dir);
             return;
         }
-        let _ = adopt_upper_dir(unpacked_root, diff_id, staged_dir);
+        let _ = adopt_upper_dir(unpacked_root, diff_id, staged_dir, OverlayXattrNs::Trusted);
     }
 
     /// Adopts `upper_dir` into `unpacked_root/<hex>` for persistent reuse by
@@ -5240,7 +5340,7 @@ mod linux {
             force_remove_all(upper_dir);
             return;
         }
-        if adopt_upper_dir(unpacked_root, diff_id, upper_dir).is_err() {
+        if adopt_upper_dir(unpacked_root, diff_id, upper_dir, OverlayXattrNs::Trusted).is_err() {
             force_remove_all(upper_dir);
         }
     }
@@ -5267,10 +5367,15 @@ mod linux {
             return;
         };
         let _ = create_private_dir(&root);
-        let _ = adopt_upper_dir(&root, diff_id, upper_dir);
+        let _ = adopt_upper_dir(&root, diff_id, upper_dir, OverlayXattrNs::Trusted);
     }
 
-    fn adopt_upper_dir(unpacked_root: &Path, diff_id: &Digest, upper_dir: &Path) -> io::Result<()> {
+    fn adopt_upper_dir(
+        unpacked_root: &Path,
+        diff_id: &Digest,
+        upper_dir: &Path,
+        xattr_ns: OverlayXattrNs,
+    ) -> io::Result<()> {
         let hex = diff_id.hex();
         let final_dir = unpacked_root.join(hex);
         let done_mark = unpacked_root.join(format!("{hex}.done"));
@@ -5284,7 +5389,7 @@ mod linux {
             force_remove_all(&final_dir);
         }
         let _ = fs::set_permissions(upper_dir, fs::Permissions::from_mode(0o755));
-        strip_non_opaque_overlay_xattrs(upper_dir);
+        strip_non_opaque_overlay_xattrs(upper_dir, xattr_ns);
         let has_wh = dir_contains_wh_marker(upper_dir);
         fs::rename(upper_dir, &final_dir)?;
         let wh_mark = unpacked_root.join(format!("{hex}.wh"));
@@ -5311,18 +5416,12 @@ mod linux {
         false
     }
 
-    fn strip_non_opaque_overlay_xattrs(root: &Path) {
+    pub(super) fn strip_non_opaque_overlay_xattrs(root: &Path, xattr_ns: OverlayXattrNs) {
         let Ok(c) = cstr_path(root) else { return };
         if let Ok(names) = list_xattr_names_nofollow(&c) {
             for name in names {
                 let b = name.as_bytes();
-                let keep = matches!(
-                    b,
-                    b"trusted.overlay.opaque"
-                        | b"user.overlay.opaque"
-                        | b"trusted.overlay.whiteout"
-                        | b"user.overlay.whiteout"
-                );
+                let keep = xattr_ns.keep_on_adopt(b);
                 let strip = !keep
                     && (b.starts_with(b"trusted.overlay.") || b.starts_with(b"user.overlay."));
                 if strip && let Ok(k) = CString::new(b) {
@@ -5334,7 +5433,7 @@ mod linux {
         if let Ok(rd) = fs::read_dir(root) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    strip_non_opaque_overlay_xattrs(&e.path());
+                    strip_non_opaque_overlay_xattrs(&e.path(), xattr_ns);
                 }
             }
         }
@@ -5946,11 +6045,16 @@ mod linux {
         false
     }
 
-    fn has_whiteout_xattr(path: &Path) -> bool {
+    fn has_whiteout_xattr(path: &Path, xattr_ns: OverlayXattrNs) -> bool {
         let Ok(c) = cstr_path(path) else {
             return false;
         };
-        for key in [c"trusted.overlay.whiteout", c"user.overlay.whiteout"] {
+        let keys: &[&CStr] = match xattr_ns {
+            OverlayXattrNs::Trusted => &[c"trusted.overlay.whiteout"],
+            OverlayXattrNs::User => &[c"user.overlay.whiteout"],
+            OverlayXattrNs::Any => &[c"trusted.overlay.whiteout", c"user.overlay.whiteout"],
+        };
+        for key in keys {
             // SAFETY: null buffer queries presence/length of xattr.
             let n = unsafe { libc::lgetxattr(c.as_ptr(), key.as_ptr(), std::ptr::null_mut(), 0) };
             if n >= 0 {
@@ -5992,7 +6096,10 @@ mod linux {
 
     /// Reads xattrs of `path` returning `(is_opaque, has_redirect, kept_sorted_xattrs)`.
     #[allow(clippy::type_complexity)]
-    fn inspect_entry_xattrs(path: &Path) -> Result<(bool, bool, Vec<(String, Vec<u8>)>), Error> {
+    fn inspect_entry_xattrs(
+        path: &Path,
+        xattr_ns: OverlayXattrNs,
+    ) -> Result<(bool, bool, Vec<(String, Vec<u8>)>), Error> {
         let c = cstr_path(path)?;
         let names = list_xattr_names_nofollow(&c)?;
         let mut opaque = false;
@@ -6018,15 +6125,11 @@ mod linux {
             }
             val.truncate(got as usize);
 
-            if (name == "trusted.overlay.opaque" || name == "user.overlay.opaque")
-                && val.as_slice() == b"y"
-            {
+            if xattr_ns.is_opaque(&name) && val.as_slice() == b"y" {
                 opaque = true;
                 continue;
             }
-            if (name == "trusted.overlay.redirect" || name == "user.overlay.redirect")
-                && !val.is_empty()
-            {
+            if xattr_ns.is_redirect(&name) && !val.is_empty() {
                 redirect = true;
                 continue;
             }
@@ -6040,7 +6143,7 @@ mod linux {
     }
 
     fn copy_user_xattrs(src: &Path, dst: &Path) {
-        if let Ok((_, _, xattrs)) = inspect_entry_xattrs(src) {
+        if let Ok((_, _, xattrs)) = inspect_entry_xattrs(src, OverlayXattrNs::Any) {
             apply_xattrs_nofollow(dst, &xattrs);
         }
     }
@@ -6500,5 +6603,109 @@ mod tests {
             matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData),
             "unexpected error for swapped/unlinked inode: {err:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_xattr_ns_ignores_foreign_opaque_and_unpack_avoids_dual_xattrs() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = ScratchDir::new("ovl-ns");
+        let upper = dir.0.join("upper");
+        let etc_nginx = upper.join("etc/nginx");
+        fs::create_dir_all(&etc_nginx).unwrap();
+        let dir_c = std::ffi::CString::new(etc_nginx.as_os_str().as_bytes()).unwrap();
+
+        // Simulate `user.overlay.opaque=y` copied up from a lowerdir during a root (`Trusted`) overlayfs run.
+        let rc = unsafe {
+            libc::lsetxattr(
+                dir_c.as_ptr(),
+                c"user.overlay.opaque".as_ptr(),
+                b"y".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        if rc == 0 {
+            let tar_out = dir.0.join("trusted.tar");
+            super::linux::build_tar_from_overlay_upper(
+                &upper,
+                &tar_out,
+                super::linux::OverlayXattrNs::Trusted,
+            )
+            .unwrap();
+            let bytes = fs::read(&tar_out).unwrap();
+            let mut ar = tar::Archive::new(bytes.as_slice());
+            let names: Vec<String> = ar
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !names.iter().any(|n| n.ends_with(".wh..wh..opq")),
+                "Trusted mode must not emit .wh..wh..opq from foreign user.overlay.opaque: {names:?}"
+            );
+
+            // Stripping in Trusted mode drops foreign `user.overlay.opaque`.
+            super::linux::strip_non_opaque_overlay_xattrs(
+                &upper,
+                super::linux::OverlayXattrNs::Trusted,
+            );
+            let sz = unsafe {
+                libc::lgetxattr(
+                    dir_c.as_ptr(),
+                    c"user.overlay.opaque".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert!(sz < 0, "expected user.overlay.opaque to be stripped in Trusted mode");
+        }
+
+        // Verify `unpack_tar_into_dir` never writes both `trusted.overlay.opaque` and `user.overlay.opaque`.
+        let mut tar_b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(0);
+        h.set_cksum();
+        tar_b
+            .append_data(&mut h, "etc/nginx/.wh..wh..opq", std::io::empty())
+            .unwrap();
+        let tar_bytes = tar_b.into_inner().unwrap();
+        let opq_tar = dir.0.join("opq.tar");
+        fs::write(&opq_tar, &tar_bytes).unwrap();
+        let unpacked = dir.0.join("unpacked");
+        fs::create_dir_all(&unpacked).unwrap();
+        // SAFETY: `geteuid` has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let _ = super::linux::unpack_tar_into_dir(&opq_tar, &unpacked, !is_root).unwrap();
+        let unpacked_c = std::ffi::CString::new(
+            unpacked.join("etc/nginx").as_os_str().as_bytes(),
+        )
+        .unwrap();
+        // SAFETY: valid CString paths.
+        let has_trusted = unsafe {
+            libc::lgetxattr(
+                unpacked_c.as_ptr(),
+                c"trusted.overlay.opaque".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            ) >= 0
+        };
+        // SAFETY: valid CString paths.
+        let has_user = unsafe {
+            libc::lgetxattr(
+                unpacked_c.as_ptr(),
+                c"user.overlay.opaque".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            ) >= 0
+        };
+        assert!(!(has_trusted && has_user), "must never set both trusted and user opaque xattrs");
+
+        assert!(super::linux::OverlayXattrNs::Trusted.is_opaque("trusted.overlay.opaque"));
+        assert!(!super::linux::OverlayXattrNs::Trusted.is_opaque("user.overlay.opaque"));
+        assert!(super::linux::OverlayXattrNs::User.is_opaque("user.overlay.opaque"));
+        assert!(!super::linux::OverlayXattrNs::User.is_opaque("trusted.overlay.opaque"));
     }
 }
