@@ -111,7 +111,7 @@ put the file and the link in any folder on your `PATH`, such as
 `kfg` is the command you type. `kiri-forge` is the same program under its
 long name: it is what the release file holds, and what Kiri's engine looks
 for. Each shows its own name in its help and messages, and they share one
-store. In 0.1.0 the help still says `kiri-forge` under either name.
+store.
 
 If you would rather type `forge`, `alias forge=kfg` in your `~/.bashrc` or
 `~/.zshrc` does it. Skip that if you use Foundry, whose command is also called
