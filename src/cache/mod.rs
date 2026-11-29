@@ -589,9 +589,10 @@ impl StepCache {
         Ok(())
     }
 
-    /// Imports a batch of external cache entries (for `--cache-from`) atomically.
-    /// Existing keys whose layers are still present in `store` are preserved;
-    /// returns the number of newly recorded entries.
+    /// Imports external cache entries (for `--cache-from`) as one write.
+    /// Existing keys whose layers are still in `store` are kept; returns how
+    /// many entries were recorded. Durable before returning unless deferred
+    /// durability is on, when [`StepCache::flush`] makes it durable.
     pub fn record_imported(
         &self,
         items: &[(CacheKey, CacheEntry, Option<u64>)],
@@ -660,7 +661,8 @@ impl StepCache {
     }
 
     /// Removes the entries of `keys` (their layers retired) and returns the
-    /// keys it had. Durable before returning.
+    /// keys it had. Durable before returning unless deferred durability is
+    /// on, when [`StepCache::flush`] makes it durable.
     pub fn remove(&self, keys: &[CacheKey]) -> Result<Vec<CacheKey>, Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -676,7 +678,8 @@ impl StepCache {
     }
 
     /// Stops listing `layers` as retired (removed from the store, or kept
-    /// by an image). Durable before returning.
+    /// by an image). Durable before returning unless deferred durability is
+    /// on, when [`StepCache::flush`] makes it durable.
     pub fn forget_retired(&self, layers: &[Digest]) -> Result<(), Error> {
         let mut book = self.lock();
         let before = book.clone();
@@ -698,15 +701,25 @@ impl StepCache {
         self.len() == 0
     }
 
-    /// Turns deferred durability on or off. On, a write is a temp file and
-    /// a rename with no fsync, and the caller calls [`StepCache::flush`]
-    /// once after the build. Off (the default), every write is durable
-    /// before it returns. A crash before the flush costs at most cache
-    /// hits, never a wrong result: see the module text. This is sound only
-    /// if the caller flushes its layers before [`StepCache::flush`], and a
-    /// store that defers layer durability distrusts unflushed layers across
-    /// boots. Turning it off does not flush earlier deferred writes; the
-    /// next durable write does, since the file is the whole book.
+    /// Turns deferred durability on or off for this cache. On, every write
+    /// (`record`, `record_first`, `record_imported`, `remove`,
+    /// `forget_retired`, and dropping a missing layer on lookup) writes a
+    /// temp file and renames it without fsync, and the caller calls
+    /// [`StepCache::flush`] to make it durable. Off (the default), every
+    /// write is durable before it returns. A crash before the flush costs at
+    /// most cache hits, never a wrong result: see the module text.
+    ///
+    /// Set this once for the whole [`StepCache`], not per build across
+    /// concurrent builds sharing it. While it is on, the caller must flush
+    /// the store's layers before [`StepCache::flush`], a store that defers
+    /// layer durability must distrust unflushed layers across boots, and the
+    /// caller should call [`StepCache::flush`] after each build (including
+    /// one that fails or is cancelled after recording steps, or that imported
+    /// entries with `--cache-from`) and after pruning (`remove` or
+    /// `forget_retired`). Turning it off does not flush earlier deferred
+    /// writes on its own: calling [`StepCache::flush`], or making the next
+    /// durable write, makes them durable, since the file holds the whole
+    /// book.
     pub fn set_deferred_durability(&self, on: bool) {
         self.deferred.store(on, Ordering::SeqCst);
     }
@@ -724,7 +737,8 @@ impl StepCache {
                 f.sync_all()?;
                 self.syncs.fetch_add(1, Ordering::SeqCst);
             }
-            // No file (it was reset): nothing of it to make durable.
+            // If `self.path` was removed outside the cache after a deferred
+            // write, syncing the folder below makes that removal durable too.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
