@@ -94,6 +94,31 @@ for daemonless builds.
 The Dockerfile rules follow BuildKit (v0.33.1), so that a build gives the
 same result as `docker build` does, byte for byte where it can.
 
+## Limitations
+
+These are the places where Forge does not yet do what BuildKit does.
+
+- **Other frontends.** Forge builds Dockerfiles with the built-in frontend
+  only (`# syntax=docker/dockerfile:1`, up to `1.27.1`). A `# syntax=` line or
+  `BUILDKIT_SYNTAX` build arg naming any other frontend image is not run, and
+  neither are `docker buildx bake` files.
+- **Cache backends.** `--cache-from` takes `type=local` and `type=registry`;
+  `--cache-to` takes `type=local`, `type=inline` and `type=registry`. Others,
+  such as `type=gha` and `type=s3`, are refused with
+  `"unsupported --cache-from type"` or `"unsupported --cache-to type"`.
+- **RUN for another CPU architecture.** Standalone `kiri-forge` builds
+  multi-platform images with only `COPY`/`ADD` steps on any host. Foreign `RUN`
+  steps need an enabled Linux `binfmt_misc` emulator with the `F` (`fix-binary`)
+  flag, as `qemu-user-static` installs; Forge does not ship emulators.
+- **RUN needs Linux.** On macOS, standalone `kiri-forge` cannot run `RUN`
+  steps alone (they need Linux namespaces); inside Kiri the engine runs them.
+
+The standalone store keeps unpacked layers under `<store>/unpacked` beside the
+layer tars so `RUN` mounts are fast; this uses extra disk until
+`kiri-forge prune`. Forge removes build-engine overhead, not the work inside a
+step: a long compile or download in a cold `RUN` takes about as long as with
+BuildKit.
+
 ## Use
 
 Run `kiri-forge` directly:
