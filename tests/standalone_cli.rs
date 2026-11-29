@@ -892,11 +892,13 @@ fn standalone_load_fails_when_no_engine_answers_and_loads_when_one_does() {
         }
     }
 
-    let missing = format!("unix://{}", short_sock("missing").display());
+    let missing_sock = short_sock("missing");
+    let missing = format!("unix://{}", missing_sock.display());
     let out = build(Some(&missing), None);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(stderr.contains("load-app:1 was built but not loaded into the engine at"), "{stderr}");
+    assert!(stderr.contains(&missing_sock.display().to_string()), "{stderr}");
 
     // An engine that answers still gets the image.
     let engine_sock = short_sock("engine");

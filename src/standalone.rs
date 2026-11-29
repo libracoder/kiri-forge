@@ -3180,8 +3180,10 @@ fn engine_socket_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-/// Lists, for an error message, every place `discover_engine_socket_in` looks
-/// for an engine, in the order it looks.
+/// Lists, for an error message, the places `discover_engine_socket_in` looks
+/// for an engine, in the order it looks: `DOCKER_HOST`, `KIRI_SOCKET` and the
+/// docker context by name, then the usual sockets as `/var/run/docker.sock`
+/// and a count of the others.
 pub(crate) fn engine_search_places_in(
     docker_host: Option<&str>,
     kiri_socket: Option<&str>,
@@ -3205,7 +3207,9 @@ pub(crate) fn engine_search_places_in(
     let usual = engine_socket_candidates(home);
     let known = Path::new("/var/run/docker.sock");
     if usual.len() > 1 && usual.iter().any(|p| p == known) {
-        places.push(format!("{} and {} other usual sockets", known.display(), usual.len() - 1));
+        let others = usual.len() - 1;
+        let noun = if others == 1 { "socket" } else { "sockets" };
+        places.push(format!("{} and {others} other usual {noun}", known.display()));
     } else {
         places.extend(usual.iter().map(|p| p.display().to_string()));
     }
