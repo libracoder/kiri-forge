@@ -139,6 +139,16 @@ cargo build --release
 sudo install -m 0755 target/release/kfg target/release/kiri-forge /usr/local/bin/
 ```
 
+### Update it
+
+```sh
+kfg update --check    # see whether a newer release is out
+kfg update            # verify and install it (add sudo if installed in /usr/local/bin)
+```
+
+If you installed with Homebrew, run `brew upgrade kiri-forge` instead; inside
+Kiri, run `kiri builder update`.
+
 ### Remove it
 
 Forge is a file, a link and a folder, so removing it is deleting those. There

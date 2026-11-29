@@ -38,6 +38,7 @@ use kiri_forge::store_gc::{
     format_prune_text, images_to_json, list_images, parse_byte_size, prune_store, prune_to_json,
     remove_images,
 };
+use kiri_forge::update::{self, UpdateError};
 use kiri_forge::worker::{self, BUILD_STACK};
 
 const HELP_MAIN: &str = "\
@@ -51,6 +52,7 @@ Commands:
   rmi        Remove one or more images from the standalone store
   du         Show standalone build cache and image disk usage
   prune      Reclaim unused standalone build cache and dangling storage
+  update     Check for or install a newer kiri-forge release
   worker     Run the persistent Unix-socket RPC worker daemon for Kiri
   version    Print the kiri-forge version and protocol metadata
   help       Show help for kiri-forge or a subcommand
@@ -163,6 +165,17 @@ Options:
   -h, --help             Print help
 ";
 
+const HELP_UPDATE: &str = "\
+Usage:  kiri-forge update [OPTIONS]
+
+Check for or install the latest kiri-forge release.
+
+Options:
+      --check   Check whether a newer release is available without installing
+      --json    Output update status or result as JSON
+  -h, --help    Print help
+";
+
 /// The name to show in help and messages. `kiri-forge` when the program was
 /// run under that name, which is how Kiri's engine and older scripts run it;
 /// `kfg`, the name people type, in every other case.
@@ -207,6 +220,7 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
                 Some("prune") => print!("{}", help(HELP_PRUNE)),
                 Some("images") => print!("{}", help(HELP_IMAGES)),
                 Some("rmi") => print!("{}", help(HELP_RMI)),
+                Some("update") => print!("{}", help(HELP_UPDATE)),
                 Some("worker") => print!("{}", help(HELP_WORKER)),
                 _ => print!("{}", help(HELP_MAIN)),
             }
@@ -229,6 +243,7 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
         Some("prune") => run_prune_cmd(&args[1..]),
         Some("images") => run_images_cmd(&args[1..]),
         Some("rmi") => run_rmi_cmd(&args[1..]),
+        Some("update") => run_update_cmd(&args[1..]),
         Some("worker") => run_worker_cmd(&args[1..]),
         Some("build") => run_build_on_large_stack(&args[1..]),
         Some(other) => {
@@ -2227,6 +2242,65 @@ fn run_rmi_cmd(args: &[String]) -> Result<(), i32> {
         println!("{line}");
     }
     Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UpdateCli {
+    check: bool,
+    json_out: bool,
+}
+
+fn parse_update_cli(args: &[String]) -> Result<Option<UpdateCli>, i32> {
+    let mut cli = UpdateCli::default();
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{}", help(HELP_UPDATE));
+                return Ok(None);
+            }
+            "--check" => cli.check = true,
+            "--json" => cli.json_out = true,
+            "-y" | "--yes" => {}
+            other => {
+                eprintln!("{prog} update: unexpected argument {other:?}", prog = prog());
+                return Err(2);
+            }
+        }
+    }
+    Ok(Some(cli))
+}
+
+fn run_update_cmd(args: &[String]) -> Result<(), i32> {
+    let Some(cli) = parse_update_cli(args)? else {
+        return Ok(());
+    };
+    let p = prog();
+    match update::run_update(cli.check, p == "kfg") {
+        Ok(report) => {
+            if cli.json_out {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.format_human(p));
+            }
+            Ok(())
+        }
+        Err(UpdateError::ExternallyManaged(report)) => {
+            if cli.json_out {
+                println!("{}", report.to_json());
+            } else {
+                eprint!("{}", report.format_human(p));
+            }
+            Err(1)
+        }
+        Err(UpdateError::WritePermissionDenied { dir }) => {
+            eprintln!("Cannot write to {}; run: sudo {p} update", dir.display());
+            Err(1)
+        }
+        Err(UpdateError::Other(e)) => {
+            eprintln!("{p} update: {e}");
+            Err(1)
+        }
+    }
 }
 
 type PreparedUrlContext = (

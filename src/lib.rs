@@ -40,5 +40,6 @@ pub mod splice;
 pub mod standalone;
 pub mod store_gc;
 pub mod timing;
+pub mod update;
 pub mod walksum;
 pub mod worker;

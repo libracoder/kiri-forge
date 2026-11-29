@@ -763,7 +763,7 @@ fn make_agent(tls: ureq::tls::TlsConfig) -> ureq::Agent {
     )
 }
 
-fn shared_verified_agent() -> ureq::Agent {
+pub(crate) fn shared_verified_agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT
         .get_or_init(|| make_agent(build_tls_config(trusted_roots())))
