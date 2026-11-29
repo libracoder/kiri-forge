@@ -222,6 +222,19 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+fn flock_blocking(file: &File, op: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `file` holds a valid open descriptor for `flock`.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 fn store_lock(root: &Path) -> io::Result<File> {
     let lock_path = root.join("store.lock");
     let file = OpenOptions::new()
@@ -231,16 +244,8 @@ fn store_lock(root: &Path) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(lock_path)?;
-    loop {
-        // SAFETY: `file` holds an open descriptor for `flock`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
+    flock_blocking(&file, libc::LOCK_EX)?;
+    Ok(file)
 }
 
 fn open_active_builds_lock(root: &Path) -> io::Result<File> {
@@ -272,11 +277,8 @@ fn try_flock_nb(file: &File, op: libc::c_int) -> io::Result<bool> {
 
 fn acquire_shared_build_lock(root: &Path) -> io::Result<Option<File>> {
     let f = open_active_builds_lock(root)?;
-    if try_flock_nb(&f, libc::LOCK_SH)? {
-        Ok(Some(f))
-    } else {
-        Ok(None)
-    }
+    flock_blocking(&f, libc::LOCK_SH)?;
+    Ok(Some(f))
 }
 
 /// Attempts a non-blocking exclusive `flock` on `<store>/active-builds.lock`.
@@ -293,7 +295,7 @@ pub(crate) fn try_exclusive_build_lock(root: &Path) -> io::Result<Option<File>> 
 
 impl LocalStore {
     /// Opens or initializes a [`LocalStore`] at `root`, acquiring a shared
-    /// `flock(LOCK_SH | LOCK_NB)` on `active-builds.lock` for concurrent GC coordination.
+    /// `flock(LOCK_SH)` on `active-builds.lock` for concurrent GC coordination.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
         Self::open_inner(root, true)
     }
@@ -593,6 +595,105 @@ impl LocalStore {
         }
         Ok(())
     }
+    /// Retrieves a locally built/tagged image from `refs/` + `images/` matching
+    /// `reference` and `platform`, verifying all layer tar files are present.
+    pub fn resolve_local_image(
+        &self,
+        reference: &str,
+        platform: &Platform,
+    ) -> Option<(ResolvedImage, Vec<u8>, HashMap<String, PathBuf>)> {
+        let mut candidates = vec![reference.to_owned()];
+        if let Ok(r) = crate::convert::reference::parse_normalized_named(reference) {
+            let full = r.clone().tag_name_only().to_string();
+            let fam = r.tag_name_only().familiar();
+            if !candidates.contains(&full) {
+                candidates.push(full);
+            }
+            if !candidates.contains(&fam) {
+                candidates.push(fam);
+            }
+        }
+        for cand in &candidates {
+            let key = Digest::of(cand.as_bytes());
+            let Ok(bytes) = fs::read(self.root.join("refs").join(format!("{}.json", key.hex())))
+            else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let mut image_ids = Vec::new();
+            if let Some(id_str) = v["id"].as_str()
+                && let Ok(id) = Digest::parse(id_str)
+            {
+                image_ids.push(id);
+            }
+            if let Some(arr) = v["manifests"].as_array() {
+                for m in arr {
+                    if let Some(s) = m.as_str()
+                        && let Ok(id) = Digest::parse(s)
+                        && !image_ids.contains(&id)
+                    {
+                        image_ids.push(id);
+                    }
+                }
+            }
+            for id in image_ids {
+                if let Some(found) = self.match_local_image(&id, reference, platform) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn match_local_image(
+        &self,
+        id: &Digest,
+        reference: &str,
+        platform: &Platform,
+    ) -> Option<(ResolvedImage, Vec<u8>, HashMap<String, PathBuf>)> {
+        let rec = self.recorded_image(id)?;
+        let cfg_val = serde_json::from_slice::<Value>(&rec.config).ok()?;
+        if cfg_val["os"].as_str() != Some(platform.os.as_str())
+            || cfg_val["architecture"].as_str() != Some(platform.architecture.as_str())
+        {
+            return None;
+        }
+        if let Some(cfg_var) = cfg_val["variant"].as_str().filter(|s| !s.is_empty())
+            && !platform.variant.is_empty()
+            && cfg_var != platform.variant
+        {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(rec.layers.len());
+        let mut layer_files = HashMap::with_capacity(rec.layers.len());
+        for l in &rec.layers {
+            let diff_id = self.diff_id(l).ok()?;
+            let path = self.layer_file(l)?;
+            let meta = fs::metadata(&path).ok()?;
+            layers.push(LayerBlob {
+                digest: diff_id.clone(),
+                media_type: OCI_LAYER_TAR.to_owned(),
+                size: meta.len(),
+                diff_id: diff_id.clone(),
+            });
+            layer_files.insert(diff_id.to_string(), path);
+        }
+        let config_digest = Digest::of(&rec.config);
+        Some((
+            ResolvedImage {
+                reference: reference.to_owned(),
+                root_digest: id.clone(),
+                manifest_digest: id.clone(),
+                config_digest,
+                layers,
+            },
+            rec.config,
+            layer_files,
+        ))
+    }
+
     /// Retrieves a recorded image by its config digest.
     pub fn recorded_image(&self, id: &Digest) -> Option<ImageRecord> {
         if let Some(rec) = self
@@ -2424,6 +2525,8 @@ pub fn export_local_dir(
 pub struct StandaloneImageSource {
     oci_dir: Option<PathBuf>,
     daemon: Option<UnixHttpClient>,
+    store: Option<Arc<LocalStore>>,
+    always_pull: bool,
     imported_images: Mutex<HashMap<String, CachedDaemonImage>>,
     registry: crate::registry::RegistrySource,
 }
@@ -2454,9 +2557,24 @@ impl StandaloneImageSource {
         StandaloneImageSource {
             oci_dir,
             daemon,
+            store: None,
+            always_pull: false,
             imported_images: Mutex::new(HashMap::new()),
             registry,
         }
+    }
+
+    /// Attaches a [`LocalStore`] so locally built/tagged base images resolve offline
+    /// without hitting remote registries unless `always_pull` (`--pull`) is set.
+    pub fn with_store(mut self, store: Arc<LocalStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Forces remote registry resolution even when a local or cached tag exists (`--pull`).
+    pub fn with_always_pull(mut self, always_pull: bool) -> Self {
+        self.always_pull = always_pull;
+        self
     }
 
     fn read_oci_blob(root: &Path, d: &Digest) -> Result<Vec<u8>, Error> {
@@ -2605,6 +2723,39 @@ impl ImageSource for StandaloneImageSource {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key, exported);
                 return Ok(resolved);
+            }
+        }
+        if !self.always_pull
+            && let Some(store) = &self.store
+        {
+            let key = format!(
+                "{reference}\n{}/{}/{}",
+                platform.os, platform.architecture, platform.variant
+            );
+            if let Some(cached) = self
+                .imported_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok(cached.resolved.clone());
+            }
+            if let Some((resolved, config, layer_files)) =
+                store.resolve_local_image(reference, platform)
+            {
+                let out = resolved.clone();
+                self.imported_images
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        key,
+                        CachedDaemonImage {
+                            resolved,
+                            config,
+                            layer_files,
+                        },
+                    );
+                return Ok(out);
             }
         }
         self.registry.resolve(reference, platform)

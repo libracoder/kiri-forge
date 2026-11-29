@@ -91,6 +91,7 @@ Options:
       --ulimit list              Ulimit options (name=soft[:hard])
       --no-cache                 Do not use cache when building the image
       --no-cache-filter list     Do not cache specified stages
+      --pull                     Always attempt to pull a newer version of the image(s)
       --allow list               Extra privileged entitlement (network.host, security.insecure)
       --load                     Load the built image into the engine store
   -q, --quiet                    Suppress build output and print image ID on success
@@ -116,6 +117,7 @@ Remove unused standalone build cache, retired layers, and dangling images.
 
 Options:
   -a, --all                    Remove all build cache entries, copy-index, mounts-cache, and dangling images
+  -f, --force                  Do not prompt for confirmation (compatibility no-op; prune is non-interactive)
       --keep-storage <bytes>   Keep at most this amount of storage (e.g. 500MB, 2GiB)
       --include-images         Also prune tagged images when using --all or --keep-storage
   -v, --verbose                Print every removed record
@@ -348,6 +350,7 @@ struct BuildCli {
     ulimits: Vec<Ulimit>,
     no_cache: bool,
     no_cache_filter: Vec<String>,
+    pull: bool,
     allow: Vec<String>,
     standalone: bool,
     oci_dir: Option<PathBuf>,
@@ -418,6 +421,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         ulimits: Vec::new(),
         no_cache: false,
         no_cache_filter: Vec::new(),
+        pull: false,
         allow: Vec::new(),
         standalone: false,
         oci_dir: None,
@@ -526,6 +530,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
             "--ulimit" => cli.ulimits.push(Ulimit::parse(&value)?),
             "--no-cache" => cli.no_cache = true,
             "--no-cache-filter" => cli.no_cache_filter.push(value),
+            "--pull" => cli.pull = true,
             "--allow" => {
                 for e in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
                     if !matches!(e, "network.host" | "security.insecure") {
@@ -1106,6 +1111,69 @@ fn registry_image_backend(client: &RegistryClient) -> Option<Box<dyn RegistryIma
     Some(Box::new(client.clone()))
 }
 
+fn pre_resolve_from_images(
+    dockerfile_bytes: &[u8],
+    target: &str,
+    named_contexts: &BTreeMap<String, NamedContext>,
+    platforms: &[Platform],
+    images: &StandaloneImageSource,
+) {
+    if !target.is_empty() {
+        return;
+    }
+    let Ok(parsed) = kiri_forge::dockerfile::parser::parse(dockerfile_bytes) else {
+        return;
+    };
+    let mut lint = kiri_forge::dockerfile::linter::Linter::new(Default::default());
+    let Ok(df) = kiri_forge::dockerfile::instructions::parse(&parsed.ast, &mut lint) else {
+        return;
+    };
+    let mut seen_stages = BTreeSet::new();
+    let mut jobs: Vec<(String, Platform)> = Vec::new();
+    let mut seen_jobs = BTreeSet::new();
+    for stage in &df.stages {
+        let base = stage.base_name.trim();
+        let lower = base.to_ascii_lowercase();
+        let is_local_alias = lower == "scratch"
+            || seen_stages.contains(&lower)
+            || named_contexts.contains_key(base)
+            || named_contexts.contains_key(&lower);
+        if stage.platform.is_empty()
+            && !base.is_empty()
+            && !base.contains('$')
+            && !is_local_alias
+        {
+            for p in platforms {
+                let k = format!("{base}\n{}/{}/{}", p.os, p.architecture, p.variant);
+                if seen_jobs.insert(k) {
+                    jobs.push((base.to_owned(), p.clone()));
+                }
+            }
+        }
+        if !stage.name.is_empty() {
+            seen_stages.insert(stage.name.to_ascii_lowercase());
+        }
+    }
+    if jobs.len() <= 1 {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = jobs.len().min(4);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((r, p)) = jobs.get(i) else {
+                        return;
+                    };
+                    let _ = images.resolve(r, p);
+                }
+            });
+        }
+    });
+}
+
 fn scope_output_insecure_hosts(
     reg_cfg: &mut RegistryConfig,
     push_targets: &[String],
@@ -1218,7 +1286,8 @@ fn run_standalone_build(
         scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
     }
     let reg_client = RegistryClient::new(reg_cfg);
-    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)));
+    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)))
+        .with_always_pull(cli.pull);
 
     let import_platforms: Vec<Platform> = if cli.platforms.is_empty() {
         vec![host_platform_for_standalone(false)]
@@ -1341,7 +1410,9 @@ fn run_standalone_build(
         cli.oci_dir.clone(),
         daemon_client.clone(),
         reg_source,
-    );
+    )
+    .with_store(Arc::clone(&store))
+    .with_always_pull(cli.pull);
 
     let is_url_context = (cli.context_arg.starts_with("http://")
         || cli.context_arg.starts_with("https://"))
@@ -1471,6 +1542,14 @@ fn run_standalone_build(
     let mut built_ids = Vec::with_capacity(target_platforms.len());
     let mut per_platform_annotations = Vec::with_capacity(target_platforms.len());
     let mut combined_cache = CacheBuildData::default();
+
+    pre_resolve_from_images(
+        &dockerfile_bytes,
+        &cli.target,
+        &cli.named_contexts,
+        &import_platforms,
+        &images,
+    );
 
     for (idx, plat) in target_platforms.iter().enumerate() {
         let driver_work = work.join(format!("driver-{idx}"));
@@ -1924,11 +2003,16 @@ fn run_du_cmd(args: &[String]) -> Result<(), i32> {
     Ok(())
 }
 
-fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
-    let mut opts = PruneOptions::default();
-    let mut verbose = false;
-    let mut json_out = false;
-    let mut state: Option<PathBuf> = None;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PruneCli {
+    opts: PruneOptions,
+    verbose: bool,
+    json_out: bool,
+    state: Option<PathBuf>,
+}
+
+fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
+    let mut cli = PruneCli::default();
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1936,16 +2020,18 @@ fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
         match flag.as_str() {
             "-h" | "--help" => {
                 print!("{HELP_PRUNE}");
-                return Ok(());
+                return Ok(None);
             }
-            "-a" | "--all" => opts.all = true,
-            "--include-images" => opts.include_images = true,
-            "-v" | "--verbose" => verbose = true,
-            "--json" => json_out = true,
+            "-a" | "--all" => cli.opts.all = true,
+            // Prune is already non-interactive; accept Docker's `-f/--force` silently.
+            "-f" | "--force" => {}
+            "--include-images" => cli.opts.include_images = true,
+            "-v" | "--verbose" => cli.verbose = true,
+            "--json" => cli.json_out = true,
             "--keep-storage" => {
                 let raw = take_opt_value(args, &mut i, inline, "--keep-storage")?;
                 match parse_byte_size(&raw) {
-                    Ok(n) => opts.keep_storage = Some(n),
+                    Ok(n) => cli.opts.keep_storage = Some(n),
                     Err(e) => {
                         eprintln!("kiri-forge prune: {e}");
                         return Err(2);
@@ -1953,7 +2039,7 @@ fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
                 }
             }
             "--state" => {
-                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
+                cli.state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
             }
             other => {
                 eprintln!("kiri-forge prune: unexpected argument {other:?}");
@@ -1961,18 +2047,25 @@ fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
             }
         }
     }
-    let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
+    Ok(Some(cli))
+}
+
+fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
+    let Some(cli) = parse_prune_cli(args)? else {
+        return Ok(());
+    };
+    let paths = ensure_state_paths(cli.state.as_deref()).map_err(|e| {
         eprintln!("kiri-forge prune: {e}");
         1
     })?;
-    let report = prune_store(&paths, &opts).map_err(|e| {
+    let report = prune_store(&paths, &cli.opts).map_err(|e| {
         eprintln!("kiri-forge prune: {e}");
         1
     })?;
-    if json_out {
+    if cli.json_out {
         println!("{}", prune_to_json(&report));
     } else {
-        print!("{}", format_prune_text(&report, verbose));
+        print!("{}", format_prune_text(&report, cli.verbose));
     }
     Ok(())
 }
@@ -2256,5 +2349,26 @@ mod tests {
         assert!(!cfg.is_insecure("registry-1.docker.io"));
         assert!(!cfg.is_insecure("ghcr.io"));
         assert!(!cfg.is_insecure("unrelated.example:5000"));
+    }
+
+    #[test]
+    fn parse_prune_cli_accepts_force_compat_flags() {
+        let cli = parse_prune_cli(&[
+            "-a".into(),
+            "-f".into(),
+            "--force".into(),
+            "--include-images".into(),
+            "--keep-storage=512MB".into(),
+            "--json".into(),
+            "--state".into(),
+            "/tmp/kf-state".into(),
+        ])
+        .unwrap()
+        .expect("should parse flags instead of help");
+        assert!(cli.opts.all);
+        assert!(cli.opts.include_images);
+        assert_eq!(cli.opts.keep_storage, Some(512 * 1024 * 1024));
+        assert!(cli.json_out);
+        assert_eq!(cli.state, Some(PathBuf::from("/tmp/kf-state")));
     }
 }

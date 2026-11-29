@@ -27,15 +27,36 @@ Forge ships as a standalone executable (`kiri-forge`) with its own release
 lifecycle, and as a Rust library (`kiri_forge`) that can be embedded wherever
 builds run:
 
-- **`kiri-forge build`**: builds Dockerfiles standalone to OCI/Docker tar
-  archives or local directories (`-o type=oci|tar|local,dest=...`), or against
-  a running Kiri or Docker daemon.
+- **`kiri-forge build`**: builds Dockerfiles directly as a complete standalone
+  build engine with zero daemon required on Linux:
+  - **Registry v2 client**: pulls base images and remote URL contexts over
+    HTTPS (with `~/.docker/config.json` auth and `credHelpers`) and pushes
+    built images directly with `--push` or `-o type=registry` (as well as
+    `-o type=oci|tar|docker|local`).
+  - **Linux container sandbox**: runs `RUN` instructions inside an isolated
+    Linux namespace (`mount`, `PID`, `UTS`, `IPC`, optional `net`, and rootless
+    `user` namespaces) with `overlayfs` and `pivot_root`, supporting both real
+    root and unprivileged rootless execution. On macOS/Windows (or when `KIRI_SOCKET`,
+    `DOCKER_HOST`, or a local Kiri/Docker socket is configured), `RUN` steps
+    delegate to Kiri or Docker, and unsandboxed host execution is refused if
+    no sandbox or engine is available.
+  - **Cache export and import**: shares build cache across runs and CI with
+    `--cache-from` and `--cache-to` (`type=registry`, `type=local`,
+    `type=inline`).
+  - **Multi-platform images**: builds and assembles multi-arch OCI Image
+    Indexes (`--platform linux/amd64,linux/arm64`).
+  - **Persistent local store**: keeps layers, step cache, refs, and mounts
+    under `$KIRI_FORGE_STATE`, `/var/lib/kiri-forge`, `$XDG_DATA_HOME/kiri-forge`,
+    or `~/.local/share/kiri-forge`.
+- **`kiri-forge images|rmi|du|prune`**: inspect images, remove tags, check disk
+  usage, and reclaim build cache in the standalone store.
 - **`kiri-forge worker`**: persistent Unix-socket + `SCM_RIGHTS` build worker
   used by Kiri's engine (`kiri builder use forge` / `kiri builder update`), so
   Kiri and Kiri Forge release and update independently, like Docker and
   BuildKit.
 - **`kiri_forge` library**: the parser, isolated planner, `.dockerignore`
-  context walker, `COPY`/`ADD` engine, layer splicer, and `ports` traits.
+  context walker, `COPY`/`ADD` engine, layer splicer, registry client, cache
+  exporters, Linux sandbox, and `ports` traits.
 
 ## What it reads
 
@@ -61,11 +82,14 @@ The part of the engine that needs no container engine:
   git sources.
 - **Layers**: writes each step's changes as a layer and keeps the step cache.
 - **Build driver**: runs the steps in order, in parallel where stages allow.
+- **Registry, cache, and sandbox**: built-in OCI Registry v2 pull/push,
+  local/inline/registry cache export, Linux namespace/`overlayfs`/`pivot_root`
+  step runner, and persistent store GC (`du`/`prune`/`images`/`rmi`).
 
-Running a step, storing layers and pulling base images are left to the
-program that uses the library, through three plug-in points (`ports`). Kiri
-implements them on its own engine; the tests here use a small local
-implementation.
+Running steps, storing layers, and pulling base images plug in through three
+traits (`ports`). Kiri implements them on its own engine, and `kiri-forge` ships
+with standalone Linux sandbox, `LocalStore`, and OCI registry implementations
+for daemonless builds.
 
 The Dockerfile rules follow BuildKit (v0.33.1), so that a build gives the
 same result as `docker build` does, byte for byte where it can.
@@ -76,7 +100,11 @@ Run `kiri-forge` directly:
 
 ```sh
 kiri-forge version
-kiri-forge build -t myapp:latest -o type=tar,dest=myapp.tar .
+kiri-forge build -t myreg.io/org/app:latest --push --platform linux/amd64,linux/arm64 .
+kiri-forge build -t myapp:latest -o type=tar,dest=myapp.tar --cache-to type=inline .
+kiri-forge images
+kiri-forge du -v
+kiri-forge prune -a -f
 kiri-forge worker --socket /run/kiri/forge.sock --state /var/lib/kiri/build
 ```
 

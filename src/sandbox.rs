@@ -3247,13 +3247,33 @@ mod linux {
                     } => {
                         let dst = ensure_confined_mountpoint(merged, target, *is_dir, stubs)?;
                         let dst_c = cstr_path(&dst)?;
-                        sys_mount(
-                            &cstr_path(src)?,
-                            &dst_c,
-                            c"none",
-                            libc::MS_BIND | libc::MS_REC,
-                            None,
-                        )?;
+                        // An inherited `HostBind` descriptor (`/proc/self/fd/N`) was opened
+                        // in the parent's mount namespace; Linux `do_loopback` rejects
+                        // bind-mounting across mount namespaces with `EINVAL` unless
+                        // reopened in the current mount namespace (`O_PATH | O_NOFOLLOW`
+                        // component walk verified against `(st_dev, st_ino, S_IFMT)`).
+                        let _reopened_fd = if let Some(fd) = parse_proc_fd_path(src) {
+                            let reopened = reopen_fd_in_current_mntns(fd)?;
+                            let reopened_p =
+                                PathBuf::from(format!("/proc/self/fd/{}", reopened.as_raw_fd()));
+                            sys_mount(
+                                &cstr_path(&reopened_p)?,
+                                &dst_c,
+                                c"none",
+                                libc::MS_BIND | libc::MS_REC,
+                                None,
+                            )?;
+                            Some(reopened)
+                        } else {
+                            sys_mount(
+                                &cstr_path(src)?,
+                                &dst_c,
+                                c"none",
+                                libc::MS_BIND | libc::MS_REC,
+                                None,
+                            )?;
+                            None
+                        };
                         if *read_only || *nosuid_noexec {
                             let extra = if *nosuid_noexec {
                                 libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
@@ -5499,6 +5519,89 @@ mod linux {
         }
     }
 
+    pub(super) fn parse_proc_fd_path(p: &Path) -> Option<RawFd> {
+        let rest = p.to_str()?.strip_prefix("/proc/self/fd/")?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse::<RawFd>().ok()
+    }
+
+    pub(super) fn reopen_fd_in_current_mntns(orig_fd: RawFd) -> io::Result<OwnedFd> {
+        // SAFETY: zeroed `stat` filled by `fstat` on a valid descriptor.
+        let orig_st = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(orig_fd, &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            st
+        };
+        let host_path = fs::read_link(format!("/proc/self/fd/{orig_fd}"))?;
+        if !host_path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inherited bind descriptor has non-absolute path",
+            ));
+        }
+
+        // Open `/` first in the current mount namespace, then walk every normal
+        // component with `O_PATH | O_NOFOLLOW` so no symlink swap can divert it.
+        let root_fd = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `root_fd` is a newly created descriptor owned exclusively here.
+        let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+        let parts: Vec<&OsStr> = host_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        for (idx, part) in parts.iter().enumerate() {
+            let comp_c = CString::new(part.as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+            let is_last = idx + 1 == parts.len();
+            let flags = libc::O_PATH
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | if is_last { 0 } else { libc::O_DIRECTORY };
+            // SAFETY: valid parent fd and NUL-terminated component name.
+            let next = unsafe { libc::openat(cur.as_raw_fd(), comp_c.as_ptr(), flags) };
+            if next < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `next` is a newly opened descriptor owned exclusively here.
+            cur = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+
+        // SAFETY: zeroed `stat` filled by `fstat` on `cur`.
+        let new_st = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(cur.as_raw_fd(), &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            st
+        };
+        if new_st.st_dev != orig_st.st_dev
+            || new_st.st_ino != orig_st.st_ino
+            || (new_st.st_mode & libc::S_IFMT) != (orig_st.st_mode & libc::S_IFMT)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bind mount source changed concurrently",
+            ));
+        }
+        Ok(cur)
+    }
+
     fn cstr_path(p: &Path) -> io::Result<CString> {
         CString::new(p.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
@@ -6362,5 +6465,40 @@ mod tests {
         drop(guard);
         assert!(!listen_sock.exists());
         assert!(!sock_dir.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_and_reopen_inherited_proc_fd_verifies_inode_and_rejects_swap() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        assert_eq!(super::linux::parse_proc_fd_path(std::path::Path::new("/proc/self/fd/4")), Some(4));
+        assert_eq!(super::linux::parse_proc_fd_path(std::path::Path::new("/proc/self/fd/42")), Some(42));
+        assert_eq!(super::linux::parse_proc_fd_path(std::path::Path::new("/proc/self/fd/")), None);
+        assert_eq!(super::linux::parse_proc_fd_path(std::path::Path::new("/proc/self/fd/4/sub")), None);
+        assert_eq!(super::linux::parse_proc_fd_path(std::path::Path::new("/tmp/foo")), None);
+
+        let dir = ScratchDir::new("reopen-fd");
+        let file = dir.0.join("src.txt");
+        fs::write(&file, b"hello").unwrap();
+        let f_c = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid CString path.
+        let raw = unsafe { libc::open(f_c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        assert!(raw >= 0);
+        // SAFETY: newly opened fd.
+        let orig = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+
+        let reopened = super::linux::reopen_fd_in_current_mntns(orig.as_raw_fd()).unwrap();
+        assert_ne!(reopened.as_raw_fd(), orig.as_raw_fd());
+
+        // Replace `src.txt` with a different inode at a symlink or new file: reopen must fail.
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"swapped").unwrap();
+        let err = super::linux::reopen_fd_in_current_mntns(orig.as_raw_fd()).unwrap_err();
+        assert!(
+            matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData),
+            "unexpected error for swapped/unlinked inode: {err:?}"
+        );
     }
 }

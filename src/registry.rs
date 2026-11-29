@@ -19,7 +19,7 @@ use std::panic::{self, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls_pki_types::CertificateDer;
@@ -33,7 +33,7 @@ use ureq::unversioned::transport::{
 
 use crate::cache_export::{RegistryCacheBackend, RegistryImageBackend};
 use crate::ports::{
-    Digest, Error, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerStore, Platform,
+    Digest, Error, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId, LayerStore, Platform,
     ResolvedImage,
 };
 use crate::rpc::b64;
@@ -607,6 +607,17 @@ fn remaining_timeout(timeout: NextTimeout) -> Result<Option<Duration>, ureq::Err
     Ok(timeout.not_zero().map(|t| *t))
 }
 
+fn resolve_socket_timeout(
+    timeout: NextTimeout,
+    stall: Duration,
+    stall_reason: ureq::Timeout,
+) -> Result<(Duration, ureq::Timeout), ureq::Error> {
+    match remaining_timeout(timeout)? {
+        Some(limit) if limit <= stall => Ok((limit, timeout.reason)),
+        _ => Ok((stall, stall_reason)),
+    }
+}
+
 fn map_sock_err(e: io::Error, reason: ureq::Timeout) -> ureq::Error {
     match e.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(reason),
@@ -621,7 +632,8 @@ impl Transport for TcpTransport {
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         let timeout = timeout.for_write();
-        let limit = Some(remaining_timeout(timeout)?.map_or(self.stall, |l| l.min(self.stall)));
+        let (limit_dur, reason) = resolve_socket_timeout(timeout, self.stall, ureq::Timeout::PerWrite)?;
+        let limit = Some(limit_dur);
         if limit != self.timeout_write {
             self.stream.set_write_timeout(limit)?;
             self.timeout_write = limit;
@@ -629,12 +641,13 @@ impl Transport for TcpTransport {
         let output = &self.buffers.output()[..amount];
         (&*self.stream)
             .write_all(output)
-            .map_err(|e| map_sock_err(e, timeout.reason))
+            .map_err(|e| map_sock_err(e, reason))
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         let timeout = timeout.for_read();
-        let limit = Some(remaining_timeout(timeout)?.map_or(self.stall, |l| l.min(self.stall)));
+        let (limit_dur, reason) = resolve_socket_timeout(timeout, self.stall, ureq::Timeout::PerRead)?;
+        let limit = Some(limit_dur);
         if limit != self.timeout_read {
             self.stream.set_read_timeout(limit)?;
             self.timeout_read = limit;
@@ -647,13 +660,13 @@ impl Transport for TcpTransport {
                     if let Some(lim) = limit {
                         let left = lim.saturating_sub(started.elapsed());
                         if left.is_zero() {
-                            return Err(ureq::Error::Timeout(timeout.reason));
+                            return Err(ureq::Error::Timeout(reason));
                         }
                         self.stream.set_read_timeout(Some(left))?;
                         self.timeout_read = Some(left);
                     }
                 }
-                res => break res.map_err(|e| map_sock_err(e, timeout.reason))?,
+                res => break res.map_err(|e| map_sock_err(e, reason))?,
             }
         };
         self.buffers.input_appended(amount);
@@ -1561,6 +1574,25 @@ pub(crate) fn stream_verify_and_decompress_layer(
     layer: &LayerBlob,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    struct TransportTap<'a, R> {
+        inner: R,
+        io_err: &'a mut Option<io::Error>,
+    }
+
+    impl<R: Read> Read for TransportTap<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.inner.read(buf) {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::Interrupted && self.io_err.is_none() {
+                        *self.io_err = Some(io::Error::new(e.kind(), e.to_string()));
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+
     struct CountingHasher<'a, R> {
         inner: R,
         hasher: &'a mut Sha256,
@@ -1597,7 +1629,7 @@ pub(crate) fn stream_verify_and_decompress_layer(
     }
 
     let kind = detect_layer_compression(&layer.media_type, &head[..head_len])?;
-    let chained = io::Cursor::new(head[..head_len].to_vec()).chain(raw_reader);
+    let mut transport_err: Option<io::Error> = None;
 
     let mut compressed_hasher = Sha256::new();
     let mut compressed_bytes = 0u64;
@@ -1611,6 +1643,11 @@ pub(crate) fn stream_verify_and_decompress_layer(
     let mut uncompressed_bytes = 0u64;
 
     {
+        let tap = TransportTap {
+            inner: raw_reader,
+            io_err: &mut transport_err,
+        };
+        let chained = io::Cursor::new(head[..head_len].to_vec()).chain(tap);
         let counted = CountingHasher {
             inner: chained,
             hasher: &mut compressed_hasher,
@@ -1629,7 +1666,14 @@ pub(crate) fn stream_verify_and_decompress_layer(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(map_decompress_io(e)),
+                Err(e) => {
+                    drop(dec);
+                    drop(buf_in);
+                    if let Some(orig) = transport_err.take() {
+                        return Err(Error::Io(orig));
+                    }
+                    return Err(map_decompress_io(e));
+                }
             };
             uncompressed_bytes = uncompressed_bytes.saturating_add(n as u64);
             if uncompressed_bytes > MAX_LAYER_UNPACK_BYTES {
@@ -1643,11 +1687,21 @@ pub(crate) fn stream_verify_and_decompress_layer(
         }
         drop(dec);
         // Ensure zero unread bytes remain on the HTTP stream.
-        if !buf_in.fill_buf().map_err(map_decompress_io)?.is_empty() {
-            return Err(Error::Mismatch(format!(
-                "layer {} has trailing unread bytes after stream end",
-                layer.digest
-            )));
+        match buf_in.fill_buf() {
+            Ok(rest) if !rest.is_empty() => {
+                return Err(Error::Mismatch(format!(
+                    "layer {} has trailing unread bytes after stream end",
+                    layer.digest
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                drop(buf_in);
+                if let Some(orig) = transport_err.take() {
+                    return Err(Error::Io(orig));
+                }
+                return Err(map_decompress_io(e));
+            }
         }
     }
 
@@ -1744,6 +1798,97 @@ fn write_atomic_file(path: &Path, data: &[u8]) -> io::Result<()> {
 struct OriginMeta {
     registry: String,
     repository: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedTagLayer {
+    digest: String,
+    media_type: String,
+    size: u64,
+    diff_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedTagResolution {
+    root_digest: String,
+    manifest_digest: String,
+    config_digest: String,
+    layers: Vec<CachedTagLayer>,
+}
+
+fn tag_cache_path(cache_dir: &Path, rref: &RegistryRef, platform: &Platform) -> PathBuf {
+    let tag = rref.tag.as_deref().unwrap_or("");
+    let dig = rref.digest.as_ref().map_or("", Digest::as_str);
+    let key_str = format!(
+        "{}/{}:{tag}@{dig}\n{}/{}/{}",
+        rref.registry, rref.repository, platform.os, platform.architecture, platform.variant
+    );
+    let key_dig = Digest::of(key_str.as_bytes());
+    cache_dir.join("tags").join(format!("{}.json", key_dig.hex()))
+}
+
+fn save_tag_resolution(
+    cache_dir: &Path,
+    rref: &RegistryRef,
+    platform: &Platform,
+    resolved: &ResolvedImage,
+) {
+    let entry = CachedTagResolution {
+        root_digest: resolved.root_digest.to_string(),
+        manifest_digest: resolved.manifest_digest.to_string(),
+        config_digest: resolved.config_digest.to_string(),
+        layers: resolved
+            .layers
+            .iter()
+            .map(|l| CachedTagLayer {
+                digest: l.digest.to_string(),
+                media_type: l.media_type.clone(),
+                size: l.size,
+                diff_id: l.diff_id.to_string(),
+            })
+            .collect(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = write_atomic_file(&tag_cache_path(cache_dir, rref, platform), &bytes);
+    }
+}
+
+fn load_verified_tag_resolution(
+    cache_dir: &Path,
+    store: &LocalStore,
+    rref: &RegistryRef,
+    reference: &str,
+    platform: &Platform,
+) -> Option<(ResolvedImage, Vec<u8>)> {
+    let bytes = fs::read(tag_cache_path(cache_dir, rref, platform)).ok()?;
+    let entry: CachedTagResolution = serde_json::from_slice(&bytes).ok()?;
+    let root_digest = Digest::parse(&entry.root_digest).ok()?;
+    let manifest_digest = Digest::parse(&entry.manifest_digest).ok()?;
+    let config_digest = Digest::parse(&entry.config_digest).ok()?;
+    let config_bytes = read_verified_cache_blob(cache_dir, &config_digest)?;
+    let mut layers = Vec::with_capacity(entry.layers.len());
+    for l in &entry.layers {
+        let digest = Digest::parse(&l.digest).ok()?;
+        let diff_id = Digest::parse(&l.diff_id).ok()?;
+        // Only trust cached tag resolution locally when EVERY base layer is intact in `store`.
+        store.find_layer(&diff_id).ok().flatten()?;
+        layers.push(LayerBlob {
+            digest,
+            media_type: l.media_type.clone(),
+            size: l.size,
+            diff_id,
+        });
+    }
+    Some((
+        ResolvedImage {
+            reference: reference.to_owned(),
+            root_digest,
+            manifest_digest,
+            config_digest,
+            layers,
+        },
+        config_bytes,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2937,6 +3082,32 @@ impl RegistryClient {
         stream_verify_and_decompress_layer(reader, layer, out)
     }
 
+    fn import_layer_with_retry(
+        &self,
+        store: &LocalStore,
+        rref: &RegistryRef,
+        layer: &LayerBlob,
+        abort: Option<&AtomicBool>,
+    ) -> Result<bool, Error> {
+        const MAX_LAYER_ATTEMPTS: u32 = 3;
+        for attempt in 0..MAX_LAYER_ATTEMPTS {
+            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(false);
+            }
+            match store.import_layer(&layer.diff_id, &mut |out| {
+                self.download_layer_to(rref, layer, out)
+            }) {
+                Ok(_) => return Ok(true),
+                Err(e @ Error::Io(_)) if attempt + 1 < MAX_LAYER_ATTEMPTS => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(250 * u64::from(attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("MAX_LAYER_ATTEMPTS > 0 always returns inside loop")
+    }
+
     /// Downloads missing layers of `image` in parallel (up to [`PARALLEL_LAYERS`]
     /// worker threads) into `store`, verifying compressed `digest` + `size` and
     /// uncompressed `diff_id` for every layer.
@@ -2975,10 +3146,9 @@ impl RegistryClient {
                         let Some(layer) = missing.get(idx) else {
                             return;
                         };
-                        let res = store.import_layer(&layer.diff_id, &mut |out| {
-                            self.download_layer_to(rref, layer, out)
-                        });
-                        if let Err(e) = res {
+                        if let Err(e) =
+                            self.import_layer_with_retry(store, rref, layer, Some(&failed))
+                        {
                             failed.store(true, Ordering::Relaxed);
                             first_err
                                 .lock()
@@ -3912,6 +4082,20 @@ pub fn fetch_url(url: &str, out: &mut dyn Write) -> Result<HttpReply, Error> {
 
 // ---- 11. RegistrySource (`ImageSource` implementation for standalone builds) ----
 
+#[derive(Debug, Clone)]
+enum InFlightOutcome {
+    Stored,
+    Aborted,
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct InFlightLayer {
+    leader: RegistryRef,
+    outcome: Mutex<Option<InFlightOutcome>>,
+    cv: Condvar,
+}
+
 /// Standalone [`ImageSource`] backed by [`RegistryClient`], caching verified
 /// manifests and configs in `<store>/registry-cache/` and pre-pulling missing
 /// multi-layer `FROM` images in parallel into [`LocalStore`].
@@ -3920,9 +4104,11 @@ pub struct RegistrySource {
     client: RegistryClient,
     store: Option<Arc<LocalStore>>,
     cache_dir: Option<PathBuf>,
+    always_pull: bool,
     resolved_memo: Mutex<HashMap<String, (ResolvedImage, Vec<u8>)>>,
     configs_by_digest: Mutex<HashMap<Digest, Vec<u8>>>,
     origins_by_digest: Mutex<HashMap<Digest, RegistryRef>>,
+    in_flight_layers: Mutex<HashMap<Digest, Arc<InFlightLayer>>>,
 }
 
 impl RegistrySource {
@@ -3933,15 +4119,24 @@ impl RegistrySource {
             let _ = crate::standalone::create_private_dir(dir);
             let _ = crate::standalone::create_private_dir(&dir.join("blobs"));
             let _ = crate::standalone::create_private_dir(&dir.join("origins"));
+            let _ = crate::standalone::create_private_dir(&dir.join("tags"));
         }
         RegistrySource {
             client,
             store,
             cache_dir,
+            always_pull: false,
             resolved_memo: Mutex::new(HashMap::new()),
             configs_by_digest: Mutex::new(HashMap::new()),
             origins_by_digest: Mutex::new(HashMap::new()),
+            in_flight_layers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Forces remote registry manifest resolution even when a tag is cached locally (`--pull`).
+    pub fn with_always_pull(mut self, always_pull: bool) -> Self {
+        self.always_pull = always_pull;
+        self
     }
 
     /// Returns a reference to the underlying [`RegistryClient`].
@@ -3954,6 +4149,14 @@ impl RegistrySource {
         image: &ResolvedImage,
         blob_digest: &Digest,
     ) -> Result<RegistryRef, Error> {
+        // Prefer the image's own declared repository over any digest-keyed cache entry
+        // so shared base layers across stages never point at the wrong repository.
+        if !image.reference.starts_with("sha256:")
+            && Digest::parse(&image.reference).is_err()
+            && let Ok(r) = RegistryRef::parse(&image.reference)
+        {
+            return Ok(r);
+        }
         if let Some(r) = self
             .origins_by_digest
             .lock()
@@ -3961,9 +4164,6 @@ impl RegistrySource {
             .get(blob_digest)
             .cloned()
         {
-            return Ok(r);
-        }
-        if let Ok(r) = RegistryRef::parse(&image.reference) {
             return Ok(r);
         }
         if let Some(dir) = &self.cache_dir
@@ -3976,6 +4176,116 @@ impl RegistrySource {
             "unknown registry origin for {}",
             image.reference
         )))
+    }
+
+    /// Deduplicates in-flight downloads of `layer.diff_id` across concurrent stages
+    /// so shared base image layers are pulled and verified only once per build.
+    fn pull_layer_once(
+        &self,
+        store: &LocalStore,
+        rref: &RegistryRef,
+        layer: &LayerBlob,
+        abort: Option<&AtomicBool>,
+    ) -> Result<(), Error> {
+        loop {
+            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
+            if store.find_layer(&layer.diff_id)?.is_some() {
+                return Ok(());
+            }
+            let existing = {
+                let mut map = self
+                    .in_flight_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(flight) = map.get(&layer.diff_id) {
+                    Ok(Arc::clone(flight))
+                } else {
+                    let flight = Arc::new(InFlightLayer {
+                        leader: rref.clone(),
+                        outcome: Mutex::new(None),
+                        cv: Condvar::new(),
+                    });
+                    map.insert(layer.diff_id.clone(), Arc::clone(&flight));
+                    Err(flight)
+                }
+            };
+            match existing {
+                Ok(flight) => {
+                    let mut guard = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = flight.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    match guard.as_ref() {
+                        Some(InFlightOutcome::Stored) => return Ok(()),
+                        Some(InFlightOutcome::Aborted) => continue,
+                        Some(InFlightOutcome::Failed(msg))
+                            if flight.leader.registry == rref.registry
+                                && flight.leader.repository == rref.repository =>
+                        {
+                            return Err(Error::Io(io::Error::other(msg.clone())));
+                        }
+                        _ => continue,
+                    }
+                }
+                Err(flight) => {
+                    struct FlightGuard<'a> {
+                        map: &'a Mutex<HashMap<Digest, Arc<InFlightLayer>>>,
+                        diff_id: &'a Digest,
+                        flight: &'a Arc<InFlightLayer>,
+                        result: Option<InFlightOutcome>,
+                    }
+                    impl Drop for FlightGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                            if map
+                                .get(self.diff_id)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, self.flight))
+                            {
+                                map.remove(self.diff_id);
+                            }
+                            drop(map);
+                            let mut out = self
+                                .flight
+                                .outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *out = Some(self.result.take().unwrap_or(InFlightOutcome::Aborted));
+                            self.flight.cv.notify_all();
+                        }
+                    }
+
+                    let mut guard = FlightGuard {
+                        map: &self.in_flight_layers,
+                        diff_id: &layer.diff_id,
+                        flight: &flight,
+                        result: None,
+                    };
+                    if store.find_layer(&layer.diff_id)?.is_some() {
+                        guard.result = Some(InFlightOutcome::Stored);
+                        return Ok(());
+                    }
+                    match self
+                        .client
+                        .import_layer_with_retry(store, rref, layer, abort)
+                    {
+                        Ok(true) => {
+                            guard.result = Some(InFlightOutcome::Stored);
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            guard.result = Some(InFlightOutcome::Aborted);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            guard.result = Some(InFlightOutcome::Failed(e.to_string()));
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3995,9 +4305,21 @@ impl ImageSource for RegistrySource {
         }
 
         let rref = RegistryRef::parse(reference)?;
-        let (resolved, config_bytes) =
-            self.client
-                .resolve_image(reference, platform, self.cache_dir.as_deref())?;
+        let (resolved, config_bytes, from_tag_cache) = if !self.always_pull
+            && let (Some(dir), Some(store)) = (self.cache_dir.as_ref(), self.store.as_ref())
+            && let Some((res, cfg)) =
+                load_verified_tag_resolution(dir, store, &rref, reference, platform)
+        {
+            (res, cfg, true)
+        } else {
+            let (res, cfg) =
+                self.client
+                    .resolve_image(reference, platform, self.cache_dir.as_deref())?;
+            (res, cfg, false)
+        };
+        if !from_tag_cache && let Some(dir) = &self.cache_dir {
+            save_tag_resolution(dir, &rref, platform, &resolved);
+        }
 
         {
             let mut origins = self
@@ -4084,9 +4406,8 @@ impl ImageSource for RegistrySource {
                                 let Some(sib) = siblings.get(idx) else {
                                     return;
                                 };
-                                let r = store.import_layer(&sib.diff_id, &mut |sib_out| {
-                                    self.client.download_layer_to(&rref, sib, sib_out)
-                                });
+                                let r =
+                                    self.pull_layer_once(store, &rref, sib, Some(&failed));
                                 if let Err(e) = r {
                                     failed.store(true, Ordering::Relaxed);
                                     bg_err
@@ -4098,7 +4419,7 @@ impl ImageSource for RegistrySource {
                             }
                         });
                     }
-                    let res = self.client.download_layer_to(&rref, layer, out);
+                    let res = self.pull_layer_once(store, &rref, layer, None);
                     if res.is_err() {
                         failed.store(true, Ordering::Relaxed);
                     }
@@ -4109,9 +4430,12 @@ impl ImageSource for RegistrySource {
                 if let Some(e) = bg_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
                     return Err(e);
                 }
-                store.flush()?;
-                return Ok(());
+            } else {
+                self.pull_layer_once(store, &rref, layer, None)?;
             }
+            store.flush()?;
+            store.read_layer(&LayerId(layer.diff_id.to_string()), out)?;
+            return Ok(());
         }
 
         self.client.download_layer_to(&rref, layer, out)
@@ -4427,5 +4751,262 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
                 .read_to_end(&mut Vec::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stream_verify_distinguishes_transport_errors_from_corrupt_gzip() {
+        struct StallingReader<'a>(&'a [u8], usize);
+        impl Read for StallingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.1 < self.0.len() {
+                    let n = (self.0.len() - self.1).min(buf.len());
+                    buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+                    self.1 += n;
+                    return Ok(n);
+                }
+                Err(io::Error::new(io::ErrorKind::TimedOut, "simulated stall"))
+            }
+        }
+
+        let payload = b"retryable layer transport error test".repeat(64);
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&payload).unwrap();
+            e.finish().unwrap()
+        };
+        let layer = LayerBlob {
+            digest: Digest::of(&gz),
+            media_type: OCI_LAYER_GZIP.to_owned(),
+            size: gz.len() as u64,
+            diff_id: Digest::of(&payload),
+        };
+
+        let mut sink = Vec::new();
+        let err = stream_verify_and_decompress_layer(
+            StallingReader(&gz[..gz.len() / 2], 0),
+            &layer,
+            &mut sink,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(ioe) if ioe.kind() == io::ErrorKind::TimedOut),
+            "expected Error::Io(TimedOut), got {err:?}"
+        );
+
+        let truncated_err =
+            stream_verify_and_decompress_layer(&gz[..gz.len() / 2], &layer, &mut Vec::new())
+                .unwrap_err();
+        assert!(
+            matches!(truncated_err, Error::Mismatch(_)),
+            "expected Error::Mismatch on truncated EOF stream, got {truncated_err:?}"
+        );
+    }
+
+    #[test]
+    fn registry_source_dedups_concurrent_shared_layers_and_prefers_image_origin() {
+        use std::net::TcpListener;
+
+        let payload = b"shared base tar payload bytes across stages".repeat(128);
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&payload).unwrap();
+            e.finish().unwrap()
+        };
+        let layer = LayerBlob {
+            digest: Digest::of(&gz),
+            media_type: OCI_LAYER_GZIP.to_owned(),
+            size: gz.len() as u64,
+            diff_id: Digest::of(&payload),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blob_gets = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gets_c = Arc::clone(&blob_gets);
+        let stop_c = Arc::clone(&stop);
+        let gz_c = gz.clone();
+        let digest_path = format!("/v2/org/repo-a/blobs/{}", layer.digest);
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else if first.starts_with(&format!("GET {digest_path} ")) {
+                            gets_c.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gz_c.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&gz_c);
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "kf-dedup-test-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let store = Arc::new(LocalStore::open(&root).unwrap());
+        let mut cfg = RegistryConfig::default();
+        cfg.insecure_hosts.insert(addr.to_string());
+        let src = RegistrySource::new(RegistryClient::new(cfg), Some(Arc::clone(&store)));
+
+        // Even if origins_by_digest points to repo-other, origin_for prefers image.reference!
+        src.origins_by_digest
+            .lock()
+            .unwrap()
+            .insert(layer.digest.clone(), RegistryRef::parse(&format!("{addr}/org/repo-other:v1")).unwrap());
+
+        let img_a = ResolvedImage {
+            reference: format!("{addr}/org/repo-a:v1"),
+            root_digest: Digest::of(b"root-a"),
+            manifest_digest: Digest::of(b"man-a"),
+            config_digest: Digest::of(b"cfg-a"),
+            layers: vec![layer.clone()],
+        };
+        let img_digest_only = ResolvedImage {
+            reference: Digest::of(b"digest-only").to_string(),
+            root_digest: Digest::of(b"root-d"),
+            manifest_digest: Digest::of(b"man-d"),
+            config_digest: Digest::of(b"cfg-d"),
+            layers: vec![layer.clone()],
+        };
+        assert_eq!(
+            src.origin_for(&img_a, &layer.digest).unwrap().repository,
+            "org/repo-a"
+        );
+        assert_eq!(
+            src.origin_for(&img_digest_only, &layer.digest).unwrap().repository,
+            "org/repo-other"
+        );
+
+        std::thread::scope(|sc| {
+            for _ in 0..3 {
+                sc.spawn(|| {
+                    let mut out = Vec::new();
+                    src.fetch_layer(&img_a, &layer, &mut out).unwrap();
+                    assert_eq!(out, payload);
+                });
+            }
+        });
+        assert_eq!(blob_gets.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pull_layer_once_retries_when_leader_aborts() {
+        use std::net::TcpListener;
+
+        let payload = b"aborted leader recovery payload".repeat(64);
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&payload).unwrap();
+            e.finish().unwrap()
+        };
+        let layer = LayerBlob {
+            digest: Digest::of(&gz),
+            media_type: OCI_LAYER_GZIP.to_owned(),
+            size: gz.len() as u64,
+            diff_id: Digest::of(&payload),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let gz_c = gz.clone();
+        let digest_path = format!("/v2/org/repo-abort/blobs/{}", layer.digest);
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first.starts_with(&format!("GET {digest_path} ")) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gz_c.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&gz_c);
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "kf-abort-leader-test-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let store = Arc::new(LocalStore::open(&root).unwrap());
+        let mut cfg = RegistryConfig::default();
+        cfg.insecure_hosts.insert(addr.to_string());
+        let src = RegistrySource::new(RegistryClient::new(cfg), Some(Arc::clone(&store)));
+        let rref = RegistryRef::parse(&format!("{addr}/org/repo-abort:v1")).unwrap();
+
+        // Simulate an in-flight leader that exits with `Aborted` (never storing the layer).
+        let flight = Arc::new(InFlightLayer {
+            leader: rref.clone(),
+            outcome: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        src.in_flight_layers
+            .lock()
+            .unwrap()
+            .insert(layer.diff_id.clone(), Arc::clone(&flight));
+
+        std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| src.pull_layer_once(&store, &rref, &layer, None));
+            std::thread::sleep(Duration::from_millis(30));
+            src.in_flight_layers.lock().unwrap().remove(&layer.diff_id);
+            *flight.outcome.lock().unwrap() = Some(InFlightOutcome::Aborted);
+            flight.cv.notify_all();
+            waiter.join().unwrap().unwrap();
+        });
+        assert!(store.find_layer(&layer.diff_id).unwrap().is_some());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }

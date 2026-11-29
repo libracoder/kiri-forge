@@ -2086,3 +2086,152 @@ fn e2e_put_manifest_rejects_mismatched_docker_content_digest() {
         "expected Mismatch on wrong Docker-Content-Digest header, got {err:?}"
     );
 }
+
+#[test]
+fn registry_tag_cache_hits_offline_invalidates_on_missing_layer_and_pull_flag_refreshes() {
+    let dir = TempDir::new("reg-tag-cache");
+    let registry = MockRegistry::start(None);
+    registry.seed_multiarch_base("base/app", "v1");
+
+    let state = dir.path().join("state");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        format!("FROM {}/base/app:v1\nENV HELLO=1\n", registry.addr),
+    )
+    .unwrap();
+
+    // 1. First standalone build pulls `base/app:v1` layers + populates `<store>/registry-cache/tags/`.
+    let out1 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args(["build", "--standalone", "--no-cache", ctx.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "initial build failed:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Replace manifest in MockRegistry with a broken missing digest or new tag to prove
+    //    default build (`--pull` absent) hits verified local tag cache with ZERO network calls!
+    registry
+        .state
+        .lock()
+        .unwrap()
+        .manifests
+        .remove(&("base/app".into(), "v1".into()));
+
+    let out2 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args(["build", "--standalone", "--no-cache", ctx.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "second build should resolve base/app:v1 from verified local tag cache:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. `--pull` forces remote resolution even when tag cache is populated.
+    let out3 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--pull",
+            "--no-cache",
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out3.status.success(),
+        "--pull must hit remote registry and detect removed tag"
+    );
+
+    // 4. Deleting a cached layer invalidates the offline tag cache (it must fall back to remote).
+    let paths = ensure_state_paths(Some(&state)).unwrap();
+    let store = Arc::new(LocalStore::open(&paths.store).unwrap());
+    let plat = Platform {
+        os: "linux".into(),
+        architecture: host_arch().into(),
+        variant: if host_arch() == "arm64" {
+            "v8".into()
+        } else {
+            String::new()
+        },
+    };
+    let mut removed_layer_tar = false;
+    for entry in fs::read_dir(&paths.layers).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e == "tar") {
+            fs::remove_file(&p).unwrap();
+            removed_layer_tar = true;
+            break;
+        }
+    }
+    assert!(removed_layer_tar, "expected at least one layer tar in store");
+    let reg_src = RegistrySource::new(
+        RegistryClient::new(RegistryConfig::default()),
+        Some(Arc::clone(&store)),
+    );
+    use kiri_forge::ports::ImageSource as _;
+    assert!(
+        reg_src
+            .resolve(&format!("{}/base/app:v1", registry.addr), &plat)
+            .is_err(),
+        "tag cache must invalidate when a referenced base layer is missing from store"
+    );
+
+    // 5. Re-seed tag, repopulate tag cache, then verify `prune --all` invalidates tag cache too.
+    registry.seed_multiarch_base("base/app", "v1");
+    let reg_src2 = RegistrySource::new(
+        RegistryClient::new(RegistryConfig::default()),
+        Some(Arc::clone(&store)),
+    );
+    let resolved = reg_src2
+        .resolve(&format!("{}/base/app:v1", registry.addr), &plat)
+        .unwrap();
+    assert_eq!(resolved.layers.len(), 2);
+    for l in &resolved.layers {
+        reg_src2.fetch_layer(&resolved, l, &mut std::io::sink()).unwrap();
+    }
+    drop(reg_src2);
+    drop(reg_src);
+    drop(store);
+
+    use kiri_forge::store_gc::{PruneOptions, prune_store};
+    prune_store(
+        &paths,
+        &PruneOptions {
+            all: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    registry
+        .state
+        .lock()
+        .unwrap()
+        .manifests
+        .remove(&("base/app".into(), "v1".into()));
+    let store_after = Arc::new(LocalStore::open(&paths.store).unwrap());
+    let reg_src3 = RegistrySource::new(
+        RegistryClient::new(RegistryConfig::default()),
+        Some(store_after),
+    );
+    assert!(
+        reg_src3
+            .resolve(&format!("{}/base/app:v1", registry.addr), &plat)
+            .is_err(),
+        "prune --all must clear registry tag cache"
+    );
+}

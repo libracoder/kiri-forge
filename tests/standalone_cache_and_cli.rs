@@ -822,6 +822,25 @@ fn cli_du_prune_images_and_rmi_lifecycle() {
     let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
     assert_eq!(prune_json["removed_images"], 1);
 
+    // `kiri-forge prune -f` and `--force` are accepted as silent compatibility flags.
+    for force_flag in ["-f", "--force"] {
+        let prune_force = Command::new(bin())
+            .args([
+                "prune",
+                force_flag,
+                "--json",
+                "--state",
+                state.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            prune_force.status.success(),
+            "kiri-forge prune {force_flag} failed:\n{}",
+            String::from_utf8_lossy(&prune_force.stderr)
+        );
+    }
+
     let imgs_after_out = Command::new(bin())
         .args(["images", "-q", "--state", state.to_str().unwrap()])
         .output()
