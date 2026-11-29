@@ -132,9 +132,9 @@ sudo install -m 0755 target/release/kfg target/release/kiri-forge /usr/local/bin
 
 | System | What works |
 |---|---|
-| Linux, as root | Everything. |
+| Linux, as root | Everything, with zero daemon. |
 | Linux, as an ordinary user | Everything, once the kernel lets you create user namespaces. Fedora allows it out of the box. Ubuntu 24.04 and later block it with AppArmor: see below. |
-| macOS | Builds whose Dockerfile has no `RUN` step. A `RUN` step needs a Linux engine: Kiri, or Docker. |
+| macOS | Everything: Dockerfiles without `RUN` run on macOS alone, and `RUN` steps automatically use whichever Linux container engine is on your Mac (OrbStack, Docker Desktop, Colima, Rancher Desktop, or Kiri — respecting `DOCKER_HOST` and your active `docker context`). |
 
 **Ubuntu.** Without a profile, a build stops with `rootless Linux container
 sandbox blocked by Ubuntu AppArmor`. Either run the build with `sudo`, or give
@@ -245,11 +245,9 @@ kfg build --standalone -t registry.example.com/you/hello:latest --push .
 | `kfg build --standalone ...` | Forge does everything itself, as above. The same on every machine. |
 | `kfg build ...`, no engine on the machine | The same as `--standalone`. |
 | `kfg build ...`, Kiri running | The build is sent to Kiri's engine, which builds it with Forge. |
-| `kfg build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. See [Known issues](#known-issues-and-limits) first. |
+| `kfg build ...`, only Docker running | Forge builds in its own process, runs `RUN` steps as Docker containers and loads the image into Docker. |
 
-Forge looks for an engine at `DOCKER_HOST`, then `KIRI_SOCKET`, then Kiri's
-socket, then Docker's. Pass `--standalone` whenever you want the build to
-behave the same way everywhere, which is what you want in scripts and CI.
+Forge looks for an engine at `DOCKER_HOST`, `KIRI_SOCKET`, your active `docker context` (`~/.docker/config.json`), then Kiri's, Docker's, OrbStack's or Colima's socket. Pass `--standalone` whenever you want the build to keep its cache and images in Forge's own store rather than delegating to an engine, which is what you want in scripts and CI.
 
 ### Push to a registry
 
@@ -510,13 +508,6 @@ inside Kiri the build goes to BuildKit.
 
 Known issues in 0.1.0:
 
-- **Docker with the containerd image store.** When only Docker is running and
-  you build without `--standalone`, Forge runs `RUN` steps as Docker
-  containers. On an engine that uses the containerd image store, which new
-  installs of Docker Engine 29 do, that fails with
-  `container create failed (404): No such image`. Build with `--standalone`,
-  and add `--load` to put the image into Docker. Engines on the older image
-  store are not affected, nor are Dockerfiles without a `RUN` step.
 - **Ubuntu, as an ordinary user.** Builds are refused until AppArmor allows
   user namespaces. See [Where it runs](#where-it-runs).
 

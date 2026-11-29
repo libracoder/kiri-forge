@@ -1961,6 +1961,15 @@ pub fn write_docker_tar(
     image_id: &Digest,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    write_docker_tar_with_tags(store, image_id, None, out)
+}
+
+pub fn write_docker_tar_with_tags(
+    store: &LocalStore,
+    image_id: &Digest,
+    override_tags: Option<&[String]>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     let rec = store
         .recorded_image(image_id)
         .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
@@ -1978,7 +1987,10 @@ pub fn write_docker_tar(
         }
         layer_paths.push(entry_path);
     }
-    let repo_tags = familiar_tags(&rec.names);
+    let repo_tags = match override_tags {
+        Some(tags) => familiar_tags(tags),
+        None => familiar_tags(&rec.names),
+    };
     let manifest = json!([{
         "Config": "config.json",
         "RepoTags": repo_tags,
@@ -1994,6 +2006,16 @@ pub fn write_docker_tar(
 
 /// Exports a Docker `manifest.json` image tar to `dest` atomically.
 pub fn export_docker_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Result<(), Error> {
+    export_docker_tar_with_tags(store, image_id, None, dest)
+}
+
+/// Exports a Docker `manifest.json` image tar with explicit `RepoTags` to `dest` atomically.
+pub fn export_docker_tar_with_tags(
+    store: &LocalStore,
+    image_id: &Digest,
+    override_tags: Option<&[String]>,
+    dest: &Path,
+) -> Result<(), Error> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -2002,7 +2024,7 @@ pub fn export_docker_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> 
     let tmp = PathBuf::from(tmp_os);
     let r = (|| -> Result<(), Error> {
         let mut f = io::BufWriter::with_capacity(256 << 10, File::create(&tmp)?);
-        write_docker_tar(store, image_id, &mut f)?;
+        write_docker_tar_with_tags(store, image_id, override_tags, &mut f)?;
         let inner = f.into_inner().map_err(io::IntoInnerError::into_error)?;
         inner.sync_all()?;
         fs::rename(&tmp, dest)?;
@@ -2703,62 +2725,64 @@ impl ImageSource for StandaloneImageSource {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(daemon) = &self.daemon {
-            let key = format!(
-                "{reference}\n{}/{}/{}",
-                platform.os, platform.architecture, platform.variant
-            );
-            if let Some(cached) = self
-                .imported_images
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-            {
-                return Ok(cached.resolved.clone());
-            }
-            if let Ok(exported) = daemon.export_base_image(reference, platform) {
-                let resolved = exported.resolved.clone();
-                self.imported_images
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, exported);
-                return Ok(resolved);
-            }
+        let key = format!(
+            "{reference}\n{}/{}/{}",
+            platform.os, platform.architecture, platform.variant
+        );
+        if let Some(cached) = self
+            .imported_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(cached.resolved.clone());
         }
         if !self.always_pull
             && let Some(store) = &self.store
+            && let Some((resolved, config, layer_files)) =
+                store.resolve_local_image(reference, platform)
         {
-            let key = format!(
-                "{reference}\n{}/{}/{}",
-                platform.os, platform.architecture, platform.variant
-            );
-            if let Some(cached) = self
-                .imported_images
+            let out = resolved.clone();
+            self.imported_images
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-            {
-                return Ok(cached.resolved.clone());
-            }
-            if let Some((resolved, config, layer_files)) =
-                store.resolve_local_image(reference, platform)
-            {
-                let out = resolved.clone();
-                self.imported_images
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        key,
-                        CachedDaemonImage {
-                            resolved,
-                            config,
-                            layer_files,
-                        },
-                    );
-                return Ok(out);
+                .insert(
+                    key,
+                    CachedDaemonImage {
+                        resolved,
+                        config,
+                        layer_files,
+                    },
+                );
+            return Ok(out);
+        }
+        if !self.always_pull
+            && let Some(daemon) = &self.daemon
+            && let Ok(exported) = daemon.export_existing_base_image(reference)
+        {
+            let resolved = exported.resolved.clone();
+            self.imported_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, exported);
+            return Ok(resolved);
+        }
+        match self.registry.resolve(reference, platform) {
+            Ok(r) => Ok(r),
+            Err(reg_err) => {
+                if let Some(daemon) = &self.daemon
+                    && let Ok(exported) = daemon.export_base_image(reference, platform)
+                {
+                    let resolved = exported.resolved.clone();
+                    self.imported_images
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, exported);
+                    return Ok(resolved);
+                }
+                Err(reg_err)
             }
         }
-        self.registry.resolve(reference, platform)
     }
 
     fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
@@ -2887,7 +2911,16 @@ impl StepRunner for StandaloneStepRunner {
     ) -> Result<StepOutcome, Error> {
         let n = self.step_n.fetch_add(1, Ordering::Relaxed);
         if let Some(daemon) = &self.daemon {
-            return daemon.run_step_container(&self.work, &self.store, &self.host, n, step, output);
+            return daemon.run_step_container(
+                &self.work,
+                &self.store,
+                &self.host,
+                self.mounts_cache.as_deref(),
+                self.shm_size,
+                n,
+                step,
+                output,
+            );
         }
         #[cfg(target_os = "linux")]
         {
@@ -2906,16 +2939,24 @@ impl StepRunner for StandaloneStepRunner {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (
-                &self.shm_size,
-                &self.ssh_sockets,
-                &self.mounts_cache,
-                n,
-                step,
-                output,
-            );
+            let _ = &self.ssh_sockets;
+            if let Some(sock) = discover_engine_socket_or_wake() {
+                let daemon = UnixHttpClient::new(sock, self.work.clone());
+                if daemon.ping() {
+                    return daemon.run_step_container(
+                        &self.work,
+                        &self.store,
+                        &self.host,
+                        self.mounts_cache.as_deref(),
+                        self.shm_size,
+                        n,
+                        step,
+                        output,
+                    );
+                }
+            }
             Err(Error::Refused(
-                "running RUN steps without a Kiri or Docker engine requires Linux namespaces"
+                "running Linux RUN steps on macOS requires a running container engine (Docker Desktop, OrbStack, Colima, or Kiri)"
                     .into(),
             ))
         }
@@ -3038,33 +3079,159 @@ fn linux_binfmt_platforms() -> Vec<Platform> {
 
 // ---- 5. Unix Socket HTTP/1.1 Client for Kiri & Docker Engine ----
 
-/// Discovers the active Kiri or Docker Engine Unix socket path.
-pub fn discover_engine_socket() -> Option<PathBuf> {
-    if let Ok(dh) = std::env::var("DOCKER_HOST")
-        && !dh.is_empty()
-    {
-        if let Some(p) = dh.strip_prefix("unix://") {
-            return Some(PathBuf::from(p));
+fn parse_unix_endpoint(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if let Some(p) = raw.strip_prefix("unix://") {
+        return (!p.is_empty()).then(|| PathBuf::from(p));
+    }
+    raw.starts_with('/').then(|| PathBuf::from(raw))
+}
+
+fn resolve_docker_context_socket(docker_config_dir: &Path, context_override: Option<&str>) -> Option<PathBuf> {
+    let ctx_name = match context_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => {
+            let cfg_bytes = fs::read(docker_config_dir.join("config.json")).ok()?;
+            let cfg: Value = serde_json::from_slice(&cfg_bytes).ok()?;
+            cfg["currentContext"].as_str()?.trim().to_owned()
         }
-        if dh.starts_with('/') {
-            return Some(PathBuf::from(dh));
+    };
+    if ctx_name.is_empty() || ctx_name == "default" {
+        return None;
+    }
+    let meta_root = docker_config_dir.join("contexts/meta");
+    for entry in fs::read_dir(meta_root).ok()?.flatten() {
+        let meta_path = entry.path().join("meta.json");
+        let Ok(bytes) = fs::read(&meta_path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if v["Name"].as_str() != Some(ctx_name.as_str()) {
+            continue;
+        }
+        if let Some(host) = v["Endpoints"]["docker"]["Host"].as_str()
+            && let Some(sock) = parse_unix_endpoint(host)
+        {
+            return Some(sock);
         }
     }
-    if let Ok(ks) = std::env::var("KIRI_SOCKET")
-        && !ks.is_empty()
+    None
+}
+
+fn socket_is_alive(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+pub(crate) fn discover_engine_socket_in(
+    docker_host: Option<&str>,
+    kiri_socket: Option<&str>,
+    docker_context: Option<&str>,
+    docker_config_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dh) = docker_host.filter(|s| !s.trim().is_empty())
+        && let Some(p) = parse_unix_endpoint(dh)
     {
-        return Some(PathBuf::from(ks));
+        return Some(p);
+    }
+    if let Some(ks) = kiri_socket.filter(|s| !s.trim().is_empty())
+        && let Some(p) = parse_unix_endpoint(ks)
+    {
+        return Some(p);
+    }
+    if let Some(cfg_dir) = docker_config_dir
+        && let Some(ctx_sock) = resolve_docker_context_socket(cfg_dir, docker_context)
+        && socket_is_alive(&ctx_sock)
+    {
+        return Some(ctx_sock);
     }
     let mut candidates = Vec::new();
     #[cfg(target_os = "linux")]
     candidates.push(PathBuf::from("/run/kiri/docker.sock"));
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".kiri/run/docker.sock"));
-        candidates.push(home.join(".kiri/docker.sock"));
+    if let Some(h) = home {
+        candidates.push(h.join(".kiri/run/docker.sock"));
+        candidates.push(h.join(".kiri/docker.sock"));
     }
     candidates.push(PathBuf::from("/var/run/docker.sock"));
     candidates.push(PathBuf::from("/run/docker.sock"));
-    candidates.into_iter().find(|p| p.exists())
+    if let Some(h) = home {
+        candidates.push(h.join(".orbstack/run/docker.sock"));
+        candidates.push(h.join(".docker/run/docker.sock"));
+        candidates.push(h.join(".colima/default/docker.sock"));
+        candidates.push(h.join(".rd/docker.sock"));
+        candidates.push(h.join(".lima/default/sock/docker.sock"));
+        candidates.push(h.join(".kiri-dev/run/docker.sock"));
+    }
+    candidates.into_iter().find(|p| socket_is_alive(p))
+}
+
+#[cfg(target_os = "macos")]
+fn wake_installed_kiri_macos() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let app_bin = Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+    let kiri_dir = home.join(".kiri");
+    if !app_bin.is_file() || !kiri_dir.is_dir() {
+        return None;
+    }
+    let sock = kiri_dir.join("run/docker.sock");
+    if socket_is_alive(&sock) {
+        return Some(sock);
+    }
+    let uid = unsafe { libc::geteuid() };
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["kickstart", &format!("gui/{uid}/dev.kiri.daemon")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !socket_is_alive(&sock) {
+        let _ = std::process::Command::new(app_bin)
+            .arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    for _ in 0..120 {
+        if socket_is_alive(&sock) {
+            return Some(sock);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// Discovers an active engine socket, or wakes Kiri's daemon on macOS if installed and no engine is up.
+pub fn discover_engine_socket_or_wake() -> Option<PathBuf> {
+    if let Some(s) = discover_engine_socket() {
+        return Some(s);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        wake_installed_kiri_macos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Discovers the active Docker, OrbStack, Colima, or Kiri Engine Unix socket path.
+pub fn discover_engine_socket() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let docker_config = std::env::var_os("DOCKER_CONFIG")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".docker")));
+    discover_engine_socket_in(
+        std::env::var("DOCKER_HOST").ok().as_deref(),
+        std::env::var("KIRI_SOCKET").ok().as_deref(),
+        std::env::var("DOCKER_CONTEXT").ok().as_deref(),
+        docker_config.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// HTTP/1.1 client over a Kiri or Docker Engine Unix domain socket.
@@ -3202,6 +3369,21 @@ impl UnixHttpClient {
         Ok(())
     }
 
+    /// Exports `reference` from the daemon only when already present locally (never triggers `/images/create`).
+    fn export_existing_base_image(&self, reference: &str) -> Result<CachedDaemonImage, Error> {
+        let encoded = url_encode(reference);
+        let inspect = self.request("GET", &format!("/images/{encoded}/json"), "application/json", &[])?;
+        if !(200..300).contains(&inspect.status) {
+            return Err(Error::NotFound(reference.to_owned()));
+        }
+        let get_path = format!("/images/{encoded}/get");
+        let resp = self.request("GET", &get_path, "application/json", &[])?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Error::NotFound(reference.to_owned()));
+        }
+        self.unpack_daemon_image_tar(reference, &resp.body)
+    }
+
     /// Exports `reference` from the daemon (pulling via `/images/create` first if missing).
     fn export_base_image(
         &self,
@@ -3249,10 +3431,17 @@ impl UnixHttpClient {
                 String::from_utf8_lossy(&resp.body)
             ))));
         };
+        self.unpack_daemon_image_tar(reference, &tar_bytes)
+    }
 
+    fn unpack_daemon_image_tar(
+        &self,
+        reference: &str,
+        tar_bytes: &[u8],
+    ) -> Result<CachedDaemonImage, Error> {
         let unpack_dir = crate::private::dir(&self.temp_dir, "kiri-forge-base")?;
         let mut files: HashMap<String, PathBuf> = HashMap::new();
-        let mut archive = tar::Archive::new(tar_bytes.as_slice());
+        let mut archive = tar::Archive::new(tar_bytes);
         let mut idx = 0u64;
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -3357,12 +3546,15 @@ impl UnixHttpClient {
         })
     }
 
-    /// Executes one `RUN` step against a standard `dockerd` daemon via `/containers/*`.
+    /// Executes one `RUN` step against a standard `dockerd` / OrbStack / Colima daemon via `/containers/*`.
+    #[allow(clippy::too_many_arguments)]
     fn run_step_container(
         &self,
         work: &Path,
         store: &LocalStore,
         host: &Platform,
+        mounts_cache: Option<&Path>,
+        shm_size: i64,
         n: u64,
         step: StepRequest,
         output: &mut dyn FnMut(Stream, &[u8]),
@@ -3387,18 +3579,120 @@ impl UnixHttpClient {
             layers: step.root_layers.clone(),
             names: Vec::new(),
         })?;
+        // Tag the temporary step archive explicitly so engines backed by the
+        // containerd image store (Docker Engine 29+, OrbStack, Docker Desktop)
+        // register a lookupable name rather than indexing only by manifest digest.
+        let temp_tag = format!(
+            "kiri-forge-step-{}-{n}-{}:tmp",
+            std::process::id(),
+            crate::private::random_hex(4)
+        );
         let base_tar = work.join(format!("step-base-{n}.tar"));
-        export_docker_tar(store, &base_id, &base_tar)?;
+        export_docker_tar_with_tags(store, &base_id, Some(std::slice::from_ref(&temp_tag)), &base_tar)?;
         self.load_image_tar_file(&base_tar)?;
         let _ = fs::remove_file(&base_tar);
 
-        let mut binds = Vec::new();
-        for m in &step.mounts {
-            if let MountKind::HostBind { path, .. } = &m.kind {
-                let mode = if m.read_only { "ro" } else { "rw" };
-                binds.push(format!("{}:{}:{mode}", path.display(), m.target));
+        struct ImageCleanup<'a>(&'a UnixHttpClient, String);
+        impl Drop for ImageCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.request(
+                    "DELETE",
+                    &format!("/images/{}?force=1&noprune=1", url_encode(&self.1)),
+                    "application/json",
+                    &[],
+                );
             }
         }
+        let _img_cleanup = ImageCleanup(self, temp_tag.clone());
+
+        let mut binds = Vec::new();
+        let mut tmpfs = serde_json::Map::new();
+        let mut mount_targets = BTreeSet::new();
+        let mut secret_files = Vec::new();
+
+        for (idx, m) in step.mounts.iter().enumerate() {
+            let clean_target = m.target.trim_start_matches('/').trim_end_matches('/').to_owned();
+            if !clean_target.is_empty() {
+                mount_targets.insert(clean_target);
+            }
+            match &m.kind {
+                MountKind::HostBind { path, .. } => {
+                    let mode = if m.read_only { "ro" } else { "rw" };
+                    binds.push(format!("{}:{}:{mode}", path.display(), m.target));
+                }
+                MountKind::Tmpfs => {
+                    tmpfs.insert(m.target.clone(), Value::String(String::new()));
+                }
+                MountKind::TmpfsSized { bytes } => {
+                    tmpfs.insert(m.target.clone(), Value::String(format!("size={bytes}")));
+                }
+                MountKind::Cache { id } | MountKind::CacheFolder { id, .. } => {
+                    let digest = Sha256::digest(id.as_bytes());
+                    let key_hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+                    let cache_base = mounts_cache
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| work.join("mounts-cache"));
+                    let dir = cache_base.join(key_hex);
+                    fs::create_dir_all(&dir)?;
+                    let mode = if m.read_only { "ro" } else { "rw" };
+                    binds.push(format!("{}:{}:{mode}", dir.display(), m.target));
+                }
+                MountKind::Secret { data, mode, .. } => {
+                    let sec_path = work.join(format!("step-{n}-secret-{idx}"));
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .mode(if *mode == 0 { 0o400 } else { *mode & 0o777 })
+                        .open(&sec_path)?;
+                    f.write_all(&data.0)?;
+                    f.sync_all()?;
+                    binds.push(format!("{}:{}:ro", sec_path.display(), m.target));
+                    secret_files.push(sec_path);
+                }
+                MountKind::Bind { layers, path } => {
+                    let stage_dir = work.join(format!("step-{n}-bind-{idx}"));
+                    fs::create_dir_all(&stage_dir)?;
+                    for l in layers {
+                        if let Some(lp) = store.layer_file(l) {
+                            #[cfg(target_os = "linux")]
+                            {
+                                crate::sandbox::unpack_tar_into_dir(
+                                    &lp,
+                                    &stage_dir,
+                                    crate::sandbox::OverlayXattrNs::User,
+                                )?;
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let mut ar = tar::Archive::new(File::open(&lp)?);
+                                ar.unpack(&stage_dir)?;
+                            }
+                        }
+                    }
+                    let sub = path.trim_start_matches('/');
+                    let src = if sub.is_empty() {
+                        stage_dir
+                    } else {
+                        stage_dir.join(sub)
+                    };
+                    let mode = if m.read_only { "ro" } else { "rw" };
+                    binds.push(format!("{}:{}:{mode}", src.display(), m.target));
+                }
+                MountKind::SshAgent { .. } => {}
+            }
+        }
+
+        struct SecretCleanup(Vec<PathBuf>);
+        impl Drop for SecretCleanup {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let _sec_cleanup = SecretCleanup(secret_files);
+
         let net_mode = match step.network {
             Network::Default => "bridge",
             Network::None => "none",
@@ -3409,8 +3703,20 @@ impl UnixHttpClient {
             .iter()
             .map(|u| json!({"Name": u.name, "Soft": u.soft, "Hard": u.hard}))
             .collect();
+        let mut host_cfg = json!({
+            "Binds": binds,
+            "NetworkMode": net_mode,
+            "Privileged": step.insecure,
+            "Ulimits": ulimits,
+        });
+        if !tmpfs.is_empty() {
+            host_cfg["Tmpfs"] = Value::Object(tmpfs);
+        }
+        if shm_size > 0 {
+            host_cfg["ShmSize"] = json!(shm_size);
+        }
         let create_body = serde_json::to_vec(&json!({
-            "Image": base_id.as_str(),
+            "Image": temp_tag.as_str(),
             "Cmd": step.argv,
             "Entrypoint": [],
             "Env": step.env,
@@ -3420,12 +3726,7 @@ impl UnixHttpClient {
             "AttachStdout": true,
             "AttachStderr": true,
             "Tty": false,
-            "HostConfig": {
-                "Binds": binds,
-                "NetworkMode": net_mode,
-                "Privileged": step.insecure,
-                "Ulimits": ulimits,
-            }
+            "HostConfig": host_cfg,
         }))
         .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -3526,13 +3827,18 @@ impl UnixHttpClient {
         )?;
         let changes_arr: Vec<Value> =
             serde_json::from_slice(&changes_resp.body).unwrap_or_default();
+        let is_under_mount = |rel: &str| -> bool {
+            mount_targets
+                .iter()
+                .any(|mt| rel == mt || rel.starts_with(&format!("{mt}/")))
+        };
         let mut modified_or_added = BTreeSet::new();
         let mut removed = Vec::new();
         for item in &changes_arr {
             let Some(p) = item["Path"].as_str().map(|s| s.trim_start_matches('/')) else {
                 continue;
             };
-            if p.is_empty() {
+            if p.is_empty() || is_under_mount(p) {
                 continue;
             }
             match item["Kind"].as_u64() {
@@ -4143,5 +4449,256 @@ mod tests {
         let dst_meta = fs::metadata(oci_out.join("blobs/sha256").join(diff_id.hex())).unwrap();
         assert_eq!(src_meta.ino(), dst_meta.ino(), "expected hardlink to share inode");
         assert!(dst_meta.nlink() >= 2);
+    }
+
+    #[test]
+    fn discover_engine_socket_honors_docker_context_and_skips_dead_sockets() {
+        use std::os::unix::net::UnixListener;
+
+        let short = PathBuf::from(format!(
+            "/tmp/kfg-sd-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&short);
+        let home = short.join("h");
+        let cfg_dir = home.join(".docker");
+        let meta_dir = cfg_dir.join("contexts/meta/a");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(home.join(".kiri/run")).unwrap();
+        fs::create_dir_all(home.join(".orbstack/run")).unwrap();
+
+        // Stale non-listening socket file in ~/.kiri/run/docker.sock must NOT shadow a live engine.
+        let stale_kiri = home.join(".kiri/run/docker.sock");
+        {
+            let l = UnixListener::bind(&stale_kiri).unwrap();
+            drop(l);
+        }
+        assert!(stale_kiri.exists());
+
+        let live_orb = home.join(".orbstack/run/docker.sock");
+        let _orb_listener = UnixListener::bind(&live_orb).unwrap();
+
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"currentContext":"orbstack"}"#,
+        )
+        .unwrap();
+        fs::write(
+            meta_dir.join("meta.json"),
+            serde_json::to_vec(&json!({
+                "Name": "orbstack",
+                "Endpoints": {
+                    "docker": {
+                        "Host": format!("unix://{}", live_orb.display())
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let got = discover_engine_socket_in(None, None, None, Some(&cfg_dir), Some(&home));
+        assert_eq!(got.as_deref(), Some(live_orb.as_path()));
+
+        // Even with no currentContext set, live fallback scan skips dead stale_kiri and finds live_orb
+        // when no system /var/run/docker.sock is listening.
+        fs::write(cfg_dir.join("config.json"), r#"{}"#).unwrap();
+        if !socket_is_alive(Path::new("/var/run/docker.sock"))
+            && !socket_is_alive(Path::new("/run/docker.sock"))
+        {
+            let fallback = discover_engine_socket_in(None, None, None, Some(&cfg_dir), Some(&home));
+            assert_eq!(fallback.as_deref(), Some(live_orb.as_path()));
+        }
+        drop(_orb_listener);
+        let _ = fs::remove_dir_all(&short);
+    }
+
+    #[test]
+    fn run_step_container_tags_temp_image_for_containerd_store_and_cleans_up() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new("docker29-step");
+        let store = Arc::new(LocalStore::open(&dir.0.join("store")).unwrap());
+        let base_bytes = minimal_tar("base.txt", b"hello");
+        let diff_id = Digest::of(&base_bytes);
+        let lid = store
+            .import_layer(&diff_id, &mut |out| {
+                out.write_all(&base_bytes)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let sock_path = PathBuf::from(format!(
+            "/tmp/kfg-d29-{}-{}.sock",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let seen_create_image = Arc::new(Mutex::new(String::new()));
+        let seen_deleted_image = Arc::new(Mutex::new(String::new()));
+        let loaded_repo_tags = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let seen_c = Arc::clone(&seen_create_image);
+        let seen_d = Arc::clone(&seen_deleted_image);
+        let seen_tags = Arc::clone(&loaded_repo_tags);
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let (method, path) = (parts[0], parts[1]);
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let mut out = stream;
+                match (method, path) {
+                    ("POST", p) if p.starts_with("/images/load") => {
+                        let mut ar = tar::Archive::new(body.as_slice());
+                        for e in ar.entries().unwrap().flatten() {
+                            if e.path().unwrap().to_str() == Some("manifest.json") {
+                                let mut m = Vec::new();
+                                let mut e = e;
+                                e.read_to_end(&mut m).unwrap();
+                                let v: Value = serde_json::from_slice(&m).unwrap();
+                                let tags: Vec<String> = v[0]["RepoTags"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect();
+                                *seen_tags.lock().unwrap() = tags;
+                            }
+                        }
+                        write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+                    }
+                    ("POST", "/containers/create") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        *seen_c.lock().unwrap() = v["Image"].as_str().unwrap_or_default().to_owned();
+                        let b = br#"{"Id":"cid123"}"#;
+                        write!(
+                            out,
+                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        )
+                        .unwrap();
+                        out.write_all(b).unwrap();
+                    }
+                    ("POST", "/containers/cid123/start") => {
+                        write!(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    ("GET", p) if p.starts_with("/containers/cid123/logs") => {
+                        write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    ("POST", "/containers/cid123/wait") => {
+                        let b = br#"{"StatusCode":0}"#;
+                        write!(
+                            out,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        )
+                        .unwrap();
+                        out.write_all(b).unwrap();
+                    }
+                    ("GET", "/containers/cid123/changes") => {
+                        let b = br#"[{"Path":"/added.txt","Kind":1}]"#;
+                        write!(
+                            out,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        )
+                        .unwrap();
+                        out.write_all(b).unwrap();
+                    }
+                    ("GET", "/containers/cid123/export") => {
+                        let exp_tar = minimal_tar("added.txt", b"built");
+                        write!(
+                            out,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            exp_tar.len()
+                        )
+                        .unwrap();
+                        out.write_all(&exp_tar).unwrap();
+                    }
+                    ("DELETE", "/containers/cid123?force=1") => {
+                        write!(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    ("DELETE", p) if p.starts_with("/images/") => {
+                        *seen_d.lock().unwrap() = p.to_owned();
+                        write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+                        break;
+                    }
+                    _ => {
+                        write!(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = UnixHttpClient::new(sock_path.clone(), dir.0.clone());
+        let host = Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: String::new(),
+        };
+        let step = StepRequest {
+            root_layers: vec![lid],
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo built > /added.txt".into()],
+            env: Vec::new(),
+            user: String::new(),
+            workdir: "/".into(),
+            network: Network::Default,
+            mounts: Vec::new(),
+            hostname: String::new(),
+            ulimits: Vec::new(),
+            cancel: crate::ports::Cancel::default(),
+            insecure: false,
+        };
+        let work = dir.0.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let outcome = client
+            .run_step_container(&work, &store, &host, None, 0, 0, step, &mut |_, _| {})
+            .unwrap();
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+
+        assert_eq!(outcome.exit_code, 0);
+        let tags = loaded_repo_tags.lock().unwrap().clone();
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0].starts_with("kiri-forge-step-"), "{tags:?}");
+        assert!(tags[0].ends_with(":tmp"), "{tags:?}");
+        assert_eq!(*seen_create_image.lock().unwrap(), tags[0]);
+        assert!(
+            seen_deleted_image.lock().unwrap().contains("kiri-forge-step-"),
+            "expected temp image DELETE call"
+        );
+        // Temporary step tag must never leak into LocalStore's named images!
+        let rec = store.recorded_image(&Digest::of(
+            &serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": "amd64",
+                "config": {},
+                "rootfs": { "type": "layers", "diff_ids": [diff_id.as_str()] }
+            }))
+            .unwrap(),
+        ));
+        assert!(rec.unwrap().names.is_empty());
     }
 }

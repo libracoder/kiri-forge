@@ -29,7 +29,7 @@ use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
 use kiri_forge::sandbox::SANDBOX_ARG;
 use kiri_forge::standalone::{
     LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient, build_multi_oci_index,
-    discover_engine_socket, export_docker_tar, export_local_dir, export_multi_oci_dir,
+    discover_engine_socket_or_wake, export_docker_tar, export_local_dir, export_multi_oci_dir,
     export_multi_oci_tar, export_oci_dir_with_annotations, export_oci_tar_with_annotations,
     resolve_ssh_specs,
 };
@@ -879,7 +879,7 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
     if !wants_standalone {
         let explicit_socket = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
             || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
-        if let Some(sock) = discover_engine_socket()
+        if let Some(sock) = discover_engine_socket_or_wake()
             && (explicit_socket || std::os::unix::net::UnixStream::connect(&sock).is_ok())
         {
             return run_engine_build(&cli, dockerfile_text, &sock);
@@ -1407,7 +1407,7 @@ fn run_standalone_build(
     let daemon_client = if let Some(sock) = &load_into_socket {
         Some(UnixHttpClient::new(sock.clone(), work.clone()))
     } else if !cli.standalone {
-        discover_engine_socket()
+        discover_engine_socket_or_wake()
             .map(|s| UnixHttpClient::new(s, work.clone()))
             .filter(UnixHttpClient::ping)
     } else {
@@ -1930,7 +1930,7 @@ fn run_standalone_build(
     // Load into `dockerd` when falling back from `/kiri/build` 404 or when `--load` was passed.
     let target_load_sock = load_into_socket.or_else(|| {
         if cli.load {
-            discover_engine_socket()
+            discover_engine_socket_or_wake()
         } else {
             None
         }
