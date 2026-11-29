@@ -115,6 +115,7 @@ pub fn ensure_state_paths(override_root: Option<&Path>) -> io::Result<StatePaths
         &paths.images,
         &paths.refs,
         &paths.indexes,
+        &paths.store.join("sandboxes"),
         &paths.store.join("tmp"),
         &paths.copy_index,
         &paths.mounts_cache,
@@ -656,10 +657,11 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
         ..PruneReport::default()
     };
 
-    // 1. Always sweep stale temp files and dead-PID sandbox leftovers.
+    // 1. Always sweep stale temp files and dead-PID / unlocked sandbox leftovers.
     clear_dir_contents(&paths.tmp);
-    clear_dir_contents(&paths.store.join("tmp"));
-    sweep_dead_sandboxes(&paths.store.join("sandboxes"));
+    crate::standalone::sweep_stale_sandboxes(&paths.store.join("tmp"), "step-upper-");
+    sweep_non_live_tmp(&paths.store.join("tmp"));
+    crate::standalone::sweep_stale_sandboxes(&paths.store.join("sandboxes"), "step-");
     sweep_tmp_files(&paths.compressed);
     sweep_tmp_files(&paths.registry_cache);
 
@@ -1501,31 +1503,17 @@ fn sweep_tmp_files(dir: &Path) {
     }
 }
 
-fn sweep_dead_sandboxes(sandboxes_dir: &Path) {
-    let Ok(rd) = fs::read_dir(sandboxes_dir) else {
+fn sweep_non_live_tmp(tmp_dir: &Path) {
+    let Ok(rd) = fs::read_dir(tmp_dir) else {
         return;
     };
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        let Some(rest) = s.strip_prefix("step-") else {
-            continue;
-        };
-        let Some((pid_s, _)) = rest.split_once('-') else {
-            continue;
-        };
-        let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
-            continue;
-        };
-        if pid <= 0 {
+        if s.starts_with("step-upper-") {
             continue;
         }
-        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
-        let dead = unsafe { libc::kill(pid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if dead {
-            let _ = remove_any(&entry.path());
-        }
+        let _ = remove_any(&entry.path());
     }
 }
 

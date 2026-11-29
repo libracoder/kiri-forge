@@ -13,13 +13,16 @@
 //!    HTTP API, then loads the built image tar via `POST /images/load`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+    PermissionsExt as _,
+};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
@@ -139,6 +142,8 @@ pub struct LocalStore {
     root: PathBuf,
     index: Arc<Mutex<BTreeSet<Digest>>>,
     stats: Arc<Mutex<HashMap<Digest, LayerStat>>>,
+    removed: Arc<Mutex<BTreeSet<Digest>>>,
+    dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
     tmp_n: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
@@ -147,47 +152,92 @@ pub struct LocalStore {
     pipelined: Mutex<HashMap<Digest, Arc<PipelinedLayer>>>,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for LocalStore {
     fn drop(&mut self) {
-        let piped: Vec<Arc<PipelinedLayer>> = self
-            .pipelined
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for p in piped {
-            if let Some(jh) = p.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = jh.join();
-            }
-            let res = p.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match res {
-                Some(Ok(real_d)) => {
-                    crate::sandbox::finalize_pipelined_dir(
-                        &p.unpacked_root,
-                        &real_d,
-                        &p.temp_unpacked_dir,
-                    );
+        #[cfg(target_os = "linux")]
+        {
+            let piped: Vec<Arc<PipelinedLayer>> = self
+                .pipelined
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for p in piped {
+                if let Some(jh) = p.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = jh.join();
                 }
-                _ => {
-                    crate::sandbox::force_remove_all(&p.temp_unpacked_dir);
+                let res = p.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match res {
+                    Some(Ok(real_d)) => {
+                        crate::sandbox::finalize_pipelined_dir(
+                            &p.unpacked_root,
+                            &real_d,
+                            &p.temp_unpacked_dir,
+                        );
+                    }
+                    _ => {
+                        crate::sandbox::force_remove_all(&p.temp_unpacked_dir);
+                    }
+                }
+            }
+
+            let ephs: Vec<Arc<EphemeralLayer>> = self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for e in ephs {
+                crate::sandbox::force_remove_all(&e.unpacked_dir);
+                if let Some((tar, _)) = e.tar_info.lock().unwrap_or_else(|x| x.into_inner()).take()
+                {
+                    let _ = fs::remove_file(tar);
                 }
             }
         }
+        let _ = self.flush();
+    }
+}
 
-        let ephs: Vec<Arc<EphemeralLayer>> = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for e in ephs {
-            crate::sandbox::force_remove_all(&e.unpacked_dir);
-            if let Some((tar, _)) = e.tar_info.lock().unwrap_or_else(|x| x.into_inner()).take() {
-                let _ = fs::remove_file(tar);
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a directory", path.display()),
+                ));
             }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn store_lock(root: &Path) -> io::Result<File> {
+    let lock_path = root.join("store.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    loop {
+        // SAFETY: `file` holds an open descriptor for `flock`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
     }
 }
@@ -195,8 +245,15 @@ impl Drop for LocalStore {
 impl LocalStore {
     /// Opens or initializes a [`LocalStore`] at `root`.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
-        for sub in ["layers", "unpacked", "images", "refs", "tmp"] {
-            fs::create_dir_all(root.join(sub))?;
+        create_private_dir(root)?;
+        for sub in ["layers", "unpacked", "images", "refs", "tmp", "sandboxes"] {
+            create_private_dir(&root.join(sub))?;
+        }
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let p = root.join(opt);
+            if p.is_dir() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+            }
         }
         sweep_stale_sandboxes(&root.join("sandboxes"), "step-");
         sweep_stale_sandboxes(&root.join("tmp"), "step-upper-");
@@ -226,6 +283,8 @@ impl LocalStore {
             root: root.to_path_buf(),
             index: Arc::new(Mutex::new(index)),
             stats: Arc::new(Mutex::new(stats)),
+            removed: Arc::new(Mutex::new(BTreeSet::new())),
+            dirty: Arc::new(AtomicBool::new(false)),
             images: Mutex::new(HashMap::new()),
             tmp_n: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
@@ -280,13 +339,61 @@ impl LocalStore {
         self.read_layer(&LayerId(diff_id.to_string()), out)
     }
 
+    /// Flushes any buffered layer index and stat changes to disk under `<root>/store.lock`
+    /// with a single durability `sync_all`.
+    pub fn flush(&self) -> io::Result<()> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = store_lock(&self.root)?;
+        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sts = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rem = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(d) = Digest::parse(line.trim())
+                    && !rem.contains(&d)
+                    && Self::layer_path_in(&self.root, &d).is_file()
+                {
+                    idx.insert(d);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && idx.contains(&d)
+                    && !sts.contains_key(&d)
+                {
+                    sts.insert(d, st);
+                }
+            }
+        }
+        sts.retain(|d, _| idx.contains(d));
+        Self::write_index_in(&self.root, &idx)?;
+        Self::write_stats_in(&self.root, &sts)?;
+        rem.clear();
+        self.dirty.store(false, Ordering::Release);
+        for d in [&self.root, &self.root.join("layers")] {
+            if let Ok(f) = File::open(d) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(())
+    }
+
     /// Removes `digests` from the layer index and deletes their files and any unpacked caches.
     pub fn remove_layers(&self, digests: &[Digest]) -> Result<usize, Error> {
         if digests.is_empty() {
             return Ok(0);
         }
+        let _guard = store_lock(&self.root)?;
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_set = self.removed.lock().unwrap_or_else(|e| e.into_inner());
         let unpacked_roots: Vec<PathBuf> = fs::read_dir(&self.root)
             .ok()
             .into_iter()
@@ -304,6 +411,7 @@ impl LocalStore {
         for d in digests {
             let had = index.remove(d);
             stats.remove(d);
+            removed_set.insert(d.clone());
             let hex = d.hex();
             let tar = self.layer_path(d);
             if fs::remove_file(&tar).is_ok() || had {
@@ -324,8 +432,36 @@ impl LocalStore {
             let _ = fs::remove_file(comp_dir.join(format!("{hex}.tgz")));
             let _ = fs::remove_file(comp_dir.join(format!("{hex}.json")));
         }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(d) = Digest::parse(line.trim())
+                    && !removed_set.contains(&d)
+                    && Self::layer_path_in(&self.root, &d).is_file()
+                {
+                    index.insert(d);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && index.contains(&d)
+                    && !stats.contains_key(&d)
+                {
+                    stats.insert(d, st);
+                }
+            }
+        }
+        stats.retain(|d, _| index.contains(d));
         self.write_index(&index)?;
         self.write_stats(&stats)?;
+        removed_set.clear();
+        self.dirty.store(false, Ordering::Release);
+        for d in [&self.root, &self.root.join("layers")] {
+            if let Ok(f) = File::open(d) {
+                let _ = f.sync_all();
+            }
+        }
         Ok(removed)
     }
 
@@ -374,7 +510,7 @@ impl LocalStore {
         names: &[String],
     ) -> Result<(), Error> {
         let indexes_dir = self.root.join("indexes");
-        fs::create_dir_all(&indexes_dir)?;
+        create_private_dir(&indexes_dir)?;
         let disk = json!({
             "id": index_id.as_str(),
             "index_b64": crate::rpc::b64::encode(index_bytes),
@@ -486,12 +622,8 @@ impl LocalStore {
             hash: Sha256::new(),
             bytes: 0,
         };
-        let res = crate::sandbox::write_overlay_upper_tar(&eph.unpacked_dir, &mut hw).and_then(
-            |()| {
-                hw.inner.sync_all()?;
-                Ok(Digest::from_hash(&hw.hash.finalize()))
-            },
-        );
+        let res = crate::sandbox::write_overlay_upper_tar(&eph.unpacked_dir, &mut hw)
+            .map(|()| Digest::from_hash(&hw.hash.finalize()));
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -568,13 +700,23 @@ impl LocalStore {
         &self,
         write: impl FnOnce(&mut HashingWriter<File>) -> Result<(), Error>,
     ) -> Result<Digest, Error> {
-        Self::commit_in(&self.root, &self.index, &self.stats, &self.tmp_n, write)
+        Self::commit_in(
+            &self.root,
+            &self.index,
+            &self.stats,
+            &self.removed,
+            &self.dirty,
+            &self.tmp_n,
+            write,
+        )
     }
 
     fn commit_in(
         root: &Path,
         index: &Mutex<BTreeSet<Digest>>,
         stats: &Mutex<HashMap<Digest, LayerStat>>,
+        removed: &Mutex<BTreeSet<Digest>>,
+        dirty: &AtomicBool,
         tmp_n: &AtomicU64,
         write: impl FnOnce(&mut HashingWriter<File>) -> Result<(), Error>,
     ) -> Result<Digest, Error> {
@@ -588,10 +730,7 @@ impl LocalStore {
             hash: Sha256::new(),
             bytes: 0,
         };
-        let res = write(&mut hw).and_then(|()| {
-            hw.inner.sync_all()?;
-            Ok(Digest::from_hash(&hw.hash.finalize()))
-        });
+        let res = write(&mut hw).map(|()| Digest::from_hash(&hw.hash.finalize()));
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -599,37 +738,51 @@ impl LocalStore {
                 return Err(e);
             }
         };
-        Self::publish_in(root, index, stats, &tmp, &d)?;
+        Self::publish_in(root, index, stats, removed, dirty, &tmp, &d)?;
         Ok(d)
     }
 
     fn publish(&self, tmp: &Path, d: &Digest) -> Result<(), Error> {
-        Self::publish_in(&self.root, &self.index, &self.stats, tmp, d)
+        Self::publish_in(
+            &self.root,
+            &self.index,
+            &self.stats,
+            &self.removed,
+            &self.dirty,
+            tmp,
+            d,
+        )
     }
 
     fn publish_in(
         root: &Path,
         index: &Mutex<BTreeSet<Digest>>,
         stats: &Mutex<HashMap<Digest, LayerStat>>,
+        removed: &Mutex<BTreeSet<Digest>>,
+        dirty: &AtomicBool,
         tmp: &Path,
         d: &Digest,
     ) -> Result<(), Error> {
         let dst = Self::layer_path_in(root, d);
         fs::rename(tmp, &dst)?;
-        File::open(root.join("layers"))?.sync_all()?;
         let stat = fs::metadata(&dst).ok().map(|m| LayerStat::of(&m));
         let mut idx = index.lock().unwrap_or_else(|e| e.into_inner());
         let inserted = idx.insert(d.clone());
-        if inserted {
-            Self::write_index_in(root, &idx)?;
-        }
         drop(idx);
+        let mut stat_changed = false;
         if let Some(st) = stat {
             let mut sts = stats.lock().unwrap_or_else(|e| e.into_inner());
             if sts.get(d) != Some(&st) {
                 sts.insert(d.clone(), st);
-                let _ = Self::write_stats_in(root, &sts);
+                stat_changed = true;
             }
+        }
+        let unremoved = removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(d);
+        if inserted || stat_changed || unremoved {
+            dirty.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -697,24 +850,61 @@ impl LocalStore {
 
 impl LayerStore for LocalStore {
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
-        let has = self
+        let mut has = self
             .index
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(diff_id);
         if !has {
+            let intentionally_removed = self
+                .removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(diff_id);
+            if !intentionally_removed
+                && let Ok(text) = fs::read_to_string(self.root.join("layers.index"))
+            {
+                let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(parsed) = Digest::parse(line.trim()) {
+                        index.insert(parsed);
+                    }
+                }
+                has = index.contains(diff_id);
+            }
+            if has && let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((d, st)) = LayerStat::parse(line) {
+                        stats.entry(d).or_insert(st);
+                    }
+                }
+            }
+        }
+        if !has {
             return Ok(None);
         }
         let p = self.layer_path(diff_id);
+        let mark_removed = |d: &Digest, rm_file: bool| {
+            if rm_file {
+                let _ = fs::remove_file(&p);
+            }
+            self.index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(d);
+            self.stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(d);
+            self.removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(d.clone());
+            self.dirty.store(true, Ordering::Release);
+        };
         let Ok(meta) = fs::metadata(&p) else {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            if index.remove(diff_id) {
-                let _ = self.write_index(&index);
-            }
-            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-            if stats.remove(diff_id).is_some() {
-                let _ = self.write_stats(&stats);
-            }
+            mark_removed(diff_id, false);
             return Ok(None);
         };
         if !meta.is_file() {
@@ -747,30 +937,33 @@ impl LayerStore for LocalStore {
                     let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     if stats.get(diff_id) != Some(&cur_stat) {
                         stats.insert(diff_id.clone(), cur_stat);
-                        let _ = self.write_stats(&stats);
+                        self.dirty.store(true, Ordering::Release);
                     }
                     Ok(Some(LayerId(diff_id.to_string())))
                 } else {
-                    let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-                    if index.remove(diff_id) {
-                        let _ = self.write_index(&index);
-                    }
-                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    if stats.remove(diff_id).is_some() {
-                        let _ = self.write_stats(&stats);
-                    }
-                    let _ = fs::remove_file(&p);
+                    mark_removed(diff_id, true);
                     Ok(None)
                 }
             }
             Err(_) => {
-                let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-                if index.remove(diff_id) {
-                    let _ = self.write_index(&index);
-                }
+                mark_removed(diff_id, false);
                 Ok(None)
             }
         }
+    }
+
+    fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(parsed) = Digest::parse(&layer.0) {
+            return self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&parsed);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = layer;
+        false
     }
 
     fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
@@ -914,6 +1107,8 @@ impl LayerStore for LocalStore {
                                 let root_c = self.root.clone();
                                 let index_c = Arc::clone(&self.index);
                                 let stats_c = Arc::clone(&self.stats);
+                                let removed_c = Arc::clone(&self.removed);
+                                let dirty_c = Arc::clone(&self.dirty);
                                 let tmp_n_c = Arc::clone(&self.tmp_n);
                                 let pipe_c = Arc::clone(&pipe);
                                 let jh = std::thread::Builder::new()
@@ -941,6 +1136,8 @@ impl LayerStore for LocalStore {
                                             &root_c,
                                             &index_c,
                                             &stats_c,
+                                            &removed_c,
+                                            &dirty_c,
                                             &tmp_n_c,
                                             |f| {
                                                 crate::sandbox::write_overlay_upper_tar(
@@ -989,7 +1186,6 @@ impl LayerStore for LocalStore {
                         ));
                         if fs::rename(&prebuilt_tar, &dst_tmp).is_err() {
                             fs::copy(&prebuilt_tar, &dst_tmp)?;
-                            File::open(&dst_tmp)?.sync_all()?;
                         }
                         self.publish(&dst_tmp, &d)?;
                         crate::sandbox::force_remove_all(&folder.path);
@@ -1088,7 +1284,6 @@ impl LayerStore for LocalStore {
             bytes: 0,
         };
         let checked = fill(&mut hw).and_then(|()| {
-            hw.inner.sync_all()?;
             let got = Digest::from_hash(&hw.hash.finalize());
             if &got != diff_id {
                 return Err(Error::Mismatch(format!(
@@ -1102,8 +1297,6 @@ impl LayerStore for LocalStore {
             return Err(e);
         }
         self.publish(&tmp, diff_id)?;
-        #[cfg(target_os = "linux")]
-        crate::sandbox::pre_unpack_if_root(&self.root, diff_id, &self.layer_path(diff_id));
         Ok(LayerId(diff_id.to_string()))
     }
 
@@ -1129,6 +1322,7 @@ impl LayerStore for LocalStore {
                 "the config's diff_ids do not match the image's layers".into(),
             ));
         }
+        self.flush()?;
         let id = Digest::of(&image.config);
         let img_path = self.root.join("images").join(format!("{}.json", id.hex()));
         if !img_path.is_file() {
@@ -1140,9 +1334,17 @@ impl LayerStore for LocalStore {
                 "created_at": now_secs(),
             });
             write_atomic(&img_path, disk.to_string().as_bytes())?;
+            if let Ok(f) = File::open(self.root.join("images")) {
+                let _ = f.sync_all();
+            }
         }
         for name in &image.names {
             self.record_ref(name, &id, std::slice::from_ref(&id))?;
+        }
+        if !image.names.is_empty()
+            && let Ok(f) = File::open(self.root.join("refs"))
+        {
+            let _ = f.sync_all();
         }
         self.images
             .lock()
@@ -1168,23 +1370,50 @@ impl LayerStore for LocalStore {
     }
 }
 
-fn sweep_stale_sandboxes(dir: &Path, prefix: &str) {
+pub(crate) fn sweep_stale_sandboxes(dir: &Path, prefix: &str) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
+    let self_pid = std::process::id() as libc::pid_t;
     for e in rd.flatten() {
         let name = e.file_name();
         let Some(s) = name.to_str() else { continue };
         let Some(rest) = s.strip_prefix(prefix) else {
             continue;
         };
+        if let Some(dir_name) = s.strip_suffix(".lock") {
+            if !dir.join(dir_name).exists()
+                && let Ok(f) = File::open(e.path())
+            {
+                // SAFETY: non-blocking `flock` check on stale orphan lock file.
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            continue;
+        }
+        let lock_path = dir.join(format!("{s}.lock"));
+        if lock_path.is_file()
+            && let Ok(lock_f) = OpenOptions::new().read(true).write(true).open(&lock_path)
+        {
+            // SAFETY: non-blocking `flock` reliably detects live holders without PID reuse risk.
+            if unsafe { libc::flock(lock_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                #[cfg(target_os = "linux")]
+                crate::sandbox::force_remove_all(&e.path());
+                #[cfg(not(target_os = "linux"))]
+                let _ = fs::remove_dir_all(e.path());
+                drop(lock_f);
+                let _ = fs::remove_file(&lock_path);
+            }
+            continue;
+        }
         let Some((pid_s, _)) = rest.split_once('-') else {
             continue;
         };
         let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
             continue;
         };
-        if pid <= 0 {
+        if pid <= 0 || pid == self_pid {
             continue;
         }
         // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
@@ -1224,10 +1453,8 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(tmp_name);
     let mut f = File::create(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, path)?;
-    File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    fs::rename(&tmp, path)
 }
 
 fn check_rel_path(p: &str) -> Result<(), Error> {
@@ -2024,6 +2251,7 @@ fn write_oci_dir_parts(
     extra_blob: Option<(&Digest, &[u8])>,
     oci_dir: &Path,
 ) -> Result<(), Error> {
+    store.flush()?;
     let blobs = oci_dir.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
     for part in parts {
@@ -2034,7 +2262,21 @@ fn write_oci_dir_parts(
                 let src = store
                     .layer_file(l)
                     .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-                fs::copy(src, dst)?;
+                let link_res = match fs::hard_link(&src, &dst) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&dst);
+                        fs::hard_link(&src, &dst)
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = link_res {
+                    if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EPERM)) {
+                        fs::copy(&src, &dst)?;
+                    } else {
+                        return Err(e.into());
+                    }
+                }
             }
         }
         write_atomic(&blobs.join(part.image_id.hex()), &part.rec.config)?;
@@ -2080,6 +2322,11 @@ fn write_oci_dir_parts(
     let final_bytes =
         serde_json::to_vec(&final_idx).map_err(|e| io::Error::other(e.to_string()))?;
     write_atomic(&oci_dir.join("index.json"), &final_bytes)?;
+    for d in [&blobs, oci_dir] {
+        if let Ok(f) = File::open(d) {
+            let _ = f.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -2468,6 +2715,87 @@ impl StepRunner for StandaloneStepRunner {
     }
 }
 
+/// Parses a `/proc/sys/fs/binfmt_misc/<entry>` descriptor, returning the target
+/// [`Platform`] only when the entry is enabled, carries the `F` (`fix-binary`) flag
+/// required after `pivot_root`, and matches a known multi-arch ELF binary format.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_binfmt_platform(entry_name: &str, content: &str) -> Option<Platform> {
+    let mut enabled = false;
+    let mut has_fix_binary = false;
+    let mut magic_hex = None;
+    let mut interp_name = None;
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t == "enabled" {
+            enabled = true;
+        } else if let Some(flags) = t.strip_prefix("flags:") {
+            has_fix_binary = flags.trim().contains('F');
+        } else if let Some(m) = t.strip_prefix("magic ") {
+            magic_hex = Some(m.trim().to_ascii_lowercase());
+        } else if let Some(ip) = t.strip_prefix("interpreter ")
+            && let Some(base) = Path::new(ip.trim()).file_name().and_then(|s| s.to_str())
+        {
+            interp_name = Some(base.to_owned());
+        }
+    }
+    if !enabled || !has_fix_binary {
+        return None;
+    }
+
+    if let Some(hex) = magic_hex.as_deref()
+        && hex.starts_with("7f454c46")
+        && hex.len() >= 40
+    {
+        let ei_class = &hex[8..10];
+        let ei_data = &hex[10..12];
+        let em = &hex[36..40];
+        let matched = match (ei_class, ei_data, em) {
+            ("02", "01", "3e00") => Some(("amd64", "")),
+            ("02", "01", "b700") => Some(("arm64", "")),
+            ("01", "01", "2800") => Some(("arm", "v7")),
+            ("02", "01", "f300") => Some(("riscv64", "")),
+            ("02", "01", "1500") => Some(("ppc64le", "")),
+            ("02", "02", "0016") => Some(("s390x", "")),
+            _ => None,
+        };
+        if let Some((arch, var)) = matched {
+            return Some(Platform {
+                os: "linux".into(),
+                architecture: arch.into(),
+                variant: var.into(),
+            });
+        }
+    }
+
+    let match_name = |raw: &str| -> Option<Platform> {
+        let lower = raw.to_ascii_lowercase();
+        let trimmed = lower
+            .strip_suffix("-static")
+            .unwrap_or(&lower);
+        let arch = trimmed
+            .strip_prefix("qemu-")
+            .or_else(|| trimmed.strip_prefix("binfmt-"))
+            .unwrap_or(trimmed);
+        let (a, v) = match arch {
+            "x86_64" | "amd64" | "rosetta" => ("amd64", ""),
+            "aarch64" | "arm64" => ("arm64", ""),
+            "arm" | "armv7" | "armv7l" | "armhf" => ("arm", "v7"),
+            "riscv64" => ("riscv64", ""),
+            "ppc64le" => ("ppc64le", ""),
+            "s390x" => ("s390x", ""),
+            _ => return None,
+        };
+        Some(Platform {
+            os: "linux".into(),
+            architecture: a.into(),
+            variant: v.into(),
+        })
+    };
+
+    match_name(entry_name).or_else(|| interp_name.as_deref().and_then(match_name))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_binfmt_platforms() -> Vec<Platform> {
     let mut out = Vec::new();
@@ -2476,25 +2804,15 @@ fn linux_binfmt_platforms() -> Vec<Platform> {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(arch_part) = name.strip_prefix("qemu-") else {
+        if matches!(name.as_str(), "register" | "status") {
             continue;
-        };
+        }
         let Ok(content) = fs::read_to_string(entry.path()) else {
             continue;
         };
-        if !content.lines().any(|l| l.trim() == "enabled") {
-            continue;
-        }
-        let p = match arch_part {
-            "x86_64" => Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() },
-            "aarch64" => Platform { os: "linux".into(), architecture: "arm64".into(), variant: String::new() },
-            "arm" => Platform { os: "linux".into(), architecture: "arm".into(), variant: "v7".into() },
-            "riscv64" => Platform { os: "linux".into(), architecture: "riscv64".into(), variant: String::new() },
-            "ppc64le" => Platform { os: "linux".into(), architecture: "ppc64le".into(), variant: String::new() },
-            "s390x" => Platform { os: "linux".into(), architecture: "s390x".into(), variant: String::new() },
-            _ => continue,
-        };
-        if !out.contains(&p) {
+        if let Some(p) = parse_binfmt_platform(&name, &content)
+            && !out.contains(&p)
+        {
             out.push(p);
         }
     }
@@ -3352,4 +3670,251 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "kf-st-test-{name}-{}-{}",
+                std::process::id(),
+                crate::private::random_hex(4)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_tar(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, path, data).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn parse_binfmt_platform_requires_enabled_and_fix_binary_flag() {
+        let arm64_magic =
+            "7f454c460201010000000000000000000200b700";
+        let valid_qemu = format!(
+            "enabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: OCF\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("qemu-aarch64", &valid_qemu).map(|p| (p.os, p.architecture, p.variant)),
+            Some(("linux".into(), "arm64".into(), String::new()))
+        );
+
+        // Missing 'F' flag must be rejected (`OC` cannot run inside `pivot_root` chroot without binary in rootfs, H6).
+        let no_f = format!(
+            "enabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: OC\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert!(parse_binfmt_platform("qemu-aarch64", &no_f).is_none());
+
+        // Disabled entry with F flag must be rejected (H6).
+        let disabled = format!(
+            "disabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: F\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert!(parse_binfmt_platform("qemu-aarch64", &disabled).is_none());
+
+        // Rosetta / binfmt-* names + ELF magic detection (H6).
+        let rosetta = format!(
+            "enabled\ninterpreter /run/rosetta/rosetta\nflags: PF\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("rosetta", &rosetta).map(|p| p.architecture),
+            Some("arm64".into())
+        );
+
+        let riscv = "enabled\ninterpreter /usr/bin/qemu-riscv64\nflags: F\noffset 0\nmagic 7f454c46\n";
+        assert_eq!(
+            parse_binfmt_platform("binfmt-riscv64", riscv).map(|p| p.architecture),
+            Some("riscv64".into())
+        );
+
+        let arm_magic = "7f454c4601010100000000000000000002002800";
+        let arm_custom = format!(
+            "enabled\ninterpreter /custom/emulator\nflags: F\noffset 0\nmagic {arm_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("custom-arm", &arm_custom).map(|p| (p.architecture, p.variant)),
+            Some(("arm".into(), "v7".into()))
+        );
+    }
+
+    #[test]
+    fn local_store_open_enforces_0700_permissions() {
+        let dir = TempDir::new("m1-perms");
+        let root = dir.0.join("store");
+        let _store = LocalStore::open(&root).unwrap();
+        for sub in [
+            "",
+            "layers",
+            "unpacked",
+            "images",
+            "refs",
+            "tmp",
+            "sandboxes",
+        ] {
+            let p = if sub.is_empty() {
+                root.clone()
+            } else {
+                root.join(sub)
+            };
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 on {}", p.display());
+        }
+        // Loose existing optional dirs are hardened back to 0700 on reopen (M1).
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let p = root.join(opt);
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _reopened = LocalStore::open(&root).unwrap();
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let mode = fs::metadata(root.join(opt)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 after reopen on {opt}");
+        }
+    }
+
+    #[test]
+    fn local_store_ephemeral_layer_flag_and_concurrent_flush_merge() {
+        let dir = TempDir::new("m2-m3");
+        let store_path = dir.0.join("store");
+        let s1 = LocalStore::open(&store_path).unwrap();
+        let s2 = LocalStore::open(&store_path).unwrap();
+
+        let tar1 = minimal_tar("one.txt", b"one");
+        let d1 = Digest::of(&tar1);
+        s1.import_layer(&d1, &mut |out| {
+            out.write_all(&tar1)?;
+            Ok(())
+        })
+        .unwrap();
+        s1.flush().unwrap();
+
+        let tar2 = minimal_tar("two.txt", b"two");
+        let d2 = Digest::of(&tar2);
+        s2.import_layer(&d2, &mut |out| {
+            out.write_all(&tar2)?;
+            Ok(())
+        })
+        .unwrap();
+        s2.flush().unwrap();
+
+        // Opening a fresh store sees layers flushed by BOTH concurrent instances (M3).
+        let s3 = LocalStore::open(&store_path).unwrap();
+        let l1 = s3.find_layer(&d1).unwrap().unwrap();
+        assert!(s3.find_layer(&d2).unwrap().is_some());
+        assert!(!s3.is_ephemeral_layer(&l1));
+
+        // Ephemeral step layer mode marks the layer as ephemeral (M2).
+        #[cfg(target_os = "linux")]
+        {
+            let eph_dir = dir.0.join("eph-upper");
+            fs::create_dir_all(&eph_dir).unwrap();
+            fs::write(eph_dir.join("ephemeral.txt"), b"scratch").unwrap();
+            let eph_new = s3
+                .take_step_layer_mode(
+                    WritableFolder {
+                        path: eph_dir,
+                        removals: Removals::Listed {
+                            removed: Vec::new(),
+                            opaque: Vec::new(),
+                        },
+                    },
+                    &[],
+                    StepLayerMode::Ephemeral,
+                )
+                .unwrap();
+            assert!(s3.is_ephemeral_layer(&eph_new.id));
+        }
+    }
+
+    #[test]
+    fn sweep_stale_sandboxes_respects_flock() {
+        let dir = TempDir::new("m3-flock");
+        let sb_root = dir.0.join("sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+
+        // Active sandbox with synthetic non-existent PID `999999` MUST be preserved while flock is held.
+        let active_dir = sb_root.join("step-999999-1");
+        fs::create_dir_all(&active_dir).unwrap();
+        let active_lock_path = sb_root.join("step-999999-1.lock");
+        let active_lock = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&active_lock_path)
+            .unwrap();
+        // SAFETY: valid open file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(active_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        // Dead sandbox whose lock is NOT held MUST be removed cleanly.
+        let dead_dir = sb_root.join("step-999999-2");
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::write(dead_dir.join("leftover"), b"x").unwrap();
+        let dead_lock_path = sb_root.join("step-999999-2.lock");
+        File::create(&dead_lock_path).unwrap();
+
+        sweep_stale_sandboxes(&sb_root, "step-");
+        assert!(
+            active_dir.exists(),
+            "held flock must protect active sandbox dir even with un-reused/synthetic PID"
+        );
+        assert!(!dead_dir.exists(), "unlocked stale sandbox dir must be removed");
+        assert!(!dead_lock_path.exists());
+        drop(active_lock);
+    }
+
+    #[test]
+    fn export_oci_dir_hardlinks_layers_without_copy() {
+        let dir = TempDir::new("h10e-hardlink");
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+        let tar_bytes = minimal_tar("payload.txt", b"zero-copy-hardlink");
+        let diff_id = Digest::of(&tar_bytes);
+        let lid = store
+            .import_layer(&diff_id, &mut |out| {
+                out.write_all(&tar_bytes)?;
+                Ok(())
+            })
+            .unwrap();
+        let cfg = serde_json::to_vec(&json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "rootfs": { "type": "layers", "diff_ids": [diff_id.as_str()] }
+        }))
+        .unwrap();
+        let img_id = store
+            .record_image(ImageRecord {
+                config: cfg,
+                layers: vec![lid.clone()],
+                names: vec!["hl:test".into()],
+            })
+            .unwrap();
+
+        let oci_out = dir.0.join("oci-out");
+        export_oci_dir(&store, &img_id, &oci_out).unwrap();
+        let src_meta = fs::metadata(store.layer_file(&lid).unwrap()).unwrap();
+        let dst_meta = fs::metadata(oci_out.join("blobs/sha256").join(diff_id.hex())).unwrap();
+        assert_eq!(src_meta.ino(), dst_meta.ino(), "expected hardlink to share inode");
+        assert!(dst_meta.nlink() >= 2);
+    }
 }

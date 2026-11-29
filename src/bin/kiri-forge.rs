@@ -14,7 +14,7 @@ use kiri_forge::cache::StepCache;
 use kiri_forge::cache_export::{
     CacheBuildData, CacheExportSpec, CacheImportSpec, INLINE_CACHE_ANNOTATION, LazyCacheStore,
     RegistryCacheBackend, RegistryImageBackend, build_inline_cache_annotation,
-    export_cache_to_local, export_cache_to_registry, import_cache_from_local,
+    export_cache_to_local, export_cache_to_registry, import_cache_from_local_for_platforms,
     import_cache_metadata_from_registry, parse_cache_from, parse_cache_to,
 };
 use kiri_forge::convert::platform as conv_platform;
@@ -1106,6 +1106,18 @@ fn registry_image_backend(client: &RegistryClient) -> Option<Box<dyn RegistryIma
     Some(Box::new(client.clone()))
 }
 
+fn scope_output_insecure_hosts(
+    reg_cfg: &mut RegistryConfig,
+    push_targets: &[String],
+    tags: &[String],
+) {
+    for raw in push_targets.iter().chain(tags.iter()) {
+        if let Ok(rref) = RegistryRef::parse(raw) {
+            reg_cfg.add_insecure_host(rref.api_host());
+        }
+    }
+}
+
 fn host_platform_for_standalone(using_daemon: bool) -> Platform {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -1203,10 +1215,23 @@ fn run_standalone_build(
         reg_cfg.add_insecure_host(h);
     }
     if cli.output_insecure {
-        reg_cfg.allow_insecure = true;
+        scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
     }
     let reg_client = RegistryClient::new(reg_cfg);
     let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)));
+
+    let import_platforms: Vec<Platform> = if cli.platforms.is_empty() {
+        vec![host_platform_for_standalone(false)]
+    } else {
+        cli.platforms
+            .iter()
+            .map(|p| Platform {
+                os: p.os.clone(),
+                architecture: p.architecture.clone(),
+                variant: p.variant.clone(),
+            })
+            .collect()
+    };
 
     // Import external caches (`--cache-from`) before solving any build steps.
     let mut pending_remote_layers = HashMap::new();
@@ -1214,7 +1239,7 @@ fn run_standalone_build(
         match spec {
             CacheImportSpec::Local {
                 src, ignore_error, ..
-            } => match import_cache_from_local(src, &store, &cache) {
+            } => match import_cache_from_local_for_platforms(src, &store, &cache, &import_platforms) {
                 Ok(stats) if stats.missing_source => {
                     if !cli.quiet && !ignore_error {
                         eprintln!(
@@ -2210,5 +2235,26 @@ impl Drop for StandaloneSignalCancel {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_output_insecure_hosts_only_marks_push_targets() {
+        let mut cfg = RegistryConfig::default();
+        scope_output_insecure_hosts(
+            &mut cfg,
+            &["staging-reg.example:5000/org/app:v1".into()],
+            &["127.0.0.1:5001/org/app:v2".into()],
+        );
+        assert!(!cfg.allow_insecure);
+        assert!(cfg.is_insecure("staging-reg.example:5000"));
+        assert!(cfg.is_insecure("127.0.0.1:5001"));
+        assert!(!cfg.is_insecure("registry-1.docker.io"));
+        assert!(!cfg.is_insecure("ghcr.io"));
+        assert!(!cfg.is_insecure("unrelated.example:5000"));
     }
 }

@@ -27,6 +27,363 @@ pub fn serve() -> ! {
     std::process::exit(2);
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod portable {
+    use std::collections::{BTreeSet, VecDeque};
+    use std::ffi::OsString;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::path::{Component, Path, PathBuf};
+
+    use crate::ports::Network;
+
+    pub(super) fn parse_initial_userns_root(euid: u32, uid_map: &str, proc_status: &str) -> bool {
+        if euid != 0 {
+            return false;
+        }
+        let full_map = uid_map.lines().any(|line| {
+            let mut tok = line.split_whitespace();
+            matches!(
+                (tok.next(), tok.next(), tok.next(), tok.next()),
+                (Some("0"), Some("0"), Some("4294967295"), None)
+            )
+        });
+        if !full_map {
+            return false;
+        }
+        let Some(eff_hex) = proc_status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:").map(str::trim))
+        else {
+            return false;
+        };
+        let Ok(cap_eff) = u64::from_str_radix(eff_hex, 16) else {
+            return false;
+        };
+        const CAP_DAC_OVERRIDE_BIT: u64 = 1 << 1;
+        const CAP_SYS_ADMIN_BIT: u64 = 1 << 21;
+        const CAP_MKNOD_BIT: u64 = 1 << 27;
+        let required = CAP_DAC_OVERRIDE_BIT | CAP_SYS_ADMIN_BIT | CAP_MKNOD_BIT;
+        (cap_eff & required) == required
+    }
+
+    pub(super) fn unescape_mountinfo_path(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\'
+                && i + 3 < bytes.len()
+                && bytes[i + 1..i + 4]
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'7'))
+            {
+                let val = ((bytes[i + 1] - b'0') << 6)
+                    | ((bytes[i + 2] - b'0') << 3)
+                    | (bytes[i + 3] - b'0');
+                out.push(val);
+                i += 4;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(super) fn parse_mountinfo_targets(
+        mountinfo: &str,
+        root: &Path,
+        root_canon: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::new();
+        for line in mountinfo.lines() {
+            let Some(field) = line.split(' ').nth(4) else {
+                continue;
+            };
+            let mp = PathBuf::from(unescape_mountinfo_path(field));
+            let matches_root = mp == root
+                || mp.starts_with(root)
+                || root_canon.is_some_and(|c| mp == c || mp.starts_with(c));
+            if matches_root && seen.insert(mp.clone()) {
+                targets.push(mp);
+            }
+        }
+        if seen.insert(root.to_path_buf()) {
+            targets.push(root.to_path_buf());
+        }
+        // Remount deepest submounts before parents.
+        targets.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        targets
+    }
+
+    pub(super) fn resolv_conf_nameservers(content: &str) -> Vec<&str> {
+        content
+            .lines()
+            .filter_map(|line| {
+                let code = line.split(['#', ';']).next().unwrap_or("").trim();
+                code.strip_prefix("nameserver")
+                    .and_then(|rest| {
+                        let rest = rest.trim_start();
+                        (!rest.is_empty()).then(|| rest.split_whitespace().next().unwrap_or(""))
+                    })
+                    .filter(|ip| !ip.is_empty())
+            })
+            .collect()
+    }
+
+    pub(super) fn resolv_conf_for_network(
+        host_resolv: &str,
+        systemd_resolv: Option<&str>,
+        net: Network,
+    ) -> String {
+        if net == Network::None {
+            let ns = resolv_conf_nameservers(host_resolv);
+            let only_stub = !ns.is_empty()
+                && ns
+                    .iter()
+                    .all(|ip| matches!(*ip, "127.0.0.53" | "127.0.0.1" | "::1"));
+            if only_stub
+                && let Some(real) = systemd_resolv
+                && !real.trim().is_empty()
+            {
+                return real.to_owned();
+            }
+            return host_resolv.to_owned();
+        }
+        if !host_resolv.trim().is_empty() {
+            return host_resolv.to_owned();
+        }
+        if let Some(real) = systemd_resolv
+            && !real.trim().is_empty()
+        {
+            return real.to_owned();
+        }
+        "nameserver 1.1.1.1\nnameserver 8.8.8.8\n".into()
+    }
+
+    pub(super) fn resolve_user_from_files(
+        user: &str,
+        passwd: &str,
+        group_file: &str,
+    ) -> Result<(u32, u32, Vec<u32>), String> {
+        if user.is_empty() {
+            let mut groups = vec![0u32];
+            if let Some(uname) = passwd.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() >= 3 && f[2].parse::<u32>().ok() == Some(0)).then(|| f[0].to_owned())
+            }) {
+                for l in group_file.lines() {
+                    let f: Vec<&str> = l.split(':').collect();
+                    if f.len() >= 4
+                        && f[3].split(',').any(|m| m.trim() == uname)
+                        && let Ok(g) = f[2].parse::<u32>()
+                    {
+                        groups.push(g);
+                    }
+                }
+            }
+            groups.sort_unstable();
+            groups.dedup();
+            return Ok((0, 0, groups));
+        }
+        let (u_part, g_part) = match user.split_once(':') {
+            Some((u, g)) => (u, (!g.is_empty()).then_some(g)),
+            None => (user, None),
+        };
+
+        let (uid, primary_gid, resolved_uname) = if let Ok(id) = u_part.parse::<u32>() {
+            let found = passwd.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() >= 4 && f[2].parse::<u32>().ok() == Some(id))
+                    .then(|| (f[3].parse::<u32>().unwrap_or(0), f[0].to_owned()))
+            });
+            match found {
+                Some((pgid, name)) => (id, pgid, Some(name)),
+                None => (id, 0, None),
+            }
+        } else {
+            let found = passwd.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                if f.len() >= 4 && f[0] == u_part {
+                    let id = f[2].parse::<u32>().ok()?;
+                    let pgid = f[3].parse::<u32>().unwrap_or(id);
+                    Some((id, pgid))
+                } else {
+                    None
+                }
+            });
+            let Some((id, pgid)) = found else {
+                return Err(format!(
+                    "unable to find user {u_part}: no matching entries in passwd file"
+                ));
+            };
+            (id, pgid, Some(u_part.to_owned()))
+        };
+
+        let gid = match g_part {
+            None => primary_gid,
+            Some(g) => match g.parse::<u32>() {
+                Ok(id) => id,
+                Err(_) => group_file
+                    .lines()
+                    .find_map(|l| {
+                        let f: Vec<&str> = l.split(':').collect();
+                        (f.len() >= 3 && f[0] == g).then(|| f[2].parse::<u32>().ok())?
+                    })
+                    .ok_or_else(|| {
+                        format!("unable to find group {g}: no matching entries in group file")
+                    })?,
+            },
+        };
+
+        let mut groups = vec![gid];
+        if g_part.is_none()
+            && let Some(uname) = resolved_uname
+        {
+            for l in group_file.lines() {
+                let f: Vec<&str> = l.split(':').collect();
+                if f.len() >= 4
+                    && f[3].split(',').any(|m| m.trim() == uname)
+                    && let Ok(g_id) = f[2].parse::<u32>()
+                {
+                    groups.push(g_id);
+                }
+            }
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        Ok((uid, gid, groups))
+    }
+
+    pub(super) fn ensure_confined_mountpoint_inner(
+        merged: &Path,
+        target: &str,
+        want_dir: bool,
+        stubs: &mut Vec<(String, bool)>,
+    ) -> io::Result<PathBuf> {
+        let mut todo: VecDeque<OsString> = Path::new(target)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_owned()),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        if todo.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mount target {target:?} cannot be container root"),
+            ));
+        }
+
+        let mut stack: Vec<OsString> = Vec::new();
+        let mut hops = 0u32;
+
+        while let Some(part) = todo.pop_front() {
+            if part == ".." {
+                stack.pop();
+                continue;
+            }
+            let is_last = todo.is_empty();
+            let mut cur = merged.to_path_buf();
+            for s in &stack {
+                cur.push(s);
+            }
+            cur.push(&part);
+
+            match cur.symlink_metadata() {
+                Ok(m) if m.file_type().is_symlink() => {
+                    hops += 1;
+                    if hops > 40 {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let link_target = fs::read_link(&cur)?;
+                    if link_target.is_absolute() {
+                        stack.clear();
+                    }
+                    let extra: Vec<OsString> = link_target
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(n) => Some(n.to_owned()),
+                            Component::ParentDir => Some(OsString::from("..")),
+                            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+                        })
+                        .collect();
+                    for comp in extra.into_iter().rev() {
+                        todo.push_front(comp);
+                    }
+                }
+                Ok(m) => {
+                    if !is_last && !m.is_dir() {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    if is_last {
+                        if want_dir && !m.is_dir() {
+                            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                        }
+                        if !want_dir && m.is_dir() {
+                            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                        }
+                    }
+                    stack.push(part);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let rel_str = stack
+                        .iter()
+                        .chain(std::iter::once(&part))
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !is_last || want_dir {
+                        fs::create_dir(&cur)?;
+                        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
+                        stubs.push((rel_str, true));
+                    } else {
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o644)
+                            .open(&cur)?;
+                        stubs.push((rel_str, false));
+                    }
+                    stack.push(part);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if stack.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mount target {target:?} resolves to container root"),
+            ));
+        }
+        let mut final_path = merged.to_path_buf();
+        for s in &stack {
+            final_path.push(s);
+        }
+        let final_meta = final_path.symlink_metadata()?;
+        if want_dir && !final_meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if !want_dir && final_meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        Ok(final_path)
+    }
+
+    pub(super) fn should_stage_upper_outside_userns(
+        used_overlay: bool,
+        in_userns: bool,
+        init_root: bool,
+    ) -> bool {
+        used_overlay && !in_userns && init_root
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -35,14 +392,18 @@ mod linux {
     use std::io::{self, BufWriter, Read, Write};
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Duration;
+
+    use super::portable::*;
 
     use serde_json::{Value, json};
     use sha2::{Digest as _, Sha256};
@@ -523,19 +884,271 @@ mod linux {
         Ok(out)
     }
 
+    fn create_private_dir(path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} is not a directory", path.display()),
+                    ));
+                }
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn is_initial_userns_root() -> bool {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return false;
+        }
+        let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
+            return false;
+        };
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        parse_initial_userns_root(0, &uid_map, &status)
+    }
+
+    fn collect_unique_missing_layers<'a>(
+        unpacked_root: &Path,
+        spec: &'a SandboxSpec,
+    ) -> Vec<&'a LayerSpec> {
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        let mut push_if_missing = |layers: &'a [LayerSpec]| {
+            for l in layers {
+                if !seen.insert(l.diff_id.as_str()) {
+                    continue;
+                }
+                if let Some(pre) = &l.unpacked_dir
+                    && pre.is_dir()
+                {
+                    continue;
+                }
+                let hex = l.diff_id.strip_prefix("sha256:").unwrap_or(&l.diff_id);
+                if unpacked_root.join(hex).is_dir()
+                    && unpacked_root.join(format!("{hex}.done")).is_file()
+                {
+                    continue;
+                }
+                missing.push(l);
+            }
+        };
+        push_if_missing(&spec.root_layers);
+        for m in &spec.mounts {
+            match m {
+                SpecMount::LayerBind { layers, .. } => push_if_missing(layers),
+                SpecMount::Cache {
+                    seed: Some((layers, _)),
+                    ..
+                } => push_if_missing(layers),
+                _ => {}
+            }
+        }
+        missing
+    }
+
+    fn unpack_layers_parallel_threads(
+        unpacked_root: &Path,
+        spec: &SandboxSpec,
+        effective_userns: bool,
+    ) -> io::Result<()> {
+        let missing = collect_unique_missing_layers(unpacked_root, spec);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing.len() == 1 {
+            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
+            return Ok(());
+        }
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+        let workers = missing.len().min(4);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            return;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(layer) = missing.get(i) else {
+                            return;
+                        };
+                        if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns)
+                        {
+                            first_err
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_or_insert(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn unpack_layers_parallel_procs(
+        unpacked_root: &Path,
+        spec: &SandboxSpec,
+        effective_userns: bool,
+    ) -> io::Result<()> {
+        let missing = collect_unique_missing_layers(unpacked_root, spec);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing.len() == 1 {
+            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
+            return Ok(());
+        }
+        let n_workers = missing.len().min(4);
+        let (err_r, err_w) = pipe_cloexec()?;
+        let mut children = Vec::with_capacity(n_workers);
+        for worker_idx in 0..n_workers {
+            // SAFETY: single-threaded process before `pid1 = fork()`.
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                let err = io::Error::last_os_error();
+                for c in children {
+                    // SAFETY: cleaning up already forked workers before returning error.
+                    unsafe {
+                        libc::kill(c, libc::SIGKILL);
+                        let mut st = 0;
+                        libc::waitpid(c, &mut st, 0);
+                    }
+                }
+                return Err(err);
+            }
+            if pid == 0 {
+                set_pdeathsig_kill();
+                drop(err_r);
+                for (i, layer) in missing.iter().enumerate() {
+                    if i % n_workers != worker_idx {
+                        continue;
+                    }
+                    if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns) {
+                        let msg = format!("unpack layer {}: {e}\n", layer.diff_id);
+                        let bytes = msg.as_bytes();
+                        // SAFETY: writing error diagnostic to pipe before `_exit`.
+                        unsafe {
+                            libc::write(err_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                            libc::_exit(1);
+                        }
+                    }
+                }
+                drop(err_w);
+                // SAFETY: immediate worker exit after finishing assigned layers.
+                unsafe { libc::_exit(0) };
+            }
+            children.push(pid);
+        }
+        drop(err_w);
+        let mut err_buf = Vec::new();
+        let _ = File::from(err_r).read_to_end(&mut err_buf);
+        let mut failed_status = None;
+        for c in children {
+            let mut st = 0;
+            loop {
+                // SAFETY: waiting on worker child `c`.
+                let r = unsafe { libc::waitpid(c, &mut st, 0) };
+                if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (!libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0) && failed_status.is_none() {
+                failed_status = Some(st);
+            }
+        }
+        if !err_buf.is_empty() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&err_buf).trim().to_owned(),
+            ));
+        }
+        if let Some(st) = failed_status {
+            return Err(io::Error::other(format!(
+                "parallel unpack worker failed (status {st})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn sweep_stale_out_dirs(work: &Path) {
+        let self_pid = std::process::id() as libc::pid_t;
+        let Ok(rd) = fs::read_dir(work) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Some(rest) = s.strip_prefix("sandbox-out-") else {
+                continue;
+            };
+            let Some((pid_s, _)) = rest.split_once('-') else {
+                continue;
+            };
+            let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
+                continue;
+            };
+            if pid <= 0 || pid == self_pid {
+                continue;
+            }
+            // SAFETY: probing PID existence without signal delivery.
+            let dead = unsafe { libc::kill(pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if dead {
+                force_remove_all(&entry.path());
+            }
+        }
+    }
+
     struct SshProxyGuard {
         stop: Arc<AtomicBool>,
-        paths: Vec<PathBuf>,
+        sockets: Vec<(PathBuf, PathBuf)>,
     }
 
     impl Drop for SshProxyGuard {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            for p in &self.paths {
-                let _ = UnixStream::connect(p);
-                let _ = fs::remove_file(p);
+            for (sock, dir) in &self.sockets {
+                let _ = UnixStream::connect(sock);
+                let _ = fs::remove_file(sock);
+                let _ = fs::remove_dir(dir);
             }
         }
+    }
+
+    fn create_private_ssh_dir(root: &Path, pid: u32, seq: u64, idx: usize) -> io::Result<PathBuf> {
+        fs::create_dir_all(root)?;
+        for _ in 0..8 {
+            let dir = root.join(format!(
+                "kf-ssh-{pid}-{seq}-{idx}-{}",
+                crate::private::random_hex(4)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique private ssh proxy directory",
+        ))
     }
 
     /// Starts a local Unix domain socket listener that relays only safe
@@ -547,11 +1160,11 @@ mod linux {
         stop: Arc<AtomicBool>,
     ) -> io::Result<()> {
         if let Some(parent) = listen_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir(parent)?;
         }
         let _ = fs::remove_file(&listen_path);
         let listener = UnixListener::bind(&listen_path)?;
-        fs::set_permissions(&listen_path, fs::Permissions::from_mode(0o666))?;
+        fs::set_permissions(&listen_path, fs::Permissions::from_mode(0o600))?;
         std::thread::Builder::new()
             .name("kiri-forge-ssh-mnt".into())
             .spawn(move || {
@@ -655,29 +1268,49 @@ mod linux {
         let root_layers = resolve_layers_in_store(store, &step.root_layers)?;
 
         let sandboxes_root = store.root_path().join("sandboxes");
-        fs::create_dir_all(&sandboxes_root)?;
-        let sandbox_dir = sandboxes_root.join(format!("step-{}-{n}", std::process::id()));
+        create_private_dir(&sandboxes_root)?;
+        let pid = std::process::id();
+        let lock_path = sandboxes_root.join(format!("step-{pid}-{n}.lock"));
+        let step_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        flock_exclusive(&step_lock, true)?;
+        let sandbox_dir = sandboxes_root.join(format!("step-{pid}-{n}"));
         force_remove_all(&sandbox_dir);
-        fs::create_dir_all(&sandbox_dir)?;
-        let _ = fs::set_permissions(&sandbox_dir, fs::Permissions::from_mode(0o755));
+        create_private_dir(&sandbox_dir)?;
 
-        struct SandboxDirGuard(PathBuf);
+        struct SandboxDirGuard {
+            dir: PathBuf,
+            lock_file: Option<File>,
+            lock_path: PathBuf,
+        }
         impl Drop for SandboxDirGuard {
             fn drop(&mut self) {
-                force_remove_all(&self.0);
+                force_remove_all(&self.dir);
+                drop(self.lock_file.take());
+                let _ = fs::remove_file(&self.lock_path);
             }
         }
-        let _sandbox_guard = SandboxDirGuard(sandbox_dir.clone());
+        let _sandbox_guard = SandboxDirGuard {
+            dir: sandbox_dir.clone(),
+            lock_file: Some(step_lock),
+            lock_path,
+        };
 
-        fs::create_dir_all(work)?;
-        let out_dir = work.join(format!("sandbox-out-{}-{n}", std::process::id()));
+        create_private_dir(work)?;
+        sweep_stale_out_dirs(work);
+        let out_dir = work.join(format!("sandbox-out-{pid}-{n}"));
         force_remove_all(&out_dir);
-        fs::create_dir_all(&out_dir)?;
+        create_private_dir(&out_dir)?;
 
         let ssh_stop = Arc::new(AtomicBool::new(false));
         let mut ssh_guard = SshProxyGuard {
             stop: Arc::clone(&ssh_stop),
-            paths: Vec::new(),
+            sockets: Vec::new(),
         };
         // Short path under /tmp so sockaddr_un's 108-byte sun_path limit is never exceeded.
         let ssh_tmp_root = PathBuf::from("/tmp");
@@ -751,14 +1384,18 @@ mod linux {
                     let upstream = ssh_sockets.get(id).ok_or_else(|| {
                         Error::Refused(format!("SSH agent socket for id {id:?} not configured"))
                     })?;
-                    let sock_path =
-                        ssh_tmp_root.join(format!("kf-ssh-{}-{n}-{idx}.sock", std::process::id()));
-                    spawn_filtered_ssh_listener(
+                    let ssh_dir =
+                        create_private_ssh_dir(&ssh_tmp_root, std::process::id(), n, idx)?;
+                    let sock_path = ssh_dir.join("a.sock");
+                    if let Err(e) = spawn_filtered_ssh_listener(
                         upstream.clone(),
                         sock_path.clone(),
                         Arc::clone(&ssh_stop),
-                    )?;
-                    ssh_guard.paths.push(sock_path.clone());
+                    ) {
+                        let _ = fs::remove_dir(&ssh_dir);
+                        return Err(e.into());
+                    }
+                    ssh_guard.sockets.push((sock_path.clone(), ssh_dir));
                     spec_mounts.push(SpecMount::Ssh {
                         target: m.target.clone(),
                         sock_path,
@@ -824,6 +1461,12 @@ mod linux {
             insecure: step.insecure,
             mounts: spec_mounts,
         };
+
+        if is_initial_userns_root() {
+            let unpacked_root = store.root_path().join("unpacked");
+            create_private_dir(&unpacked_root)?;
+            unpack_layers_parallel_threads(&unpacked_root, &spec, false)?;
+        }
 
         let (res_r, res_w) = pipe_cloexec()?;
         let res_w_raw = res_w.as_raw_fd();
@@ -1070,6 +1713,7 @@ mod linux {
         };
 
         if host_uid == 0 {
+            let init_root = is_initial_userns_root();
             let flags = libc::CLONE_NEWNS
                 | libc::CLONE_NEWPID
                 | libc::CLONE_NEWUTS
@@ -1086,7 +1730,7 @@ mod linux {
                 ));
             }
             set_pdeathsig_kill();
-            let reply = run_in_unshared_namespace(&spec, false, true)?;
+            let reply = run_in_unshared_namespace(&spec, false, init_root, init_root)?;
             send_result_json(res_fd, &reply);
             Ok(())
         } else {
@@ -1164,7 +1808,7 @@ mod linux {
                 }
             }
             let full_subuids = mode_byte == b'f';
-            match run_in_unshared_namespace(spec, true, full_subuids) {
+            match run_in_unshared_namespace(spec, true, full_subuids, false) {
                 Ok(reply) => {
                     send_result_json(res_fd, &reply);
                     // SAFETY: immediate child exit.
@@ -1334,9 +1978,16 @@ mod linux {
         None
     }
 
-    fn unpacked_cache_root(store_root: &Path, in_userns: bool, full_subuids: bool) -> PathBuf {
-        if !in_userns {
+    fn unpacked_cache_root(
+        store_root: &Path,
+        in_userns: bool,
+        full_subuids: bool,
+        init_root: bool,
+    ) -> PathBuf {
+        if !in_userns && init_root {
             store_root.join("unpacked")
+        } else if !in_userns {
+            store_root.join("unpacked-userns")
         } else {
             // Separate cache per rootless user & mapping mode so root and rootless
             // invocations sharing a state dir never conflict on permissions or subuids.
@@ -1358,25 +2009,31 @@ mod linux {
         spec: &SandboxSpec,
         in_userns: bool,
         full_subuids: bool,
+        init_root: bool,
     ) -> Result<Value, (bool, String)> {
+        let effective_userns = in_userns || !init_root;
         // Ensure private mount propagation BEFORE unpacking or mounting anything.
         if let Err(e) = remount_private_root() {
             return Err((true, format_mount_refusal(&e, in_userns)));
         }
 
-        let unpacked_root = unpacked_cache_root(&spec.store_root, in_userns, full_subuids);
-        fs::create_dir_all(&unpacked_root).map_err(|e| {
+        let unpacked_root =
+            unpacked_cache_root(&spec.store_root, in_userns, full_subuids, init_root);
+        create_private_dir(&unpacked_root).map_err(|e| {
             (
                 false,
                 format!("create unpacked cache {}: {e}", unpacked_root.display()),
             )
         })?;
 
-        // Unpack all base layers (and any stage/seed layers used by mounts) once into `<unpacked_root>/<hex>`.
+        unpack_layers_parallel_procs(&unpacked_root, spec, effective_userns)
+            .map_err(|e| (false, format!("unpack layers: {e}")))?;
+
+        // Collect all unpacked base layers (now present in `<unpacked_root>/<hex>`).
         let mut root_unpacked = Vec::with_capacity(spec.root_layers.len());
         let mut any_wh_marker = false;
         for l in &spec.root_layers {
-            let (dir, has_wh) = unpack_layer_cached(&unpacked_root, l, in_userns)
+            let (dir, has_wh) = unpack_layer_cached(&unpacked_root, l, effective_userns)
                 .map_err(|e| (false, format!("unpack layer {}: {e}", l.diff_id)))?;
             if has_wh {
                 any_wh_marker = true;
@@ -1390,11 +2047,14 @@ mod linux {
         for d in [&upper_dir, &work_dir, &merged_dir] {
             fs::create_dir_all(d).map_err(|e| (false, format!("prepare sandbox dir: {e}")))?;
         }
+        let _ = fs::set_permissions(&upper_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&merged_dir, fs::Permissions::from_mode(0o755));
 
         // Acquire any `Sharing::Locked` or `Sharing::Private` cache locks across the step run.
         let mut held_locks: Vec<File> = Vec::new();
-        let prepared_mounts = prepare_step_mounts(spec, &unpacked_root, in_userns, &mut held_locks)
-            .map_err(|e| (false, format!("prepare step mounts: {e}")))?;
+        let prepared_mounts =
+            prepare_step_mounts(spec, &unpacked_root, effective_userns, &mut held_locks)
+                .map_err(|e| (false, format!("prepare step mounts: {e}")))?;
 
         let (pid1_r, pid1_w) = pipe_cloexec().map_err(|e| (false, e.to_string()))?;
 
@@ -1421,7 +2081,7 @@ mod linux {
                 &work_dir,
                 &merged_dir,
                 &prepared_mounts,
-                in_userns,
+                effective_userns,
             );
             let msg = match outcome {
                 Ok(done) => json!({
@@ -1497,16 +2157,18 @@ mod linux {
             .filter_map(|x| Some((x[0].as_str()?.to_owned(), x[1].as_bool().unwrap_or(false))))
             .collect();
 
-        // Fast path for root & single-UID rootless overlay runs: hand back `upper_dir`
-        // on the store's own filesystem via O(1) `rename` so `take_step_layer_mode`
-        // can skip tar+hash completely for `Ephemeral` stages or run them concurrently
-        // in background for `Pipelined` stages! (`full_subuids` builds tar inside userns.)
-        if used_overlay && !full_subuids {
+        // Fast path strictly for initial-userns real root overlay runs: hand back
+        // `upper_dir` via O(1) `rename` so `LocalStore` (which has host
+        // `CAP_DAC_OVERRIDE`) can skip tar+hash on `Ephemeral` stages or run them
+        // concurrently on `Pipelined` stages! Inside any userns (`in_userns` or outer
+        // userns `!init_root`), `.prebuilt.tar` is built here while `CAP_DAC_OVERRIDE`
+        // inside the userns is active so mode-0000 files never hit `EACCES`.
+        if should_stage_upper_outside_userns(used_overlay, in_userns, init_root) {
             cleanup_mount_stubs(&upper_dir, &stubs);
             let _ = fs::set_permissions(&upper_dir, fs::Permissions::from_mode(0o755));
             strip_non_opaque_overlay_xattrs(&upper_dir);
             let store_tmp = spec.store_root.join("tmp");
-            if fs::create_dir_all(&store_tmp).is_ok() {
+            if create_private_dir(&store_tmp).is_ok() {
                 let staged_dir = store_tmp.join(format!(
                     "step-upper-{}-{}-{}",
                     spec.parent_pid,
@@ -1633,8 +2295,9 @@ mod linux {
     ) -> io::Result<Vec<PreparedMount>> {
         let mut indexed: Vec<(usize, PreparedMount)> = Vec::with_capacity(spec.mounts.len());
         let cache_root = &spec.mounts_cache_dir;
+        create_private_dir(cache_root)?;
         let cache_locks = cache_root.join(".locks");
-        fs::create_dir_all(&cache_locks)?;
+        create_private_dir(&cache_locks)?;
 
         for (idx, m) in spec.mounts.iter().enumerate() {
             let pm = match m {
@@ -1955,7 +2618,8 @@ mod linux {
 
         // 9. Mask sensitive `/proc` and `/sys` paths after `pivot_root`.
         if !spec.insecure {
-            mask_and_harden_proc(dev_null_fd.as_ref());
+            mask_and_harden_proc(dev_null_fd.as_ref())
+                .map_err(|e| (true, format!("mask /proc and /sys failed: {e}")))?;
         }
         drop(dev_null_fd);
 
@@ -2048,47 +2712,98 @@ mod linux {
         work: &Path,
         in_userns: bool,
     ) -> io::Result<()> {
+        const USERXATTR_SETS: &[&str] = &[
+            ",userxattr,index=off,redirect_dir=nofollow,metacopy=off,volatile",
+            ",userxattr,index=off,redirect_dir=nofollow,metacopy=off",
+            ",userxattr,index=off,volatile",
+            ",userxattr,index=off",
+            ",userxattr",
+            ",index=off,redirect_dir=nofollow,metacopy=off,volatile",
+            ",index=off,redirect_dir=nofollow,metacopy=off",
+            "",
+        ];
+        const ROOT_SETS: &[&str] = &[
+            ",index=off,redirect_dir=nofollow,metacopy=off,volatile",
+            ",index=off,redirect_dir=nofollow,metacopy=off",
+            ",index=off,metacopy=off",
+            ",index=off",
+            "",
+        ];
+        const ROOT_USERXATTR_FALLBACK: &[&str] = &[
+            ",userxattr,index=off,redirect_dir=nofollow,metacopy=off,volatile",
+            ",userxattr,index=off,redirect_dir=nofollow,metacopy=off",
+            ",userxattr,index=off",
+            ",userxattr",
+        ];
+
         let base_rest = format!(",upperdir={},workdir={}", upper.display(), work.display());
-        let feature_sets: &[&str] = if in_userns {
-            &[
-                ",userxattr,index=off,redirect_dir=nofollow,metacopy=off,volatile",
-                ",userxattr,index=off,redirect_dir=nofollow,metacopy=off",
-                ",userxattr,index=off,volatile",
-                ",userxattr,index=off",
-                ",userxattr",
-                ",index=off,redirect_dir=nofollow,metacopy=off,volatile",
-                ",index=off,redirect_dir=nofollow,metacopy=off",
-                "",
-            ]
-        } else {
-            &[
-                ",index=off,redirect_dir=nofollow,metacopy=off,volatile",
-                ",index=off,redirect_dir=nofollow,metacopy=off",
-                ",index=off,metacopy=off",
-                ",index=off",
-                "",
-            ]
+        let try_sets = |sets: &[&str]| -> Result<(), io::Error> {
+            let mut last_err = None;
+            for feat in sets {
+                // `overlayfs` requires `workdir` to be empty on each mount attempt
+                // (a failed `,volatile` attempt may have created `work/ovl_incompat`).
+                clear_dir_contents(work);
+                let rest = format!("{base_rest}{feat}");
+                match mount_overlay_paged(target, lowers_top_first, &rest, 0) {
+                    Ok(()) => {
+                        if is_statvfs_ro(target) {
+                            let _ = umount_detach(target);
+                            last_err = Some(io::Error::from_raw_os_error(libc::EROFS));
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| io::Error::other("overlay mount failed")))
         };
 
+        if in_userns {
+            return try_sets(USERXATTR_SETS);
+        }
+        match try_sets(ROOT_SETS) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPERM | libc::EINVAL)
+                ) =>
+            {
+                try_sets(ROOT_USERXATTR_FALLBACK).or(Err(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn mount_overlay_ro_paged(
+        target: &Path,
+        lowers: &[String],
+        prefer_userxattr: bool,
+    ) -> io::Result<()> {
+        let primary: &[&str] = if prefer_userxattr {
+            &[",userxattr,index=off", ",userxattr", ",index=off", ""]
+        } else {
+            &[",index=off", ""]
+        };
         let mut last_err = None;
-        for feat in feature_sets {
-            // `overlayfs` requires `workdir` to be empty on each mount attempt
-            // (a failed `,volatile` attempt may have created `work/ovl_incompat`).
-            clear_dir_contents(work);
-            let rest = format!("{base_rest}{feat}");
-            match mount_overlay_paged(target, lowers_top_first, &rest, 0) {
-                Ok(()) => {
-                    if is_statvfs_ro(target) {
-                        let _ = umount_detach(target);
-                        last_err = Some(io::Error::from_raw_os_error(libc::EROFS));
-                        continue;
-                    }
-                    return Ok(());
-                }
+        for opt in primary {
+            match mount_overlay_paged(target, lowers, opt, libc::MS_RDONLY) {
+                Ok(()) => return Ok(()),
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::other("overlay mount failed")))
+        if !prefer_userxattr
+            && let Some(ref e) = last_err
+            && matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
+        {
+            for opt in [",userxattr,index=off", ",userxattr"] {
+                if mount_overlay_paged(target, lowers, opt, libc::MS_RDONLY).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("overlay ro mount failed")))
     }
 
     /// Mounts `overlay` handling Linux's 4096-byte mount data page limit by
@@ -2280,12 +2995,16 @@ mod linux {
             return Ok(());
         }
         // Unprivileged userns without `CLONE_NEWNET` cannot mount fresh `sysfs`:
-        // try read-only bind of host `/sys`, else empty read-only `tmpfs`.
+        // only keep recursive bind of host `/sys` when recursive RO remount across
+        // `/sys` and all child submounts succeeds; otherwise fall back to an empty
+        // read-only `tmpfs`.
         if Path::new("/sys").is_dir()
             && sys_mount(c"/sys", &sys_c, c"none", libc::MS_BIND | libc::MS_REC, None).is_ok()
         {
-            let _ = remount_readonly_bind(&sys_c, flags);
-            return Ok(());
+            if insecure || remount_bind_recursive(&sys_dir, true, flags).is_ok() {
+                return Ok(());
+            }
+            let _ = umount_detach(&sys_dir);
         }
         sys_mount(
             c"tmpfs",
@@ -2339,40 +3058,8 @@ mod linux {
 
     fn build_resolv_conf(net: Network) -> String {
         let host_resolv = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        let systemd_resolv = "/run/systemd/resolve/resolv.conf";
-
-        if net == Network::None {
-            // In `CLONE_NEWNET`, `127.0.0.53` points at the isolated loopback:
-            // read `/run/systemd/resolve/resolv.conf` if host only listed `127.0.0.53`.
-            let only_stub = {
-                let mut ns: Vec<&str> = host_resolv
-                    .lines()
-                    .filter_map(|l| l.trim().strip_prefix("nameserver"))
-                    .map(str::trim)
-                    .collect();
-                ns.dedup();
-                ns.as_slice() == ["127.0.0.53"]
-            };
-            if only_stub
-                && let Ok(real) = fs::read_to_string(systemd_resolv)
-                && !real.trim().is_empty()
-            {
-                return real;
-            }
-            return host_resolv;
-        }
-
-        // Sharing host network namespace (`Network::Default` / `Network::Host`):
-        // host `/etc/resolv.conf` (including `127.0.0.53` systemd-resolved) is directly reachable!
-        if !host_resolv.trim().is_empty() {
-            return host_resolv;
-        }
-        if let Ok(real) = fs::read_to_string(systemd_resolv)
-            && !real.trim().is_empty()
-        {
-            return real;
-        }
-        "nameserver 1.1.1.1\nnameserver 8.8.8.8\n".into()
+        let systemd_resolv = fs::read_to_string("/run/systemd/resolve/resolv.conf").ok();
+        resolv_conf_for_network(&host_resolv, systemd_resolv.as_deref(), net)
     }
 
     fn apply_prepared_mounts(
@@ -2428,14 +3115,12 @@ mod linux {
                             None,
                         )?;
                         if *read_only || *nosuid_noexec {
-                            let mut extra = 0;
-                            if *read_only {
-                                extra |= libc::MS_RDONLY;
-                            }
-                            if *nosuid_noexec {
-                                extra |= libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-                            }
-                            let _ = remount_readonly_bind(&dst_c, extra);
+                            let extra = if *nosuid_noexec {
+                                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
+                            } else {
+                                0
+                            };
+                            remount_bind_recursive(&dst, *read_only, extra)?;
                         }
                     }
                     PreparedMount::Secret {
@@ -2459,11 +3144,8 @@ mod linux {
                         let dst = ensure_confined_mountpoint(merged, target, false, stubs)?;
                         let dst_c = cstr_path(&dst)?;
                         sys_mount(&cstr_path(&sec_file)?, &dst_c, c"none", libc::MS_BIND, None)?;
-                        let mut extra = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-                        if *read_only {
-                            extra |= libc::MS_RDONLY;
-                        }
-                        let _ = remount_readonly_bind(&dst_c, extra);
+                        let extra = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+                        remount_bind_recursive(&dst, *read_only, extra)?;
                     }
                 }
             }
@@ -2520,33 +3202,38 @@ mod linux {
         Ok(())
     }
 
-    fn mask_and_harden_proc(dev_null: Option<&File>) {
-        if let Some(null) = dev_null
-            && let Ok(null_src) = CString::new(format!("/proc/self/fd/{}", null.as_raw_fd()))
-        {
-            for p in [
-                c"/proc/kcore",
-                c"/proc/keys",
-                c"/proc/latency_stats",
-                c"/proc/timer_list",
-                c"/proc/timer_stats",
-                c"/proc/sched_debug",
-                c"/proc/interrupts",
+    fn mask_and_harden_proc(dev_null: Option<&File>) -> io::Result<()> {
+        let is_enoent = |e: &io::Error| {
+            e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOENT)
+        };
+        let null_c_owned = dev_null
+            .and_then(|null| CString::new(format!("/proc/self/fd/{}", null.as_raw_fd())).ok())
+            .or_else(|| {
+                Path::new("/dev/null")
+                    .exists()
+                    .then(|| c"/dev/null".to_owned())
+            });
+        if let Some(null_src) = null_c_owned {
+            for (p, required) in [
+                (c"/proc/kcore", true),
+                (c"/proc/keys", false),
+                (c"/proc/latency_stats", false),
+                (c"/proc/timer_list", false),
+                (c"/proc/timer_stats", false),
+                (c"/proc/sched_debug", false),
+                (c"/proc/interrupts", false),
             ] {
-                let _ = sys_mount(&null_src, p, c"none", libc::MS_BIND, None);
+                if let Err(e) = sys_mount(&null_src, p, c"none", libc::MS_BIND, None)
+                    && required
+                    && !is_enoent(&e)
+                {
+                    return Err(e);
+                }
             }
-        } else if Path::new("/dev/null").exists() {
-            for p in [
-                c"/proc/kcore",
-                c"/proc/keys",
-                c"/proc/latency_stats",
-                c"/proc/timer_list",
-                c"/proc/timer_stats",
-                c"/proc/sched_debug",
-                c"/proc/interrupts",
-            ] {
-                let _ = sys_mount(c"/dev/null", p, c"none", libc::MS_BIND, None);
-            }
+        } else if Path::new("/proc/kcore").exists() {
+            return Err(io::Error::other(
+                "cannot mask /proc/kcore without /dev/null",
+            ));
         }
 
         let ro_tmpfs = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
@@ -2554,34 +3241,44 @@ mod linux {
             c"/proc/acpi",
             c"/proc/scsi",
             c"/proc/asound",
+            c"/sys/firmware/efi/efivars",
             c"/sys/firmware",
             c"/sys/devices/virtual/powercap",
+            c"/sys/fs/bpf",
+            c"/sys/kernel/security",
+            c"/sys/fs/pstore",
         ] {
             let _ = sys_mount(c"tmpfs", dir, c"tmpfs", ro_tmpfs, Some(c"size=0k"));
         }
 
-        for ro_path in [
-            c"/proc/bus",
-            c"/proc/fs",
-            c"/proc/irq",
-            c"/proc/sys",
-            c"/proc/sysrq-trigger",
+        let ro_flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        for (ro_path_c, ro_path, required) in [
+            (c"/proc/bus", Path::new("/proc/bus"), false),
+            (c"/proc/fs", Path::new("/proc/fs"), false),
+            (c"/proc/irq", Path::new("/proc/irq"), false),
+            (c"/proc/sys", Path::new("/proc/sys"), false),
+            (c"/proc/sysrq-trigger", Path::new("/proc/sysrq-trigger"), true),
         ] {
-            if sys_mount(
-                ro_path,
-                ro_path,
+            match sys_mount(
+                ro_path_c,
+                ro_path_c,
                 c"none",
                 libc::MS_BIND | libc::MS_REC,
                 None,
-            )
-            .is_ok()
-            {
-                let _ = remount_readonly_bind(
-                    ro_path,
-                    libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                );
+            ) {
+                Ok(()) => {
+                    if let Err(e) = remount_bind_recursive(ro_path, true, ro_flags)
+                        && required
+                        && !is_enoent(&e)
+                    {
+                        return Err(e);
+                    }
+                }
+                Err(e) if required && !is_enoent(&e) => return Err(e),
+                Err(_) => {}
             }
         }
+        Ok(())
     }
 
     fn run_supervised_child(
@@ -2712,8 +3409,18 @@ mod linux {
         // Allow non-root `uid` to reopen `/dev/stdout` and `/dev/stderr`.
         give_stdio_to_uid(uid);
 
-        // 4. Drop dangerous bounding capabilities when not in `security.insecure` mode.
+        // 4. Clear ambient caps and drop dangerous bounding capabilities when not in `security.insecure` mode.
         if !spec.insecure {
+            // SAFETY: `PR_CAP_AMBIENT` with `PR_CAP_AMBIENT_CLEAR_ALL` requires no pointers.
+            unsafe {
+                libc::prctl(
+                    libc::PR_CAP_AMBIENT,
+                    libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                );
+            }
             let keep_mask = KEEP_CAPS.iter().fold(0u64, |m, &c| m | (1u64 << c));
             for cap in 0..=LAST_CAP {
                 if keep_mask & (1u64 << cap) == 0 {
@@ -2909,105 +3616,9 @@ mod linux {
     }
 
     fn resolve_container_user(user: &str) -> Result<(u32, u32, Vec<libc::gid_t>), String> {
-        if user.is_empty() {
-            let groups = supplementary_groups_for("", 0, 0);
-            return Ok((0, 0, groups));
-        }
-        let (u_part, g_part) = match user.split_once(':') {
-            Some((u, g)) => (u, Some(g)),
-            None => (user, None),
-        };
-
         let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
         let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
-
-        let (uid, primary_gid, resolved_uname) = if let Ok(id) = u_part.parse::<u32>() {
-            let found = passwd.lines().find_map(|l| {
-                let f: Vec<&str> = l.split(':').collect();
-                (f.len() >= 4 && f[2].parse::<u32>().ok() == Some(id))
-                    .then(|| (f[3].parse::<u32>().unwrap_or(0), f[0].to_owned()))
-            });
-            match found {
-                Some((pgid, name)) => (id, pgid, Some(name)),
-                None => (id, 0, None),
-            }
-        } else {
-            let found = passwd.lines().find_map(|l| {
-                let f: Vec<&str> = l.split(':').collect();
-                if f.len() >= 4 && f[0] == u_part {
-                    let id = f[2].parse::<u32>().ok()?;
-                    let pgid = f[3].parse::<u32>().unwrap_or(id);
-                    Some((id, pgid))
-                } else {
-                    None
-                }
-            });
-            let Some((id, pgid)) = found else {
-                return Err(format!(
-                    "unable to find user {u_part}: no matching entries in passwd file"
-                ));
-            };
-            (id, pgid, Some(u_part.to_owned()))
-        };
-
-        let gid = match g_part {
-            None => primary_gid,
-            Some(g) => match g.parse::<u32>() {
-                Ok(id) => id,
-                Err(_) => group_file
-                    .lines()
-                    .find_map(|l| {
-                        let f: Vec<&str> = l.split(':').collect();
-                        (f.len() >= 3 && f[0] == g).then(|| f[2].parse::<u32>().ok())?
-                    })
-                    .ok_or_else(|| {
-                        format!("unable to find group {g}: no matching entries in group file")
-                    })?,
-            },
-        };
-
-        let mut groups = vec![gid];
-        if g_part.is_none()
-            && let Some(uname) = resolved_uname
-        {
-            for l in group_file.lines() {
-                let f: Vec<&str> = l.split(':').collect();
-                if f.len() >= 4
-                    && f[3].split(',').any(|m| m.trim() == uname)
-                    && let Ok(g_id) = f[2].parse::<u32>()
-                {
-                    groups.push(g_id);
-                }
-            }
-        }
-        groups.sort_unstable();
-        groups.dedup();
-        Ok((uid, gid, groups))
-    }
-
-    fn supplementary_groups_for(_user: &str, uid: u32, gid: u32) -> Vec<libc::gid_t> {
-        let mut groups = vec![gid];
-        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-        let uname = passwd.lines().find_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            (f.len() >= 3 && f[2].parse::<u32>().ok() == Some(uid)).then(|| f[0].to_owned())
-        });
-        if let Some(uname) = uname
-            && let Ok(group_file) = fs::read_to_string("/etc/group")
-        {
-            for l in group_file.lines() {
-                let f: Vec<&str> = l.split(':').collect();
-                if f.len() >= 4
-                    && f[3].split(',').any(|m| m.trim() == uname)
-                    && let Ok(g) = f[2].parse::<u32>()
-                {
-                    groups.push(g);
-                }
-            }
-        }
-        groups.sort_unstable();
-        groups.dedup();
-        groups
+        resolve_user_from_files(user, &passwd, &group_file)
     }
 
     fn lookup_home_for_uid(uid: u32) -> Option<String> {
@@ -3150,7 +3761,6 @@ mod linux {
         let tmp = mark.with_extension(format!("done.tmp.{}", std::process::id()));
         let mut f = File::create(&tmp)?;
         f.write_all(body)?;
-        f.sync_all()?;
         drop(f);
         fs::rename(&tmp, mark)
     }
@@ -3338,10 +3948,11 @@ mod linux {
                     .mode(0o600)
                     .open(&target)?;
                 io::copy(&mut entry, &mut out)?;
-                drop(out);
-                // Order: chown -> chmod -> xattrs -> utimensat (chown clears setuid/caps).
+                out.flush()?;
+                // Order: chown -> fchmod (via open FD) -> close -> xattrs -> utimensat.
                 lchown_best_effort(&target, uid, gid);
-                fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+                out.set_permissions(fs::Permissions::from_mode(mode))?;
+                drop(out);
                 apply_xattrs_nofollow(&target, &xattrs);
                 set_mtime_nofollow(&target, mtime);
             }
@@ -3470,91 +4081,7 @@ mod linux {
         want_dir: bool,
         stubs: &mut Vec<(String, bool)>,
     ) -> io::Result<PathBuf> {
-        let mut todo: VecDeque<OsString> = Path::new(target)
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(n) => Some(n.to_owned()),
-                Component::ParentDir => Some(OsString::from("..")),
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
-            })
-            .collect();
-        if todo.is_empty() {
-            return Ok(merged.to_path_buf());
-        }
-
-        let mut stack: Vec<OsString> = Vec::new();
-        let mut hops = 0u32;
-
-        while let Some(part) = todo.pop_front() {
-            if part == ".." {
-                stack.pop();
-                continue;
-            }
-            let is_last = todo.is_empty();
-            let mut cur = merged.to_path_buf();
-            for s in &stack {
-                cur.push(s);
-            }
-            cur.push(&part);
-
-            match cur.symlink_metadata() {
-                Ok(m) if m.file_type().is_symlink() => {
-                    hops += 1;
-                    if hops > 40 {
-                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                    }
-                    let link_target = fs::read_link(&cur)?;
-                    if link_target.is_absolute() {
-                        stack.clear();
-                    }
-                    let extra: Vec<OsString> = link_target
-                        .components()
-                        .filter_map(|c| match c {
-                            Component::Normal(n) => Some(n.to_owned()),
-                            Component::ParentDir => Some(OsString::from("..")),
-                            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
-                        })
-                        .collect();
-                    for comp in extra.into_iter().rev() {
-                        todo.push_front(comp);
-                    }
-                }
-                Ok(m) => {
-                    if !is_last && !m.is_dir() {
-                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-                    }
-                    stack.push(part);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let rel_str = stack
-                        .iter()
-                        .chain(std::iter::once(&part))
-                        .map(|s| s.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    if !is_last || want_dir {
-                        fs::create_dir(&cur)?;
-                        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
-                        stubs.push((rel_str, true));
-                    } else {
-                        OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o644)
-                            .open(&cur)?;
-                        stubs.push((rel_str, false));
-                    }
-                    stack.push(part);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        let mut final_path = merged.to_path_buf();
-        for s in &stack {
-            final_path.push(s);
-        }
-        Ok(final_path)
+        ensure_confined_mountpoint_inner(merged, target, want_dir, stubs)
     }
 
     fn resolve_confined_existing(root: &Path, selector: &str) -> io::Result<Option<PathBuf>> {
@@ -3664,8 +4191,7 @@ mod linux {
                 fs::create_dir_all(&empty)?;
                 lowers.push(empty.to_string_lossy().into_owned());
             }
-            let ro_rest = if in_userns { ",userxattr" } else { "" };
-            if mount_overlay_paged(target, &lowers, ro_rest, libc::MS_RDONLY).is_ok() {
+            if mount_overlay_ro_paged(target, &lowers, in_userns).is_ok() {
                 return Ok(());
             }
         }
@@ -4342,8 +4868,7 @@ mod linux {
         }
         hw.write_all(&layertar::END)?;
         hw.flush()?;
-        let inner = hw.w.into_inner().map_err(|e| e.into_error())?;
-        inner.sync_all()?;
+        drop(hw.w.into_inner().map_err(|e| e.into_error())?);
         Ok(Digest::from_hash(&hw.h.finalize()))
     }
 
@@ -4515,29 +5040,6 @@ mod linux {
         force_remove_all(out_dir);
     }
 
-    /// Best-effort pre-unpack of an imported tar layer on host root so `FROM`
-    /// multi-layer base images unpack concurrently while siblings stream down.
-    pub fn pre_unpack_if_root(store_root: &Path, diff_id: &Digest, tar_path: &Path) {
-        // SAFETY: `geteuid` has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
-        if !tar_path.metadata().is_ok_and(|m| m.len() >= 1024) {
-            return;
-        }
-        let unpacked_root = store_root.join("unpacked");
-        if fs::create_dir_all(&unpacked_root).is_err() {
-            return;
-        }
-        let spec = LayerSpec {
-            diff_id: diff_id.to_string(),
-            tar_path: tar_path.to_path_buf(),
-            unpacked_dir: None,
-            has_wh: false,
-        };
-        let _ = unpack_layer_cached(&unpacked_root, &spec, false);
-    }
-
     /// Adopts `upper_dir` into `unpacked_root/<entry_name>` in O(1) `rename`
     /// for `Ephemeral` or `Pipelined` execution without creating `.done` yet.
     pub fn adopt_staged_dir(
@@ -4545,7 +5047,7 @@ mod linux {
         entry_name: &str,
         upper_dir: &Path,
     ) -> io::Result<(PathBuf, bool)> {
-        fs::create_dir_all(unpacked_root)?;
+        create_private_dir(unpacked_root)?;
         let dst = unpacked_root.join(entry_name);
         if dst.exists() {
             force_remove_all(&dst);
@@ -4560,7 +5062,7 @@ mod linux {
     /// Promotes a completed `Pipelined` unpacked directory into `<unpacked_root>/<hex>`
     /// atomically once its background tar worker has verified `diff_id`.
     pub fn finalize_pipelined_dir(unpacked_root: &Path, diff_id: &Digest, staged_dir: &Path) {
-        if fs::create_dir_all(unpacked_root).is_err() || !staged_dir.exists() {
+        if create_private_dir(unpacked_root).is_err() || !staged_dir.exists() {
             force_remove_all(staged_dir);
             return;
         }
@@ -4574,7 +5076,7 @@ mod linux {
         diff_id: &Digest,
         upper_dir: &Path,
     ) {
-        if fs::create_dir_all(unpacked_root).is_err() {
+        if create_private_dir(unpacked_root).is_err() {
             force_remove_all(upper_dir);
             return;
         }
@@ -4598,14 +5100,13 @@ mod linux {
     /// Adopts `upper_dir` into `<store_root>/unpacked/<hex>` for direct reuse by
     /// subsequent `RUN` steps.
     pub fn adopt_upper_into_unpacked(store_root: &Path, diff_id: &Digest, upper_dir: &Path) {
-        // SAFETY: `geteuid` has no preconditions.
-        let root = if unsafe { libc::geteuid() } == 0 {
+        let root = if is_initial_userns_root() {
             store_root.join("unpacked")
         } else {
             force_remove_all(upper_dir);
             return;
         };
-        let _ = fs::create_dir_all(&root);
+        let _ = create_private_dir(&root);
         let _ = adopt_upper_dir(&root, diff_id, upper_dir);
     }
 
@@ -4635,7 +5136,7 @@ mod linux {
         write_done_atomic(&done_mark, diff_id.as_str().as_bytes())
     }
 
-    fn dir_contains_wh_marker(dir: &Path) -> bool {
+    pub(super) fn dir_contains_wh_marker(dir: &Path) -> bool {
         let Ok(rd) = fs::read_dir(dir) else {
             return false;
         };
@@ -4692,39 +5193,82 @@ mod linux {
                 "direct overlay view requires root".into(),
             ));
         }
+        let init_root = is_initial_userns_root();
+        let unpacked_root = if init_root {
+            store.root_path().join("unpacked")
+        } else {
+            store.root_path().join("unpacked-userns")
+        };
+        create_private_dir(&unpacked_root)?;
+
         let specs = resolve_layers_in_store(store, layers)?;
-        let unpacked_root = store.root_path().join("unpacked");
-        fs::create_dir_all(&unpacked_root)?;
-        let mut lowers_top_first = Vec::with_capacity(specs.len() + 1);
-        let mut seen = BTreeSet::new();
         let mut unpacked_dirs = Vec::with_capacity(specs.len());
+        let mut any_wh = false;
         for s in &specs {
+            let hex = s.diff_id.strip_prefix("sha256:").unwrap_or(&s.diff_id);
+            let wh_marker_file = unpacked_root.join(format!("{hex}.wh")).is_file();
             if let Some(dir) = &s.unpacked_dir
                 && dir.is_dir()
             {
+                if s.has_wh || wh_marker_file || dir_contains_wh_marker(dir) {
+                    any_wh = true;
+                }
                 unpacked_dirs.push((s.diff_id.clone(), dir.clone()));
             } else {
-                let (dir, _) = unpack_layer_cached(&unpacked_root, s, false)?;
+                let (dir, uwh) = unpack_layer_cached(&unpacked_root, s, !init_root)?;
+                if s.has_wh || wh_marker_file || uwh {
+                    any_wh = true;
+                }
                 unpacked_dirs.push((s.diff_id.clone(), dir));
-            }
-        }
-        for (d, dir) in unpacked_dirs.iter().rev() {
-            if seen.insert(d.as_str()) {
-                lowers_top_first.push(dir.to_string_lossy().into_owned());
             }
         }
 
         let holder = crate::private::dir(work, "kiri-forge-ovl-view")?;
         let merged = holder.join("merged");
         fs::create_dir_all(&merged)?;
-        if lowers_top_first.len() == 1 {
-            let empty = holder.join("empty");
+        let empty = holder.join("empty");
+        let mut ro_stage_holder: Option<PathBuf> = None;
+
+        let mut lowers_top_first = Vec::with_capacity(unpacked_dirs.len() + 1);
+        if any_wh {
+            let store_tmp = store.root_path().join("tmp");
+            create_private_dir(&store_tmp)?;
+            let roview_dir = crate::private::dir(&store_tmp, "roview")?;
+            let collapsed = roview_dir.join("root");
+            fs::create_dir_all(&collapsed)?;
+            let _ = fs::set_permissions(&collapsed, fs::Permissions::from_mode(0o755));
+            for (_, dir) in &unpacked_dirs {
+                if let Err(e) = apply_unpacked_tree_hardlink(dir, &collapsed) {
+                    force_remove_all(&roview_dir);
+                    force_remove_all(&holder);
+                    return Err(Error::Io(e));
+                }
+            }
             fs::create_dir_all(&empty)?;
+            lowers_top_first.push(collapsed.to_string_lossy().into_owned());
             lowers_top_first.push(empty.to_string_lossy().into_owned());
+            ro_stage_holder = Some(roview_dir);
+        } else {
+            let mut seen = BTreeSet::new();
+            for (d, dir) in unpacked_dirs.iter().rev() {
+                if seen.insert(d.as_str()) {
+                    lowers_top_first.push(dir.to_string_lossy().into_owned());
+                }
+            }
+            if lowers_top_first.len() == 1 {
+                fs::create_dir_all(&empty)?;
+                lowers_top_first.push(empty.to_string_lossy().into_owned());
+            }
         }
-        if let Err(e) = mount_overlay_paged(&merged, &lowers_top_first, "", libc::MS_RDONLY) {
+
+        if let Err(e) = mount_overlay_ro_paged(&merged, &lowers_top_first, !init_root) {
             force_remove_all(&holder);
-            return Err(Error::Io(e));
+            if let Some(st) = ro_stage_holder {
+                force_remove_all(&st);
+            }
+            return Err(Error::Unsupported(format!(
+                "direct overlay view unavailable: {e}"
+            )));
         }
         let merged_cleanup = merged.clone();
         Ok(RootView::new(
@@ -4732,6 +5276,9 @@ mod linux {
             Box::new(move || {
                 let _ = umount_detach(&merged_cleanup);
                 force_remove_all(&holder);
+                if let Some(st) = ro_stage_holder {
+                    force_remove_all(&st);
+                }
             }),
         ))
     }
@@ -4859,9 +5406,14 @@ mod linux {
         }
     }
 
-    fn remount_readonly_bind(target: &CStr, extra_flags: libc::c_ulong) -> io::Result<()> {
-        // Preserve existing `ST_NOSUID | ST_NODEV | ST_NOEXEC` mount flags so
-        // unprivileged user namespaces never reject `MS_REMOUNT` with `EPERM`.
+    fn remount_bind_one(
+        target: &CStr,
+        read_only: bool,
+        extra_flags: libc::c_ulong,
+    ) -> io::Result<()> {
+        // Preserve existing `ST_NOSUID | ST_NODEV | ST_NOEXEC` (and `ST_RDONLY` when
+        // already read-only) so unprivileged user namespaces never reject `MS_REMOUNT`
+        // with `EPERM`, while keeping writable non-read-only binds (`ssh`) writable.
         let mut keep: libc::c_ulong = 0;
         // SAFETY: valid zeroed `statvfs` and CString path.
         unsafe {
@@ -4876,9 +5428,13 @@ mod linux {
                 if st.f_flag & libc::ST_NOEXEC != 0 {
                     keep |= libc::MS_NOEXEC;
                 }
+                if read_only || (st.f_flag & libc::ST_RDONLY != 0) {
+                    keep |= libc::MS_RDONLY;
+                }
             }
         }
-        let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | keep | extra_flags;
+        let ro_bit = if read_only { libc::MS_RDONLY } else { 0 };
+        let flags = libc::MS_BIND | libc::MS_REMOUNT | ro_bit | keep | extra_flags;
         // SAFETY: valid `target` CString.
         let r = unsafe {
             libc::mount(
@@ -4894,6 +5450,21 @@ mod linux {
         } else {
             Ok(())
         }
+    }
+
+    fn remount_bind_recursive(
+        root_path: &Path,
+        read_only: bool,
+        extra_flags: libc::c_ulong,
+    ) -> io::Result<()> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let root_canon = root_path.canonicalize().ok();
+        let targets = parse_mountinfo_targets(&mountinfo, root_path, root_canon.as_deref());
+        for mp in targets {
+            let c = cstr_path(&mp)?;
+            remount_bind_one(&c, read_only, extra_flags)?;
+        }
+        Ok(())
     }
 
     fn umount_detach(target: &Path) -> io::Result<()> {
@@ -5201,7 +5772,271 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{
     SandboxStepEnv, StagedUpper, adopt_staged_dir, adopt_upper_into_unpacked,
-    adopt_upper_into_unpacked_root, finalize_pipelined_dir, force_remove_all, mount_readonly_view,
-    pre_unpack_if_root, run_step, serve, take_prebuilt_step_tar, take_staged_upper,
-    write_overlay_upper_tar,
+    adopt_upper_into_unpacked_root, finalize_pipelined_dir, force_remove_all,
+    is_initial_userns_root, mount_readonly_view, run_step, serve, take_prebuilt_step_tar,
+    take_staged_upper, write_overlay_upper_tar,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::portable::*;
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    struct ScratchDir(PathBuf);
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "kf-sb-test-{name}-{}-{}",
+                std::process::id(),
+                crate::private::random_hex(4)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn initial_userns_root_and_staged_upper_gating() {
+        let full_caps = "Name:\tsh\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n";
+        let no_caps = "CapEff:\t0000000000000000\n";
+        let full_uid_map = "         0          0 4294967295\n";
+        let outer_userns_map = "         0       1000          1\n";
+
+        // Initial userns real root -> true (C1+H9)
+        assert!(parse_initial_userns_root(0, full_uid_map, full_caps));
+        // UID 0 inside outer rootless Docker/Podman userns -> false (H9)
+        assert!(!parse_initial_userns_root(0, outer_userns_map, full_caps));
+        // UID 0 without CAP_SYS_ADMIN / CAP_MKNOD -> false (H9)
+        assert!(!parse_initial_userns_root(0, full_uid_map, no_caps));
+        // Unprivileged user -> false
+        assert!(!parse_initial_userns_root(1000, full_uid_map, full_caps));
+
+        // `.staged_upper.json` ONLY allowed when overlay + !in_userns + initial userns root (C1+H1)
+        assert!(should_stage_upper_outside_userns(true, false, true));
+        assert!(!should_stage_upper_outside_userns(true, false, false));
+        assert!(!should_stage_upper_outside_userns(true, true, true));
+        assert!(!should_stage_upper_outside_userns(true, true, false));
+        assert!(!should_stage_upper_outside_userns(false, false, true));
+    }
+
+    #[test]
+    fn parse_mountinfo_targets_finds_submounts_and_unescapes() {
+        let mountinfo = "\
+22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+25 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+26 25 0:23 / /sys/kernel/security rw,nosuid,nodev,noexec - securityfs securityfs rw
+27 25 0:24 / /sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw
+28 22 0:25 / /sysroot rw,relatime - ext4 /dev/sdb1 rw
+29 22 0:26 / /tmp/my\\040bind rw,relatime - tmpfs tmpfs rw
+30 29 0:27 / /tmp/my\\040bind/nested\\011sub rw,relatime - tmpfs tmpfs rw
+";
+        let sys_targets = parse_mountinfo_targets(mountinfo, std::path::Path::new("/sys"), None);
+        assert_eq!(
+            sys_targets,
+            vec![
+                PathBuf::from("/sys/kernel/security"),
+                PathBuf::from("/sys/fs/cgroup"),
+                PathBuf::from("/sys"),
+            ]
+        );
+        let bind_targets =
+            parse_mountinfo_targets(mountinfo, std::path::Path::new("/tmp/my bind"), None);
+        assert_eq!(
+            bind_targets,
+            vec![
+                PathBuf::from("/tmp/my bind/nested\tsub"),
+                PathBuf::from("/tmp/my bind"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ensure_confined_mountpoint_rejects_root_symlink_and_type_mismatch() {
+        let dir = ScratchDir::new("h8");
+        let root = &dir.0;
+        let mut stubs = Vec::new();
+
+        // Container root itself (or traversal back to `/`) must be refused (H8).
+        for p in ["/", "/.", "/../.."] {
+            assert!(
+                ensure_confined_mountpoint_inner(root, p, true, &mut stubs).is_err(),
+                "expected {p:?} to be rejected"
+            );
+        }
+
+        // Symlink resolving back to container root (`/escape -> /`) must be refused (H8).
+        symlink("/", root.join("escape")).unwrap();
+        let err = ensure_confined_mountpoint_inner(root, "/escape", true, &mut stubs).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // File target with want_dir=true -> ENOTDIR (H8).
+        fs::create_dir_all(root.join("etc")).unwrap();
+        File::create(root.join("etc/passwd")).unwrap();
+        let err =
+            ensure_confined_mountpoint_inner(root, "/etc/passwd", true, &mut stubs).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+
+        // Directory target (and symlink to directory) with want_dir=false -> EISDIR (H8).
+        fs::create_dir_all(root.join("etc/dir")).unwrap();
+        let err =
+            ensure_confined_mountpoint_inner(root, "/etc/dir", false, &mut stubs).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+        symlink("/etc/dir", root.join("etc/linkdir")).unwrap();
+        let err = ensure_confined_mountpoint_inner(root, "/etc/linkdir", false, &mut stubs)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+
+        // Valid missing nested file target succeeds and records stubs.
+        let ok_file =
+            ensure_confined_mountpoint_inner(root, "/run/secrets/api_key", false, &mut stubs)
+                .unwrap();
+        assert!(ok_file.is_file());
+    }
+
+    #[test]
+    fn resolve_user_from_files_handles_trailing_colon() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1001:2002:Alice:/home/alice:/bin/sh\n";
+        let group = "root:x:0:\nusers:x:2002:\nwheel:x:3003:alice\ndev:x:4004:bob,alice\n";
+
+        assert_eq!(
+            resolve_user_from_files("", passwd, group).unwrap(),
+            (0, 0, vec![0])
+        );
+        assert_eq!(
+            resolve_user_from_files("1001:", passwd, group).unwrap(),
+            (1001, 2002, vec![2002, 3003, 4004])
+        );
+        assert_eq!(
+            resolve_user_from_files("alice:", passwd, group).unwrap(),
+            (1001, 2002, vec![2002, 3003, 4004])
+        );
+        assert_eq!(
+            resolve_user_from_files("alice:wheel", passwd, group).unwrap(),
+            (1001, 3003, vec![3003])
+        );
+        assert_eq!(
+            resolve_user_from_files("5555:", passwd, group).unwrap(),
+            (5555, 0, vec![0])
+        );
+    }
+
+    #[test]
+    fn resolv_conf_strips_comments_before_stub_detection() {
+        let commented = "# nameserver 127.0.0.53\nnameserver 9.9.9.9\nsearch example.com\n";
+        let real = "nameserver 8.8.8.8\nsearch corp.internal\n";
+        assert_eq!(resolv_conf_nameservers(commented), vec!["9.9.9.9"]);
+        let out_none_nonstub =
+            resolv_conf_for_network(commented, Some(real), crate::ports::Network::None);
+        assert!(out_none_nonstub.contains("nameserver 9.9.9.9"), "{out_none_nonstub}");
+        assert!(!out_none_nonstub.contains("8.8.8.8"), "{out_none_nonstub}");
+
+        let stub = "nameserver 127.0.0.53 # systemd-resolved stub\nsearch corp.internal\n";
+        assert_eq!(resolv_conf_nameservers(stub), vec!["127.0.0.53"]);
+        let out_stub = resolv_conf_for_network(stub, Some(real), crate::ports::Network::None);
+        assert!(out_stub.contains("nameserver 8.8.8.8"), "{out_stub}");
+        assert!(out_stub.contains("search corp.internal"), "{out_stub}");
+
+        let out_default =
+            resolv_conf_for_network(stub, Some(real), crate::ports::Network::Default);
+        assert!(out_default.contains("127.0.0.53"), "{out_default}");
+
+        let fallback = resolv_conf_for_network("", None, crate::ports::Network::Default);
+        assert!(fallback.contains("1.1.1.1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_write_overlay_upper_tar_preserves_0000_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = ScratchDir::new("upper0000");
+        let upper = dir.0.join("upper");
+        fs::create_dir_all(&upper).unwrap();
+        let secret = upper.join("shadow-0000");
+        fs::write(&secret, b"secret-data\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let tar_out = dir.0.join("upper.tar");
+        let mut f = File::create(&tar_out).unwrap();
+        let res = super::linux::write_overlay_upper_tar(&upper, &mut f);
+        let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o600));
+        // If running as non-root outside userns, reading mode 0000 on host fails with PermissionDenied
+        // (proving why C1+H1 archives inside userns!); as root it must succeed and preserve 0000.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            res.unwrap();
+            let bytes = fs::read(&tar_out).unwrap();
+            let mut ar = tar::Archive::new(bytes.as_slice());
+            let mut entries = ar.entries().unwrap();
+            let entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.header().mode().unwrap() & 0o777, 0o000);
+        } else {
+            assert!(res.is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_roview_detects_wh_markers_and_applies_whiteout() {
+        use crate::ports::{Digest, LayerStore as _};
+        use crate::standalone::LocalStore;
+
+        let dir = ScratchDir::new("roview-wh");
+        let wh_tree = dir.0.join("wh-check");
+        fs::create_dir_all(wh_tree.join("sub")).unwrap();
+        assert!(!super::linux::dir_contains_wh_marker(&wh_tree));
+        fs::write(wh_tree.join("sub/.wh.secret"), b"").unwrap();
+        assert!(super::linux::dir_contains_wh_marker(&wh_tree));
+
+        // Build two OCI layers: layer0 creates `keep.txt` and `removed.txt`,
+        // layer1 whites out `removed.txt` via `.wh.removed.txt`.
+        let make_tar = |files: &[(&str, &[u8])]| {
+            let mut b = tar::Builder::new(Vec::new());
+            for (name, body) in files {
+                let mut h = tar::Header::new_ustar();
+                h.set_mode(0o644);
+                h.set_size(body.len() as u64);
+                h.set_mtime(1_700_000_000);
+                h.set_cksum();
+                b.append_data(&mut h, name, *body).unwrap();
+            }
+            b.into_inner().unwrap()
+        };
+
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+        let t0 = make_tar(&[("keep.txt", b"stay"), ("removed.txt", b"gone")]);
+        let d0 = Digest::of(&t0);
+        let l0 = store
+            .import_layer(&d0, &mut |out| {
+                out.write_all(&t0)?;
+                Ok(())
+            })
+            .unwrap();
+        let t1 = make_tar(&[(".wh.removed.txt", b"")]);
+        let d1 = Digest::of(&t1);
+        let l1 = store
+            .import_layer(&d1, &mut |out| {
+                out.write_all(&t1)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let view = store.root_view(&[l0, l1], &[], &dir.0).unwrap();
+        assert_eq!(fs::read(view.path().join("keep.txt")).unwrap(), b"stay");
+        assert!(
+            !view.path().join("removed.txt").exists(),
+            "whiteout must hide removed.txt"
+        );
+        assert!(
+            !view.path().join(".wh.removed.txt").exists(),
+            "whiteout marker .wh.removed.txt must NEVER be exposed in root_view"
+        );
+    }
+}

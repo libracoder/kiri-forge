@@ -60,8 +60,8 @@ pub const PARALLEL_LAYERS: usize = 4;
 
 /// Maximum decompressed size of a single image layer (64 GiB).
 const MAX_LAYER_UNPACK_BYTES: u64 = 64 << 30;
-/// Maximum manifest or image config JSON payload accepted from a registry (8 MiB).
-const MAX_METADATA_BYTES: u64 = 8 << 20;
+/// Maximum manifest or image config JSON payload accepted from a registry (16 MiB).
+pub(crate) const MAX_METADATA_BYTES: u64 = 16 << 20;
 /// Maximum response body size for standalone `fetch_url` unless caller caps earlier (32 GiB).
 const MAX_FETCH_BODY_BYTES: u64 = 32 << 30;
 /// Maximum redirect hops followed on HTTP/HTTPS requests.
@@ -999,10 +999,57 @@ enum AuthChallenge {
     },
 }
 
-/// Parses `WWW-Authenticate` header (`Bearer realm="...",service="...",scope="..."`
-/// or `Basic ...`, case-insensitive).
-fn parse_www_authenticate(header: &str) -> Option<AuthChallenge> {
-    let trimmed = header.trim();
+fn split_auth_challenges(header: &str) -> Vec<&str> {
+    let bytes = header.as_bytes();
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let after = header[i + 1..].trim_start();
+            let tok_end = after
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '='))
+                .unwrap_or(after.len());
+            let is_param = tok_end > 0 && after[tok_end..].trim_start().starts_with('=');
+            if !after.is_empty() && !is_param {
+                let piece = header[start..i].trim();
+                if !piece.is_empty() {
+                    slices.push(piece);
+                }
+                start = header.len() - after.len();
+            }
+        }
+        i += 1;
+    }
+    let tail = header[start..].trim();
+    if !tail.is_empty() {
+        slices.push(tail);
+    }
+    slices
+}
+
+fn parse_single_www_challenge(challenge: &str) -> Option<AuthChallenge> {
+    let trimmed = challenge.trim();
     if trimmed
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("basic"))
@@ -1071,6 +1118,34 @@ fn parse_www_authenticate(header: &str) -> Option<AuthChallenge> {
     })
 }
 
+/// Parses one or more `WWW-Authenticate` header values (multiple headers and/or
+/// multiple comma-separated RFC 7235 challenges per header), preferring `Bearer`
+/// over `Basic`.
+fn parse_www_authenticate_headers<'a>(
+    headers: impl IntoIterator<Item = &'a str>,
+) -> Option<AuthChallenge> {
+    let mut fallback_basic: Option<AuthChallenge> = None;
+    for raw in headers {
+        for slice in split_auth_challenges(raw) {
+            match parse_single_www_challenge(slice) {
+                Some(b @ AuthChallenge::Bearer { .. }) => return Some(b),
+                Some(AuthChallenge::Basic) if fallback_basic.is_none() => {
+                    fallback_basic = Some(AuthChallenge::Basic);
+                }
+                _ => {}
+            }
+        }
+    }
+    fallback_basic
+}
+
+/// Parses a single `WWW-Authenticate` header (`Bearer realm="...",service="...",scope="..."`
+/// or `Basic ...`, case-insensitive).
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_www_authenticate(header: &str) -> Option<AuthChallenge> {
+    parse_www_authenticate_headers([header])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TokenCacheKey {
     realm: String,
@@ -1079,20 +1154,31 @@ struct TokenCacheKey {
     who: String,
 }
 
+fn canonical_repo_scope(repository: &str, actions: &str) -> String {
+    let mut set = BTreeSet::new();
+    for a in actions.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert(a);
+    }
+    let joined: Vec<&str> = set.into_iter().collect();
+    format!("repository:{repository}:{}", joined.join(","))
+}
+
 /// Process-wide Bearer token cache keyed by `(realm, service, scope, credentials)`.
 static TOKEN_CACHE: LazyLock<Mutex<HashMap<TokenCacheKey, (String, Instant)>>> =
     LazyLock::new(Default::default);
 
-/// Remembered `(realm, service)` per registry `api_host`, avoiding extra unauthenticated round-trips.
-static REALM_CACHE: LazyLock<Mutex<HashMap<String, (String, String)>>> =
-    LazyLock::new(Default::default);
+type HostScopeKey = (String, bool);
+type RealmCacheMap = HashMap<HostScopeKey, (String, String)>;
+type SchemeCacheMap = HashMap<HostScopeKey, (&'static str, Instant)>;
 
-/// Remembered HTTP Basic auth `api_host`s, avoiding extra 401 round-trips on non-seekable `PUT`s.
-static BASIC_AUTH_HOSTS: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
+/// Remembered `(realm, service)` per `(registry api_host, is_insecure)`.
+static REALM_CACHE: LazyLock<Mutex<RealmCacheMap>> = LazyLock::new(Default::default);
 
-/// Remembered HTTP vs HTTPS scheme per insecure registry `api_host`.
-static SCHEME_CACHE: LazyLock<Mutex<HashMap<String, (&'static str, Instant)>>> =
-    LazyLock::new(Default::default);
+/// Remembered HTTP Basic auth `(api_host, is_insecure)` pairs.
+static BASIC_AUTH_HOSTS: LazyLock<Mutex<BTreeSet<HostScopeKey>>> = LazyLock::new(Default::default);
+
+/// Remembered HTTP vs HTTPS scheme per `(api_host, is_insecure)`.
+static SCHEME_CACHE: LazyLock<Mutex<SchemeCacheMap>> = LazyLock::new(Default::default);
 
 #[derive(Deserialize)]
 struct TokenReply {
@@ -1470,7 +1556,7 @@ fn map_decompress_io(e: io::Error) -> Error {
 /// 2. Compressed stream SHA-256 == `layer.digest`
 /// 3. Valid gzip/zstd framing with zero trailing garbage bytes
 /// 4. Uncompressed tar SHA-256 == `layer.diff_id`
-fn stream_verify_and_decompress_layer(
+pub(crate) fn stream_verify_and_decompress_layer(
     mut raw_reader: impl Read,
     layer: &LayerBlob,
     out: &mut dyn Write,
@@ -1643,14 +1729,13 @@ pub(crate) fn select_platform_manifest<'a>(
 
 fn write_atomic_file(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::standalone::create_private_dir(parent)?;
     }
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", crate::private::random_hex(6)));
     let tmp = path.with_file_name(tmp_name);
     let mut f = File::create(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
     drop(f);
     fs::rename(&tmp, path)
 }
@@ -1722,7 +1807,7 @@ pub fn ensure_compressed_layer(
     layer_tar_path: &Path,
 ) -> Result<(Digest, u64, PathBuf), Error> {
     let comp_dir = store.root().join("compressed");
-    fs::create_dir_all(&comp_dir)?;
+    crate::standalone::create_private_dir(&comp_dir)?;
     let tgz_path = comp_dir.join(format!("{}.tgz", diff_id.hex()));
     let meta_path = comp_dir.join(format!("{}.json", diff_id.hex()));
 
@@ -1766,7 +1851,6 @@ pub fn ensure_compressed_layer(
             bytes: 0,
         };
         let mut gz = flate2::write::GzEncoder::new(hcw, flate2::Compression::default());
-        let mut src_hasher = Sha256::new();
         let mut uncompressed_size = 0u64;
         let mut buf = vec![0u8; 256 << 10];
         loop {
@@ -1776,14 +1860,8 @@ pub fn ensure_compressed_layer(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(Error::Io(e)),
             };
-            src_hasher.update(&buf[..n]);
             uncompressed_size += n as u64;
             gz.write_all(&buf[..n])?;
-        }
-        if &Digest::from_hash(&src_hasher.finalize()) != diff_id {
-            return Err(Error::Mismatch(format!(
-                "layer {diff_id} modified on disk while compressing"
-            )));
         }
         let mut hcw = gz.finish()?;
         hcw.flush()?;
@@ -1791,7 +1869,7 @@ pub fn ensure_compressed_layer(
             .inner
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?;
-        out_file.sync_all()?;
+        drop(out_file);
         let c_digest = Digest::from_hash(&hcw.hasher.finalize());
         Ok((c_digest, hcw.bytes, uncompressed_size))
     })();
@@ -1817,6 +1895,52 @@ pub fn ensure_compressed_layer(
 }
 
 // ---- 10. RegistryClient (Pull, Push, Auth, and Standalone HTTP/HTTPS fetch) ----
+
+#[derive(Clone, Copy)]
+enum BodyMethod {
+    Post,
+    Put,
+}
+
+#[derive(Clone, Copy)]
+enum RewindBody<'a> {
+    Empty,
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+enum StartUpload {
+    Created,
+    UploadUrl(String),
+}
+
+fn url_encode_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn form_urlencoded(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(&url_encode_component(k));
+        out.push('=');
+        out.push_str(&url_encode_component(v));
+    }
+    out.into_bytes()
+}
 
 /// Result of pushing an image manifest and its blobs to an OCI/Docker v2 registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1892,6 +2016,11 @@ impl RegistryClient {
         loaded
     }
 
+    fn host_cache_key(&self, api_host: &str) -> (String, bool) {
+        let canon = canonical_host(api_host).unwrap_or_else(|| api_host.to_ascii_lowercase());
+        (canon, self.config.is_insecure(api_host))
+    }
+
     fn agent_for_url(&self, url: &str, owner_host: Option<&str>) -> ureq::Agent {
         if is_https(url)
             && let Some(h) = url_host(url)
@@ -1917,11 +2046,11 @@ impl RegistryClient {
         if !self.config.is_insecure(api_host) {
             return format!("https://{api_host}");
         }
-        let key = canonical_host(api_host).unwrap_or_else(|| api_host.to_ascii_lowercase());
+        let cache_key = self.host_cache_key(api_host);
         if let Some((scheme, until)) = SCHEME_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&cache_key)
             .copied()
             && Instant::now() < until
         {
@@ -1941,7 +2070,7 @@ impl RegistryClient {
             Some(status)
         };
 
-        let scheme = if is_loopback_host(&key) {
+        let scheme = if is_loopback_host(&cache_key.0) {
             match probe(
                 &format!("http://{api_host}/v2/"),
                 &self.verified_agent,
@@ -1985,7 +2114,7 @@ impl RegistryClient {
         SCHEME_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (scheme, Instant::now() + Duration::from_secs(300)));
+            .insert(cache_key, (scheme, Instant::now() + Duration::from_secs(300)));
         format!("{scheme}://{api_host}")
     }
 
@@ -2009,7 +2138,7 @@ impl RegistryClient {
                 "{current_url} redirected to unsupported scheme {next}"
             ))));
         }
-        if is_https(current_url) && is_http(&next) {
+        if (is_https(initial_url) || is_https(current_url)) && is_http(&next) {
             let next_ok = url_host(&next).is_some_and(|h| {
                 self.config.is_insecure(owner_host)
                     && (self.config.is_insecure(&h)
@@ -2023,6 +2152,75 @@ impl RegistryClient {
         }
         let same_origin = origin_of(&next).is_some() && origin_of(&next) == origin_of(initial_url);
         Ok((next, keep_auth && same_origin))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_body_following(
+        &self,
+        method: BodyMethod,
+        url: &str,
+        owner_host: &str,
+        auth: Option<&str>,
+        send_auth_initial: bool,
+        content_type: Option<&str>,
+        content_length: Option<u64>,
+        body: RewindBody<'_>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let initial = url.to_owned();
+        let mut current = url.to_owned();
+        let mut keep_auth = send_auth_initial;
+
+        let dispatch = |target_url: &str, send_auth: bool| {
+            let agent = self.agent_for_url(target_url, Some(owner_host));
+            let mut req = match method {
+                BodyMethod::Post => agent.post(target_url),
+                BodyMethod::Put => agent.put(target_url),
+            };
+            if let Some(ct) = content_type {
+                req = req.header("Content-Type", ct);
+            }
+            if let Some(len) = content_length {
+                req = req.header("Content-Length", &len.to_string());
+            }
+            if let Some(a) = auth.filter(|_| send_auth) {
+                req = req.header("Authorization", a);
+            }
+            match body {
+                RewindBody::Empty => req.send_empty(),
+                RewindBody::Bytes(b) => req.send(b),
+                RewindBody::File(path) => {
+                    let mut f = File::open(path).map_err(ureq::Error::Io)?;
+                    req.send(ureq::SendBody::from_reader(&mut f))
+                }
+            }
+        };
+
+        for hop in 0..=MAX_REDIRECTS {
+            let mut resp = match dispatch(&current, keep_auth) {
+                Err(e) if hop == 0 && is_stale_connection(&e) => dispatch(&current, keep_auth)?,
+                r => r?,
+            };
+            let status = resp.status().as_u16();
+            let loc = matches!(status, 307 | 308)
+                .then(|| {
+                    resp.headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten();
+            let Some(location) = loc else {
+                resp.extensions_mut().insert(FinalUrl(current));
+                return Ok(resp);
+            };
+            drain_body(resp);
+            if hop == MAX_REDIRECTS {
+                return Err(ureq::Error::TooManyRedirects);
+            }
+            (current, keep_auth) =
+                self.hop_redirect(owner_host, &initial, &current, &location, keep_auth)?;
+        }
+        Err(ureq::Error::TooManyRedirects)
     }
 
     fn send_following(
@@ -2126,7 +2324,7 @@ impl RegistryClient {
         api_host: &str,
         creds: Option<&Credentials>,
         plain_http_challenge: bool,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, Option<Instant>), Error> {
         if !self.realm_allowed(realm, api_host, plain_http_challenge) {
             return Err(Error::Refused(format!(
                 "refusing insecure token realm {realm} for registry {api_host}"
@@ -2146,7 +2344,7 @@ impl RegistryClient {
             .cloned()
             && Instant::now() < until
         {
-            return Ok(tok);
+            return Ok((tok, Some(until)));
         }
 
         let mut resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
@@ -2161,10 +2359,18 @@ impl RegistryClient {
             if !scope.is_empty() {
                 form.push(("scope", scope));
             }
-            self.agent_for_url(realm, Some(api_host))
-                .post(realm)
-                .send_form(form)
-                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+            let body_bytes = form_urlencoded(&form);
+            self.send_body_following(
+                BodyMethod::Post,
+                realm,
+                api_host,
+                None,
+                false,
+                Some("application/x-www-form-urlencoded"),
+                Some(body_bytes.len() as u64),
+                RewindBody::Bytes(&body_bytes),
+            )
+            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
         } else {
             let mut query: Vec<(&str, &str)> = Vec::new();
             if !service.is_empty() {
@@ -2210,20 +2416,21 @@ impl RegistryClient {
             .ok_or_else(|| Error::Io(io::Error::other("token server returned empty token")))?;
         let header = format!("Bearer {token}");
         let ttl = effective_token_ttl(parsed.expires_in);
-        if let Some(until) = Instant::now().checked_add(ttl) {
+        let until_opt = Instant::now().checked_add(ttl);
+        if let Some(until) = until_opt {
             let mut cache = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, (_, exp)| Instant::now() < *exp);
             cache.insert(key, (header.clone(), until));
         }
-        Ok(header)
+        Ok((header, until_opt))
     }
 
     fn desired_scope(rref: &RegistryRef, actions: &str, challenge_scope: Option<&str>) -> String {
-        let default_scope = format!("repository:{}:{actions}", rref.repository);
+        let default_scope = canonical_repo_scope(&rref.repository, actions);
         let Some(cs) = challenge_scope.filter(|s| !s.is_empty()) else {
             return default_scope;
         };
-        if actions == "pull,push" && !cs.contains("push") {
+        if actions.contains("push") && !cs.contains("push") {
             return default_scope;
         }
         cs.to_owned()
@@ -2240,19 +2447,20 @@ impl RegistryClient {
         {
             return Some(format!("Bearer {}", c.registry_token));
         }
+        let host_key = self.host_cache_key(rref.api_host());
         if BASIC_AUTH_HOSTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(rref.api_host())
+            .contains(&host_key)
         {
             return creds.and_then(Credentials::basic_header);
         }
         let (realm, service) = REALM_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(rref.api_host())
+            .get(&host_key)
             .cloned()?;
-        let scope = format!("repository:{}:{actions}", rref.repository);
+        let scope = canonical_repo_scope(&rref.repository, actions);
         let who = creds.map_or_else(|| "-".to_owned(), Credentials::fingerprint);
         let key = TokenCacheKey {
             realm,
@@ -2281,6 +2489,7 @@ impl RegistryClient {
         call: impl Fn(Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<ureq::http::Response<ureq::Body>, Error> {
         let creds = self.credentials_for(&rref.registry);
+        let host_key = self.host_cache_key(rref.api_host());
         let mut override_auth: Option<String> = None;
 
         for attempt in 0..2 {
@@ -2296,15 +2505,17 @@ impl RegistryClient {
 
             if resp.status().as_u16() == 401 && attempt == 0 && from_registry {
                 let plain_http = final_u.as_deref().is_some_and(is_http) || is_http(base_url);
-                let www_auth = resp
+                let challenges: Vec<String> = resp
                     .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned();
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                    .collect();
                 drain_body(resp);
 
-                let Some(challenge) = parse_www_authenticate(&www_auth) else {
+                let Some(challenge) =
+                    parse_www_authenticate_headers(challenges.iter().map(String::as_str))
+                else {
                     return Err(Error::Refused(format!(
                         "unauthorized for {rref} (missing or unsupported WWW-Authenticate challenge)"
                     )));
@@ -2322,7 +2533,7 @@ impl RegistryClient {
                         BASIC_AUTH_HOSTS
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(rref.api_host().to_owned());
+                            .insert(host_key.clone());
                         override_auth = Some(basic);
                     }
                     AuthChallenge::Bearer {
@@ -2330,21 +2541,23 @@ impl RegistryClient {
                         service,
                         scope,
                     } => {
+                        let requested_scope = canonical_repo_scope(&rref.repository, actions);
                         let eff_scope = Self::desired_scope(rref, actions, scope.as_deref());
-                        // Invalidate any stale token under this exact key before re-fetching.
                         let who = creds
                             .as_ref()
                             .map_or_else(|| "-".to_owned(), Credentials::fingerprint);
-                        TOKEN_CACHE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&TokenCacheKey {
-                                realm: realm.clone(),
-                                service: service.clone(),
-                                scope: eff_scope.clone(),
-                                who,
-                            });
-                        let header = self.exchange_bearer_token(
+                        {
+                            let mut tc = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                            for sc in [&eff_scope, &requested_scope] {
+                                tc.remove(&TokenCacheKey {
+                                    realm: realm.clone(),
+                                    service: service.clone(),
+                                    scope: sc.clone(),
+                                    who: who.clone(),
+                                });
+                            }
+                        }
+                        let (header, until_opt) = self.exchange_bearer_token(
                             &realm,
                             &service,
                             &eff_scope,
@@ -2352,10 +2565,26 @@ impl RegistryClient {
                             creds.as_ref(),
                             plain_http,
                         )?;
+                        if requested_scope != eff_scope
+                            && let Some(until) = until_opt
+                        {
+                            TOKEN_CACHE
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    TokenCacheKey {
+                                        realm: realm.clone(),
+                                        service: service.clone(),
+                                        scope: requested_scope,
+                                        who,
+                                    },
+                                    (header.clone(), until),
+                                );
+                        }
                         REALM_CACHE
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(rref.api_host().to_owned(), (realm, service));
+                            .insert(host_key.clone(), (realm, service));
                         override_auth = Some(header);
                     }
                 }
@@ -2467,6 +2696,12 @@ impl RegistryClient {
             && expected_size.is_none_or(|sz| sz == 0 || cached.len() as u64 == sz)
         {
             return Ok(cached);
+        }
+
+        if let Some(sz) = expected_size.filter(|&s| s > max_bytes) {
+            return Err(Error::Refused(format!(
+                "blob {digest} size {sz} exceeds {max_bytes} byte limit"
+            )));
         }
 
         let base = self.base_url(rref.api_host());
@@ -2759,6 +2994,7 @@ impl RegistryClient {
         if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
+        store.flush()?;
         Ok(())
     }
 
@@ -2875,37 +3111,102 @@ impl RegistryClient {
             ordered_layers,
             annotations: manifest_annotations,
         } = *plan;
-        let mut uploaded_blobs = 0usize;
-        let mut skipped_blobs = 0usize;
-
-        for diff_id in ordered_layers {
-            let (c_digest, c_size, tgz_path) = compressed_map
-                .get(diff_id)
-                .ok_or_else(|| Error::NotFound(format!("compressed layer for {diff_id}")))?;
-            if pushed_digests.insert(c_digest.clone()) {
-                if self.blob_exists(target, base, c_digest)? {
-                    skipped_blobs += 1;
-                } else {
-                    self.upload_blob_file(target, base, c_digest, *c_size, tgz_path)?;
-                    uploaded_blobs += 1;
-                }
-            }
-        }
-
         let config_digest = Digest::of(&rec.config);
         if &config_digest != image_id {
             return Err(Error::Mismatch(format!(
                 "recorded config digest {config_digest} differs from image id {image_id}"
             )));
         }
-        if pushed_digests.insert(config_digest.clone()) {
-            if self.blob_exists(target, base, &config_digest)? {
-                skipped_blobs += 1;
-            } else {
-                self.upload_blob_bytes(target, base, &config_digest, &rec.config)?;
-                uploaded_blobs += 1;
+
+        enum BlobPayload<'a> {
+            File(&'a Path),
+            Bytes(&'a [u8]),
+        }
+        struct BlobUploadTask<'a> {
+            digest: Digest,
+            size: u64,
+            payload: BlobPayload<'a>,
+        }
+
+        let mut tasks: Vec<BlobUploadTask<'_>> = Vec::new();
+        for diff_id in ordered_layers {
+            let (c_digest, c_size, tgz_path) = compressed_map
+                .get(diff_id)
+                .ok_or_else(|| Error::NotFound(format!("compressed layer for {diff_id}")))?;
+            if pushed_digests.insert(c_digest.clone()) {
+                tasks.push(BlobUploadTask {
+                    digest: c_digest.clone(),
+                    size: *c_size,
+                    payload: BlobPayload::File(tgz_path.as_path()),
+                });
             }
         }
+        if pushed_digests.insert(config_digest.clone()) {
+            tasks.push(BlobUploadTask {
+                digest: config_digest.clone(),
+                size: rec.config.len() as u64,
+                payload: BlobPayload::Bytes(&rec.config),
+            });
+        }
+
+        let uploaded_blobs = AtomicUsize::new(0);
+        let skipped_blobs = AtomicUsize::new(0);
+        if !tasks.is_empty() {
+            let next = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            let workers = PARALLEL_LAYERS.min(tasks.len());
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(task) = tasks.get(idx) else {
+                                return;
+                            };
+                            let res = (|| -> Result<(), Error> {
+                                if self.blob_exists(target, base, &task.digest)? {
+                                    skipped_blobs.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    match task.payload {
+                                        BlobPayload::File(p) => {
+                                            self.upload_blob_file(
+                                                target,
+                                                base,
+                                                &task.digest,
+                                                task.size,
+                                                p,
+                                            )?;
+                                        }
+                                        BlobPayload::Bytes(b) => {
+                                            self.upload_blob_bytes(target, base, &task.digest, b)?;
+                                        }
+                                    }
+                                    uploaded_blobs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = res {
+                                failed.store(true, Ordering::Relaxed);
+                                first_err
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_or_insert(e);
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e);
+            }
+        }
+        let uploaded_blobs = uploaded_blobs.load(Ordering::Relaxed);
+        let skipped_blobs = skipped_blobs.load(Ordering::Relaxed);
 
         let mut layer_descriptors = Vec::with_capacity(ordered_layers.len());
         for diff_id in ordered_layers {
@@ -2955,15 +3256,16 @@ impl RegistryClient {
     ) -> Result<(), Error> {
         let manifest_url = format!("{base}/v2/{}/manifests/{manifest_ref}", target.repository);
         let mut put_resp = self.authed_call(target, "pull,push", base, |auth| {
-            let mut req = self
-                .agent_for_url(&manifest_url, Some(target.api_host()))
-                .put(&manifest_url)
-                .header("Content-Type", media_type)
-                .header("Content-Length", &manifest_bytes.len().to_string());
-            if let Some(a) = auth {
-                req = req.header("Authorization", a);
-            }
-            req.send(manifest_bytes)
+            self.send_body_following(
+                BodyMethod::Put,
+                &manifest_url,
+                target.api_host(),
+                auth,
+                true,
+                Some(media_type),
+                Some(manifest_bytes.len() as u64),
+                RewindBody::Bytes(manifest_bytes),
+            )
         })?;
         let status = put_resp.status().as_u16();
         if !(200..300).contains(&status) {
@@ -3056,17 +3358,19 @@ impl RegistryClient {
         target: &RegistryRef,
         base: &str,
         digest: &Digest,
-    ) -> Result<String, Error> {
+    ) -> Result<StartUpload, Error> {
         let start_url = format!("{base}/v2/{}/blobs/uploads/", target.repository);
         let mut started = self.authed_call(target, "pull,push", base, |auth| {
-            let mut req = self
-                .agent_for_url(&start_url, Some(target.api_host()))
-                .post(&start_url)
-                .header("Content-Length", "0");
-            if let Some(a) = auth {
-                req = req.header("Authorization", a);
-            }
-            req.send_empty()
+            self.send_body_following(
+                BodyMethod::Post,
+                &start_url,
+                target.api_host(),
+                auth,
+                true,
+                None,
+                Some(0),
+                RewindBody::Empty,
+            )
         })?;
         let status = started.status().as_u16();
         if !(200..300).contains(&status) {
@@ -3080,6 +3384,10 @@ impl RegistryClient {
                 "POST {start_url} failed with HTTP {status}: {body}"
             ))));
         }
+        if status == 201 {
+            drain_body(started);
+            return Ok(StartUpload::Created);
+        }
         let loc = started
             .headers()
             .get("location")
@@ -3087,14 +3395,16 @@ impl RegistryClient {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        let final_u = response_final_url(&started);
+        let resolve_base = final_u.as_deref().unwrap_or(&start_url);
         drain_body(started);
         if loc.is_empty() {
             return Err(Error::Io(io::Error::other(format!(
                 "POST {start_url} returned {status} without Location header"
             ))));
         }
-        let resolved = resolve_location(&start_url, &loc);
-        if is_https(&start_url)
+        let resolved = resolve_location(resolve_base, &loc);
+        if is_https(resolve_base)
             && is_http(&resolved)
             && !url_host(&resolved).is_some_and(|h| self.config.is_insecure(&h))
         {
@@ -3103,7 +3413,7 @@ impl RegistryClient {
             )));
         }
         let sep = if resolved.contains('?') { '&' } else { '?' };
-        Ok(format!("{resolved}{sep}digest={digest}"))
+        Ok(StartUpload::UploadUrl(format!("{resolved}{sep}digest={digest}")))
     }
 
     fn upload_blob_file(
@@ -3114,19 +3424,22 @@ impl RegistryClient {
         size: u64,
         path: &Path,
     ) -> Result<(), Error> {
-        let put_url = self.start_blob_upload(target, base, digest)?;
+        let put_url = match self.start_blob_upload(target, base, digest)? {
+            StartUpload::Created => return Ok(()),
+            StartUpload::UploadUrl(u) => u,
+        };
         let send_auth = origin_of(&put_url).is_some() && origin_of(&put_url) == origin_of(base);
         let mut resp = self.authed_call(target, "pull,push", base, |auth| {
-            let mut f = File::open(path).map_err(ureq::Error::Io)?;
-            let mut req = self
-                .agent_for_url(&put_url, Some(target.api_host()))
-                .put(&put_url)
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", &size.to_string());
-            if let Some(a) = auth.filter(|_| send_auth) {
-                req = req.header("Authorization", a);
-            }
-            req.send(ureq::SendBody::from_reader(&mut f))
+            self.send_body_following(
+                BodyMethod::Put,
+                &put_url,
+                target.api_host(),
+                auth,
+                send_auth,
+                Some("application/octet-stream"),
+                Some(size),
+                RewindBody::File(path),
+            )
         })?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
@@ -3151,18 +3464,22 @@ impl RegistryClient {
         digest: &Digest,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let put_url = self.start_blob_upload(target, base, digest)?;
+        let put_url = match self.start_blob_upload(target, base, digest)? {
+            StartUpload::Created => return Ok(()),
+            StartUpload::UploadUrl(u) => u,
+        };
         let send_auth = origin_of(&put_url).is_some() && origin_of(&put_url) == origin_of(base);
         let mut resp = self.authed_call(target, "pull,push", base, |auth| {
-            let mut req = self
-                .agent_for_url(&put_url, Some(target.api_host()))
-                .put(&put_url)
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", &bytes.len().to_string());
-            if let Some(a) = auth.filter(|_| send_auth) {
-                req = req.header("Authorization", a);
-            }
-            req.send(bytes)
+            self.send_body_following(
+                BodyMethod::Put,
+                &put_url,
+                target.api_host(),
+                auth,
+                send_auth,
+                Some("application/octet-stream"),
+                Some(bytes.len() as u64),
+                RewindBody::Bytes(bytes),
+            )
         })?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
@@ -3189,10 +3506,13 @@ impl RegistryClient {
                 "URL fetch supports http:// and https:// only ({url})"
             )));
         }
+        let saw_https = is_https(url);
         let mut current = url.to_owned();
         for hop in 0..=MAX_REDIRECTS {
-            let agent = self.agent_for_url(&current, None);
-            let mut resp = agent
+            // Always validate TLS against trusted/extra roots for URL fetches (H2),
+            // never reusing registry insecure bypass flags.
+            let mut resp = self
+                .verified_agent
                 .get(&current)
                 .call()
                 .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
@@ -3210,6 +3530,11 @@ impl RegistryClient {
                 if !(is_https(&next) || is_http(&next)) {
                     return Err(Error::Refused(format!(
                         "redirect from {current} to unsupported URL scheme {next}"
+                    )));
+                }
+                if (saw_https || is_https(&current)) && is_http(&next) {
+                    return Err(Error::Refused(format!(
+                        "refusing HTTPS to HTTP downgrade redirect from {current} to {next}"
                     )));
                 }
                 if hop == MAX_REDIRECTS {
@@ -3428,6 +3753,16 @@ impl RegistryCacheBackend for RegistryClient {
             .map(|(bytes, _)| bytes))
     }
 
+    fn fetch_metadata_blob(
+        &self,
+        reference: &str,
+        digest: &Digest,
+        expected_size: Option<u64>,
+    ) -> Result<Vec<u8>, Error> {
+        let rref = RegistryRef::parse(reference)?;
+        self.fetch_verified_blob_bytes(&rref, digest, expected_size, MAX_METADATA_BYTES, None)
+    }
+
     fn fetch_blob(
         &self,
         reference: &str,
@@ -3470,6 +3805,25 @@ impl RegistryCacheBackend for RegistryClient {
         Ok(())
     }
 
+    fn fetch_layer_decompressed(
+        &self,
+        reference: &str,
+        digest: &Digest,
+        diff_id: &Digest,
+        media_type: &str,
+        expected_size: u64,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let layer = LayerBlob {
+            digest: digest.clone(),
+            media_type: media_type.to_owned(),
+            size: expected_size,
+            diff_id: diff_id.clone(),
+        };
+        self.download_layer_to(&rref, &layer, out)
+    }
+
     fn has_blob(&self, reference: &str, digest: &Digest) -> Result<bool, Error> {
         let rref = RegistryRef::parse(reference)?;
         let base = self.base_url(rref.api_host());
@@ -3486,37 +3840,40 @@ impl RegistryCacheBackend for RegistryClient {
     ) -> Result<(), Error> {
         let rref = RegistryRef::parse(reference)?;
         let base = self.base_url(rref.api_host());
-        let put_url = self.start_blob_upload(&rref, &base, digest)?;
-        let send_auth = origin_of(&put_url).is_some() && origin_of(&put_url) == origin_of(&base);
-        let creds = self.credentials_for(&rref.registry);
-        let auth = send_auth
-            .then(|| self.cached_auth_for(&rref, "pull,push", creds.as_ref()))
-            .flatten();
-        let mut req = self
-            .agent_for_url(&put_url, Some(rref.api_host()))
-            .put(&put_url)
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", &size.to_string());
-        if let Some(a) = &auth {
-            req = req.header("Authorization", a);
+        if size <= MAX_METADATA_BYTES {
+            let mut buf = Vec::new();
+            let mut limited = data.take(MAX_METADATA_BYTES.saturating_add(1));
+            limited.read_to_end(&mut buf)?;
+            if buf.len() as u64 != size {
+                return Err(Error::Mismatch(format!(
+                    "upload blob {digest} size mismatch: expected {size}, got {}",
+                    buf.len()
+                )));
+            }
+            return self.upload_blob_bytes(&rref, &base, digest, &buf);
         }
-        let mut resp = req
-            .send(ureq::SendBody::from_reader(data))
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(64 << 10)
-                .read_to_string()
-                .unwrap_or_default();
-            return Err(Error::Io(io::Error::other(format!(
-                "PUT {put_url} failed with HTTP {status}: {body}"
-            ))));
+        let (spool, mut f) = crate::private::file(&std::env::temp_dir(), "kf-reg-push")?;
+        let copied = io::copy(&mut data.take(size.saturating_add(1)), &mut f)?;
+        if copied != size {
+            return Err(Error::Mismatch(format!(
+                "upload blob {digest} size mismatch: expected {size}, copied {copied}"
+            )));
         }
-        drain_body(resp);
-        Ok(())
+        drop(f);
+        self.upload_blob_file(&rref, &base, digest, size, spool.path())
+    }
+
+    fn push_blob_file(
+        &self,
+        reference: &str,
+        digest: &Digest,
+        size: u64,
+        _media_type: &str,
+        path: &Path,
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let base = self.base_url(rref.api_host());
+        self.upload_blob_file(&rref, &base, digest, size, path)
     }
 
     fn push_manifest(
@@ -3559,8 +3916,9 @@ impl RegistrySource {
     pub fn new(client: RegistryClient, store: Option<Arc<LocalStore>>) -> Self {
         let cache_dir = store.as_ref().map(|s| s.root().join("registry-cache"));
         if let Some(dir) = &cache_dir {
-            let _ = fs::create_dir_all(dir.join("blobs"));
-            let _ = fs::create_dir_all(dir.join("origins"));
+            let _ = crate::standalone::create_private_dir(dir);
+            let _ = crate::standalone::create_private_dir(&dir.join("blobs"));
+            let _ = crate::standalone::create_private_dir(&dir.join("origins"));
         }
         RegistrySource {
             client,
@@ -3737,6 +4095,7 @@ impl ImageSource for RegistrySource {
                 if let Some(e) = bg_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
                     return Err(e);
                 }
+                store.flush()?;
                 return Ok(());
             }
         }
@@ -3839,6 +4198,174 @@ mod tests {
         assert_eq!(
             parse_www_authenticate("BASIC realm=\"Registry\"").unwrap(),
             AuthChallenge::Basic
+        );
+    }
+
+    #[test]
+    fn parses_multi_header_and_multi_challenge_preferring_bearer_and_scope_order() {
+        // Multi-challenge single header with comma inside quoted Basic realm (H4).
+        let multi_single = r#"Basic realm="Corp, Registry", Bearer realm="https://auth.io/token", service="reg.io", scope="repository:o/a:pull""#;
+        assert_eq!(
+            parse_www_authenticate(multi_single).unwrap(),
+            AuthChallenge::Bearer {
+                realm: "https://auth.io/token".into(),
+                service: "reg.io".into(),
+                scope: Some("repository:o/a:pull".into()),
+            }
+        );
+
+        // Multiple WWW-Authenticate headers: Bearer wins over Basic (H4).
+        let c = parse_www_authenticate_headers([
+            r#"Basic realm="Registry""#,
+            r#"Bearer realm="https://auth2.io/tok",service="reg2.io""#,
+        ])
+        .unwrap();
+        assert_eq!(
+            c,
+            AuthChallenge::Bearer {
+                realm: "https://auth2.io/tok".into(),
+                service: "reg2.io".into(),
+                scope: None,
+            }
+        );
+
+        // Canonical scope normalizes action ordering (C4).
+        assert_eq!(
+            canonical_repo_scope("org/app", "push,pull"),
+            canonical_repo_scope("org/app", "pull,push")
+        );
+        assert_eq!(
+            canonical_repo_scope("org/app", "push,pull"),
+            "repository:org/app:pull,push"
+        );
+
+        // Cache keys isolate insecure vs verified clients on the same host (L2).
+        let secure_client = RegistryClient::new(RegistryConfig::default());
+        let mut insecure_cfg = RegistryConfig::default();
+        insecure_cfg.add_insecure_host("example.io:5000");
+        let insecure_client = RegistryClient::new(insecure_cfg);
+        assert_ne!(
+            secure_client.host_cache_key("example.io:5000"),
+            insecure_client.host_cache_key("example.io:5000")
+        );
+    }
+
+    #[test]
+    fn fetch_url_uses_verified_tls_ignoring_insecure_flags_and_blocks_https_downgrade() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use rustls::{ServerConfig, ServerConnection, StreamOwned};
+        use std::net::TcpListener;
+
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBbzCCARagAwIBAgIUX7xDrrcp76QqVUoIebSTzMhlfXwwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKS2lyaVRlc3RDQTAgFw0yNjExMjkwMjUwMTFaGA8yMTI2MTEw
+NTAyNTAxMVowFTETMBEGA1UEAwwKS2lyaVRlc3RDQTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABHAuKoiimitun+dtY1EUpPWOZgxQTOvm5MuVTkqrwfesi3Z1xrIy
+TI/zTCXrHNDn7DZTnJCf8Vwm215ESHiWa8yjQjBAMA8GA1UdEwEB/wQFMAMBAf8w
+DgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQfupJbNx5X6EZrZSVSSYmq2uYMsDAK
+BggqhkjOPQQDAgNHADBEAiBINEasSv6RWC/a22EGP2ISjG3uUqUks/Qli/YYEgw9
+4QIgHUeJIGtZzuQt5y1a/20jTWVYuy+tt2BI2H4Hr4BKH6g=
+-----END CERTIFICATE-----";
+        const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASSgAwIBAgIUJdPiAVouRe2uOyiWR59hXflutoowCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKS2lyaVRlc3RDQTAgFw0yNjExMjkwMjUwMTFaGA8yMTI2MTEw
+NTAyNTAxMVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAE0entuhMa6+gxcU4XclGMSFZtMzOb+smOg2DjMBDfCqOAVukCwTdN
+JCiEeYO6VDF+AOtDRUErPcnxNqutGoaphaNRME8wGgYDVR0RBBMwEYIJbG9jYWxo
+b3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM
+MAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0kAMEYCIQCk/dvLx+nKth54dv+vSql5
+HmGuQGTcGqVU9hAfDY93yQIhAOEe7EJiNW0K8MxLPgVwH4x77zHlTm+hm9P3amdH
+XVaA
+-----END CERTIFICATE-----";
+        const TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg2GR3RJKDC3wgeCYA
+ciJJuMy9I9o2KrI62MCVwM8eL8yhRANCAATR6e26Exrr6DFxThdyUYxIVm0zM5v6
+yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
+-----END PRIVATE KEY-----";
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_cert = CertificateDer::from_pem_slice(TEST_CA_PEM.as_bytes()).unwrap();
+        let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).unwrap();
+        let srv_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert, ca_cert.clone()], key)
+                .unwrap(),
+        );
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in http_listener.incoming().flatten() {
+                let mut s = s;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil");
+            }
+        });
+
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for tcp in tls_listener.incoming().flatten() {
+                let cfg = Arc::clone(&srv_cfg);
+                std::thread::spawn(move || {
+                    let Ok(conn) = ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    let mut tls = StreamOwned::new(conn, tcp);
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = tls.read(&mut buf) else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /downgrade ") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{http_addr}/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+                    };
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                });
+            }
+        });
+
+        // 1. Even with allow_insecure=true, fetch_url MUST enforce verified TLS (H2).
+        let cfg_insecure = RegistryConfig {
+            allow_insecure: true,
+            ..RegistryConfig::default()
+        };
+        let insecure_client = RegistryClient::new(cfg_insecure);
+        assert!(
+            insecure_client
+                .fetch_url(&format!("https://{tls_addr}/ok"), &mut Vec::new())
+                .is_err(),
+            "fetch_url must reject untrusted cert even when allow_insecure=true"
+        );
+
+        // 2. With cert trusted in extra_roots, /ok succeeds over TLS,
+        //    while HTTPS -> HTTP downgrade redirect MUST fail with Error::Refused (H3).
+        let mut root_store_cfg = RegistryConfig {
+            allow_insecure: true,
+            ..RegistryConfig::default()
+        };
+        root_store_cfg.extra_roots.push(ca_cert);
+        let verified_client = RegistryClient::new(root_store_cfg);
+        let mut ok_body = Vec::new();
+        let reply = verified_client
+            .fetch_url(&format!("https://{tls_addr}/ok"), &mut ok_body)
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(ok_body, b"ok");
+
+        let downgrade_err = verified_client
+            .fetch_url(&format!("https://{tls_addr}/downgrade"), &mut Vec::new())
+            .unwrap_err();
+        assert!(
+            matches!(downgrade_err, Error::Refused(_)),
+            "expected Refused on HTTPS->HTTP downgrade, got {downgrade_err:?}"
         );
     }
 

@@ -496,6 +496,9 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
     let mut all_layer_diff_ids = layer_diff_ids.clone();
     for st in d.stages.values() {
         for l in &st.layers {
+            if d.ports.store.is_ephemeral_layer(l) {
+                continue;
+            }
             if let Ok(diff_id) = d.ports.store.diff_id(l)
                 && !all_layer_diff_ids.contains(&diff_id)
             {
@@ -1216,7 +1219,16 @@ impl<'a> Driver<'a, '_> {
         self.done(v, began);
         self.report(&b.name, !fetched, began);
         let n = layers.len();
-        Ok(StageResult { layers, created: vec![None; n], folder_times: Vec::new(), key: stage_key(&StageBase::Image { config_digest: image.config_digest.clone() }), from_vertex: (!fetched).then_some(v) })
+        Ok(StageResult {
+            layers,
+            created: vec![None; n],
+            folder_times: Vec::new(),
+            key: stage_key(&StageBase::Image {
+                config_digest: image.config_digest.clone(),
+                platform: convert::platform::format_all(platform),
+            }),
+            from_vertex: (!fetched).then_some(v),
+        })
     }
 
     /// The context as BuildKit's local source sends it, .dockerignore
@@ -2160,14 +2172,19 @@ impl<'a> Driver<'a, '_> {
         let Some(epoch) = epoch.filter(|_| self.opts.rewrite_timestamp) else { return Ok(built.clone()) };
         (self.on_event)(Event::Status { vertex, text: &format!("rewriting layers with source-date-epoch {epoch} ({})", convert::rfc3339(epoch)) });
         let mut out = built.clone();
+        let mut rewritten_diff_ids: HashMap<Digest, Digest> = HashMap::new();
         for (i, l) in built.layers.iter().enumerate() {
             if built.created[i].is_none() {
                 continue;
             }
             let store = self.ports.store;
+            let old_diff_id = store.diff_id(l)?;
             let mut hash = layer::RewriteTimes::new(HashSink(sha2::Sha256::default()), epoch);
             store.read_layer(l, &mut hash)?;
             let diff_id = Digest::from_hash(&sha2::Digest::finalize(hash.finish().map_err(Error::from)?.0));
+            if old_diff_id != diff_id {
+                rewritten_diff_ids.insert(old_diff_id, diff_id.clone());
+            }
             out.layers[i] = match store.find_layer(&diff_id)? {
                 Some(id) => id,
                 None => store.import_layer(&diff_id, &mut |w| {
@@ -2177,6 +2194,17 @@ impl<'a> Driver<'a, '_> {
                     Ok(())
                 })?,
             };
+        }
+        if !rewritten_diff_ids.is_empty() {
+            let mut traces = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+            for trace in traces.iter_mut() {
+                if trace.in_target_chain
+                    && let Some(old_layer) = &trace.entry.layer
+                    && let Some(new_layer) = rewritten_diff_ids.get(old_layer)
+                {
+                    trace.entry.layer = Some(new_layer.clone());
+                }
+            }
         }
         Ok(out)
     }

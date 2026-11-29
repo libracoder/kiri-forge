@@ -71,10 +71,10 @@ pub enum StageBase {
     /// `FROM scratch`. The platform is in the key because scratch's config
     /// carries it.
     Scratch { platform: String },
-    /// `FROM image`: the resolved config digest. The config names every
-    /// layer by diff_id, so equal configs are equal roots, whatever the
-    /// reference was called or which index it came through.
-    Image { config_digest: Digest },
+    /// `FROM image`: the resolved config digest and target platform. The config
+    /// names every layer by diff_id; including `platform` prevents multi-platform
+    /// builds from colliding on empty or shared base configs.
+    Image { config_digest: Digest, platform: String },
 }
 
 /// One step's own inputs, after expansion.
@@ -133,9 +133,10 @@ pub fn stage_key(base: &StageBase) -> CacheKey {
             h.tag(1);
             h.field(platform.as_bytes());
         }
-        StageBase::Image { config_digest } => {
+        StageBase::Image { config_digest, platform } => {
             h.tag(2);
             h.field(config_digest.as_str().as_bytes());
+            h.field(platform.as_bytes());
         }
     }
     h.finish()

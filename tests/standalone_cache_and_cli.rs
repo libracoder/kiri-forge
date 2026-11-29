@@ -1260,3 +1260,205 @@ impl RegistryCacheBackend for MockRegistryCache {
         Ok(())
     }
 }
+
+#[test]
+fn inline_cache_with_rewrite_timestamp_syncs_diff_ids() {
+    let dir = TempDir::new("h7-inline-rewrite");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("app.txt"), b"timestamped-payload\n").unwrap();
+    fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY app.txt /app.txt\n").unwrap();
+
+    let state = dir.path().join("state");
+    let fake_home = dir.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let oci_tar = dir.path().join("out-oci.tar");
+
+    let out = isolated_cmd(&fake_home, Some(&state))
+        .args([
+            "build",
+            "--standalone",
+            "-t",
+            "rewritten:v1",
+            "--cache-to",
+            "type=inline",
+            "-o",
+            &format!(
+                "type=oci,dest={},rewrite-timestamp=true,source-date-epoch=1700000000",
+                oci_tar.display()
+            ),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "rewrite-timestamp inline build failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let archive = unpack_tar_map(&fs::read(&oci_tar).unwrap());
+    let idx: Value = serde_json::from_slice(&archive["index.json"]).unwrap();
+    let m_dig = Digest::parse(idx["manifests"][0]["digest"].as_str().unwrap()).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&archive[&format!("blobs/sha256/{}", m_dig.hex())]).unwrap();
+    let cfg_dig = Digest::parse(manifest["config"]["digest"].as_str().unwrap()).unwrap();
+    let cfg: Value =
+        serde_json::from_slice(&archive[&format!("blobs/sha256/{}", cfg_dig.hex())]).unwrap();
+
+    let diff_ids: Vec<String> = cfg["rootfs"]["diff_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert!(!diff_ids.is_empty());
+
+    let inline_str = manifest["annotations"][INLINE_CACHE_ANNOTATION]
+        .as_str()
+        .expect("missing inline cache annotation");
+    let inline_val: Value = serde_json::from_str(inline_str).unwrap();
+    let inline_layers: Vec<String> = inline_val["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["layer_diff_id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(inline_layers, diff_ids, "inline cache diff_ids must match rewritten image config diff_ids (H7)");
+}
+
+#[test]
+fn built_all_layer_diff_ids_skips_ephemeral_layers() {
+    use kiri_forge::ports::{
+        CopyLayer, FolderTime, ImageRecord, LayerId, LayerStore, NewLayer, PreviousLayer, RootView,
+        StepLayerMode,
+    };
+    use kiri_forge::splice::{Bodies, Run};
+
+    let dir = TempDir::new("m2-ephemeral-skip");
+    let paths = ensure_state_paths(Some(&dir.path().join("state"))).unwrap();
+    let inner = LocalStore::open(&paths.store).unwrap();
+    let cache = StepCache::open(&paths.steps).unwrap();
+    let oci_dir = dir.path().join("base-oci");
+    create_local_base_oci(&oci_dir, "localbase:1");
+
+    #[derive(Debug)]
+    struct EphemeralFlagStore {
+        inner: LocalStore,
+        flagged: Mutex<Vec<LayerId>>,
+    }
+    impl LayerStore for EphemeralFlagStore {
+        fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+            self.inner.find_layer(diff_id)
+        }
+        fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
+            self.inner.diff_id(layer)
+        }
+        fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+            self.flagged.lock().unwrap().contains(layer) || self.inner.is_ephemeral_layer(layer)
+        }
+        fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
+            self.inner.read_layer(layer, out)
+        }
+        fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId]) -> Result<NewLayer, Error> {
+            self.inner.take_step_layer(folder, lower)
+        }
+        fn take_step_layer_mode(
+            &self,
+            folder: WritableFolder,
+            lower: &[LayerId],
+            mode: StepLayerMode,
+        ) -> Result<NewLayer, Error> {
+            let nl = self.inner.take_step_layer_mode(folder, lower, mode)?;
+            if mode == StepLayerMode::Ephemeral {
+                self.flagged.lock().unwrap().push(nl.id.clone());
+            }
+            Ok(nl)
+        }
+        fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error> {
+            self.inner.take_copy_layer(copy)
+        }
+        fn take_copy_layer_from(
+            &self,
+            copy: CopyLayer,
+            previous: Option<PreviousLayer>,
+        ) -> Result<(NewLayer, Option<Bodies>), Error> {
+            self.inner.take_copy_layer_from(copy, previous)
+        }
+        fn take_copy_layer_patched(
+            &self,
+            copy: &CopyLayer,
+            previous: PreviousLayer,
+            runs: &[Run],
+        ) -> Result<(NewLayer, Option<Bodies>), Error> {
+            self.inner.take_copy_layer_patched(copy, previous, runs)
+        }
+        fn import_layer(
+            &self,
+            diff_id: &Digest,
+            fill: &mut dyn FnMut(&mut dyn Write) -> Result<(), Error>,
+        ) -> Result<LayerId, Error> {
+            self.inner.import_layer(diff_id, fill)
+        }
+        fn record_image(&self, image: ImageRecord) -> Result<Digest, Error> {
+            self.inner.record_image(image)
+        }
+        fn root_view(
+            &self,
+            layers: &[LayerId],
+            times: &[&[FolderTime]],
+            work: &Path,
+        ) -> Result<RootView, Error> {
+            self.inner.root_view(layers, times, work)
+        }
+    }
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("a.txt"), b"x\n").unwrap();
+    let df = "\
+FROM localbase:1 AS builder
+WORKDIR /work
+COPY a.txt /work/a.txt
+RUN /bin/sh -c 'echo eph > /work/artifact.txt'
+
+FROM scratch
+COPY --from=builder /work/artifact.txt /artifact.txt
+";
+    let store = EphemeralFlagStore {
+        inner,
+        flagged: Mutex::new(Vec::new()),
+    };
+    let runner = MockArtifactRunner(dir.path().join("mock-run"));
+    let images = StandaloneImageSource::new(Some(oci_dir), None);
+    let mut opts = build::Options::for_engine(host_port_platform());
+    opts.work = dir.path().join("drv-eph");
+    opts.no_cache = true;
+    opts.export_cache = false;
+
+    let res = build::build(
+        df.as_bytes(),
+        &ctx,
+        &opts,
+        Ports {
+            runner: &runner,
+            store: &store,
+            images: &images,
+            cache: &cache,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let Outcome::Built(built) = res else {
+        panic!("expected Built, got {res:?}");
+    };
+    let flagged = store.flagged.lock().unwrap();
+    assert!(!flagged.is_empty(), "expected builder RUN stage to use Ephemeral mode");
+    for f in flagged.iter() {
+        let eph_digest = store.diff_id(f).unwrap();
+        assert!(
+            !built.all_layer_diff_ids.contains(&eph_digest),
+            "ephemeral builder layer {eph_digest} leaked into Built::all_layer_diff_ids (M2)"
+        );
+    }
+}

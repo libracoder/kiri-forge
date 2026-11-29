@@ -725,6 +725,14 @@ pub trait LayerStore: Send + Sync {
         None
     }
 
+    /// Returns `true` if `layer` is an ephemeral unarchived layer (for example an
+    /// unarchived overlay upperdir from a single-use `--no-cache` builder stage)
+    /// that must be skipped by cache exporters collecting layer `diff_id`s.
+    fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+        let _ = layer;
+        false
+    }
+
     /// The merged root of `layers` (bottom first) as a folder to read. The
     /// default holds it as a manifest built from the layer tars' headers
     /// ([`tree_view`]): owners, modes, times, xattrs and special files whole

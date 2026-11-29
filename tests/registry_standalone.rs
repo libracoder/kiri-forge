@@ -1776,3 +1776,260 @@ COPY --from=builder /work/input.txt /out/input.txt
     assert!(prune_val["removed_mounts"].as_u64().unwrap() > 0);
     assert!(prune_val["removed_steps"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn e2e_upload_redirects_307_308_201_monolithic_and_multi_challenge_auth() {
+    use std::sync::atomic::AtomicBool;
+
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_blobs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaked_auth = Arc::new(AtomicBool::new(false));
+    {
+        let blobs = Arc::clone(&cdn_blobs);
+        let leaked = Arc::clone(&leaked_auth);
+        std::thread::spawn(move || {
+            for stream in cdn_listener.incoming().flatten() {
+                let blobs = Arc::clone(&blobs);
+                let leaked = Arc::clone(&leaked);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let Ok(cloned) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let method = line.split_whitespace().next().unwrap_or("");
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    if headers.contains_key("authorization") {
+                        leaked.store(true, Ordering::SeqCst);
+                        let _ = write_http_reply(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            &[],
+                            b"authorization leaked to cross-origin CDN",
+                            false,
+                        );
+                        return;
+                    }
+                    let len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    if method == "PUT" {
+                        blobs.lock().unwrap().push(body);
+                        let _ = write_http_reply(&mut stream, 201, "Created", &[], b"", false);
+                    } else {
+                        let _ =
+                            write_http_reply(&mut stream, 405, "Method Not Allowed", &[], b"", false);
+                    }
+                });
+            }
+        });
+    }
+
+    let reg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let manifests: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let post_count = Arc::new(AtomicUsize::new(0));
+    {
+        let manifests = Arc::clone(&manifests);
+        let posts = Arc::clone(&post_count);
+        let reg_addr_str = reg_addr.to_string();
+        let cdn_addr_str = cdn_addr.to_string();
+        std::thread::spawn(move || {
+            for stream in reg_listener.incoming().flatten() {
+                let manifests = Arc::clone(&manifests);
+                let posts = Arc::clone(&posts);
+                let reg_s = reg_addr_str.clone();
+                let cdn_s = cdn_addr_str.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let Ok(cloned) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    if parts.len() < 2 {
+                        return;
+                    }
+                    let method = parts[0];
+                    let path = parts[1].split('?').next().unwrap_or("");
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    let len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+
+                    if path == "/token" {
+                        let payload = br#"{"token":"scoped-push-jwt","expires_in":300}"#;
+                        let _ = write_http_reply(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &[("Content-Type", "application/json")],
+                            payload,
+                            false,
+                        );
+                        return;
+                    }
+                    if path == "/v2/" {
+                        let _ = write_http_reply(&mut stream, 200, "OK", &[], b"{}", method == "HEAD");
+                        return;
+                    }
+                    // Multi-challenge WWW-Authenticate on missing Bearer token (H4 + C4).
+                    if headers.get("authorization").map(String::as_str) != Some("Bearer scoped-push-jwt")
+                    {
+                        let chal = format!(
+                            r#"Basic realm="Ignored, Realm", Bearer realm="http://{reg_s}/token",service="s",scope="repository:org/app:push,pull""#
+                        );
+                        let _ = write_http_reply(
+                            &mut stream,
+                            401,
+                            "Unauthorized",
+                            &[("WWW-Authenticate", &chal)],
+                            b"",
+                            method == "HEAD",
+                        );
+                        return;
+                    }
+
+                    match (method, path) {
+                        ("POST", "/v2/org/app/blobs/uploads/") => {
+                            let n = posts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // First POST: 307 redirect preserving POST (C4+H5).
+                                let _ = write_http_reply(
+                                    &mut stream,
+                                    307,
+                                    "Temporary Redirect",
+                                    &[("Location", "/v2/org/app/blobs/uploads/alt-start")],
+                                    b"",
+                                    false,
+                                );
+                            } else {
+                                // Second POST: 201 Created completing upload immediately (L2).
+                                let _ = write_http_reply(&mut stream, 201, "Created", &[], b"", false);
+                            }
+                        }
+                        ("POST", "/v2/org/app/blobs/uploads/alt-start") => {
+                            let _ = write_http_reply(
+                                &mut stream,
+                                202,
+                                "Accepted",
+                                &[("Location", "/v2/org/app/blobs/uploads/session1")],
+                                b"",
+                                false,
+                            );
+                        }
+                        ("PUT", "/v2/org/app/blobs/uploads/session1") => {
+                            // Cross-origin 308 Permanent Redirect: strips Authorization and preserves PUT body (C4+H5).
+                            let target = format!("http://{cdn_s}/cdn-put");
+                            let _ = write_http_reply(
+                                &mut stream,
+                                308,
+                                "Permanent Redirect",
+                                &[("Location", &target)],
+                                b"",
+                                false,
+                            );
+                        }
+                        ("PUT", "/v2/org/app/manifests/v1") => {
+                            let _ = write_http_reply(
+                                &mut stream,
+                                307,
+                                "Temporary Redirect",
+                                &[("Location", "/v2/org/app/manifests/final-v1")],
+                                b"",
+                                false,
+                            );
+                        }
+                        ("PUT", "/v2/org/app/manifests/final-v1") => {
+                            manifests.lock().unwrap().push(body);
+                            let _ = write_http_reply(&mut stream, 201, "Created", &[], b"", false);
+                        }
+                        _ => {
+                            let _ = write_http_reply(&mut stream, 404, "Not Found", &[], b"", false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let client = RegistryClient::new(RegistryConfig::default());
+    let ref1 = format!("{reg_addr}/org/app:v1");
+    let blob1 = b"first-blob-over-307-post-and-308-cdn-put".to_vec();
+    let dig1 = Digest::of(&blob1);
+    let mut r1 = std::io::Cursor::new(&blob1);
+    client
+        .push_blob(
+            &ref1,
+            &dig1,
+            blob1.len() as u64,
+            "application/octet-stream",
+            &mut r1,
+        )
+        .unwrap();
+
+    // Second push hits 201 Created directly on monolithic POST /blobs/uploads/ (L2).
+    let blob2 = b"second-blob-201-created".to_vec();
+    let dig2 = Digest::of(&blob2);
+    let mut r2 = std::io::Cursor::new(&blob2);
+    client
+        .push_blob(
+            &ref1,
+            &dig2,
+            blob2.len() as u64,
+            "application/octet-stream",
+            &mut r2,
+        )
+        .unwrap();
+
+    // Manifest PUT follows 307 preserving method & payload (C4+H5).
+    let manifest_bytes = br#"{"schemaVersion":2}"#;
+    client
+        .push_manifest(&ref1, OCI_MANIFEST, manifest_bytes)
+        .unwrap();
+
+    assert!(
+        !leaked_auth.load(Ordering::SeqCst),
+        "Authorization header MUST be stripped on cross-origin 308 redirect"
+    );
+    assert_eq!(cdn_blobs.lock().unwrap().as_slice(), &[blob1]);
+    assert_eq!(manifests.lock().unwrap().as_slice(), &[manifest_bytes.to_vec()]);
+}
