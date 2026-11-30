@@ -62,6 +62,11 @@ impl Drop for InFlightGuard<'_> {
 pub fn serve(socket_path: &Path, state_dir: &Path) -> io::Result<()> {
     create_private_dir(state_dir)?;
     create_private_dir(&state_dir.join("tmp"))?;
+    let reg_cache = state_dir.join("registry-cache");
+    create_private_dir(&reg_cache)?;
+    create_private_dir(&reg_cache.join("blobs"))?;
+    create_private_dir(&reg_cache.join("origins"))?;
+    create_private_dir(&reg_cache.join("tags"))?;
     sweep_build_folders(state_dir);
     copyindex::forget_memos(state_dir);
 
@@ -1063,11 +1068,26 @@ fn run_build_op(
         );
     }
 
+    // SAFETY: `geteuid` has no preconditions and is thread-safe.
+    let current_euid = unsafe { libc::geteuid() };
+    let registry = caller
+        .as_ref()
+        .is_none_or(|c| c.uid == current_euid)
+        .then(|| {
+            let mut cfg = crate::registry::RegistryConfig::from_env();
+            if let Some(parent) = state.state_dir.parent() {
+                cfg.add_daemon_json(&parent.join("daemon.json"));
+            }
+            crate::registry::RegistryClient::new(cfg)
+        });
     let ports = RpcPorts {
         chan: Arc::clone(&chan),
         extra_platforms,
         can_read_ephemeral_layers: can_read_ephemeral_layers(op_req),
         diff_ids: Mutex::new(HashMap::new()),
+        registry,
+        registry_cache_dir: state.state_dir.join("registry-cache"),
+        direct_images: Mutex::new(HashMap::new()),
     };
     let done = execute_build(state, &mut ask, caller, &refused, &ports);
     drop(ports);
@@ -1242,6 +1262,9 @@ fn run_golden_op(
         extra_platforms,
         can_read_ephemeral_layers: can_read_ephemeral_layers(op_req),
         diff_ids: Mutex::new(HashMap::new()),
+        registry: None,
+        registry_cache_dir: PathBuf::new(),
+        direct_images: Mutex::new(HashMap::new()),
     };
     let mut names: HashMap<usize, String> = HashMap::new();
     let mut steps: BTreeMap<String, Value> = BTreeMap::new();
@@ -1328,11 +1351,20 @@ fn can_read_ephemeral_layers(op_req: &Value) -> bool {
         .unwrap_or(cfg!(target_os = "linux"))
 }
 
+#[derive(Clone)]
+struct DirectResolved {
+    rref: crate::registry::RegistryRef,
+    config_bytes: Vec<u8>,
+}
+
 struct RpcPorts {
     chan: Arc<RpcChannel>,
     extra_platforms: Vec<Platform>,
     can_read_ephemeral_layers: bool,
     diff_ids: Mutex<HashMap<String, Digest>>,
+    registry: Option<crate::registry::RegistryClient>,
+    registry_cache_dir: PathBuf,
+    direct_images: Mutex<HashMap<Digest, DirectResolved>>,
 }
 
 impl RpcPorts {
@@ -1949,9 +1981,43 @@ fn resolved_from_json(v: &Value) -> Result<ResolvedImage, Error> {
     })
 }
 
+fn err_looks_like_auth_failure(err: &Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("denied")
+        || lower.contains("authentication required")
+        || lower.contains("forbidden")
+}
+
+fn should_fallback_to_registry(
+    client: &crate::registry::RegistryClient,
+    rref: &crate::registry::RegistryRef,
+    engine_err: &Error,
+) -> bool {
+    err_looks_like_auth_failure(engine_err)
+        || client.has_credentials_for(&rref.registry)
+        || client.config().is_insecure(&rref.registry)
+}
+
+impl RpcPorts {
+    fn direct_entry(&self, image: &ResolvedImage) -> Option<DirectResolved> {
+        let guard = self
+            .direct_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&image.config_digest)
+            .or_else(|| guard.get(&image.manifest_digest))
+            .or_else(|| guard.get(&image.root_digest))
+            .cloned()
+    }
+}
+
 impl ImageSource for RpcPorts {
     fn resolve(&self, reference: &str, platform: &Platform) -> Result<ResolvedImage, Error> {
-        let (ok, _) = self.chan.call(
+        let rpc_res = self.chan.call(
             "resolve_image",
             json!({
                 "reference": reference,
@@ -1962,18 +2028,61 @@ impl ImageSource for RpcPorts {
                 },
             }),
             &[],
-        )?;
-        let img = resolved_from_json(&ok)?;
-        {
-            let mut cache = self.diff_ids.lock().unwrap_or_else(|e| e.into_inner());
-            for l in &img.layers {
-                cache.insert(l.digest.as_str().to_owned(), l.diff_id.clone());
+        );
+        match rpc_res {
+            Ok((ok, _)) => {
+                let img = resolved_from_json(&ok)?;
+                let mut cache = self.diff_ids.lock().unwrap_or_else(|e| e.into_inner());
+                for l in &img.layers {
+                    cache.insert(l.digest.as_str().to_owned(), l.diff_id.clone());
+                }
+                Ok(img)
+            }
+            Err(engine_err) => {
+                let Some(client) = &self.registry else {
+                    return Err(engine_err);
+                };
+                let Ok(rref) = crate::registry::RegistryRef::parse(reference) else {
+                    return Err(engine_err);
+                };
+                if !should_fallback_to_registry(client, &rref, &engine_err) {
+                    return Err(engine_err);
+                }
+                let cache_dir = (!self.registry_cache_dir.as_os_str().is_empty())
+                    .then_some(self.registry_cache_dir.as_path());
+                match client.resolve_image(reference, platform, cache_dir) {
+                    Ok((img, config_bytes)) => {
+                        {
+                            let mut cache =
+                                self.diff_ids.lock().unwrap_or_else(|e| e.into_inner());
+                            for l in &img.layers {
+                                cache.insert(l.digest.as_str().to_owned(), l.diff_id.clone());
+                            }
+                        }
+                        {
+                            let entry = DirectResolved { rref, config_bytes };
+                            let mut direct =
+                                self.direct_images.lock().unwrap_or_else(|e| e.into_inner());
+                            direct.insert(img.config_digest.clone(), entry.clone());
+                            direct.insert(img.manifest_digest.clone(), entry.clone());
+                            direct.insert(img.root_digest.clone(), entry);
+                        }
+                        Ok(img)
+                    }
+                    Err(direct_err @ Error::Refused(_)) => Err(direct_err),
+                    Err(_) => Err(engine_err),
+                }
             }
         }
-        Ok(img)
     }
 
     fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
+        if let Some(found) = self.direct_entry(image) {
+            if Digest::of(&found.config_bytes) != image.config_digest {
+                return Err(Error::Mismatch(format!("config {}", image.config_digest)));
+            }
+            return Ok(found.config_bytes);
+        }
         let (ok, _) = self.chan.call(
             "fetch_config",
             json!({"image": resolved_to_json(image)}),
@@ -1995,14 +2104,28 @@ impl ImageSource for RpcPorts {
         layer: &LayerBlob,
         out: &mut dyn io::Write,
     ) -> Result<(), Error> {
-        let (ok, mut fds) = self.chan.call(
+        if let (Some(client), Some(found)) = (&self.registry, self.direct_entry(image)) {
+            return client.download_layer_to(&found.rref, layer, out);
+        }
+        let (ok, mut fds) = match self.chan.call(
             "fetch_layer",
             json!({
                 "image": resolved_to_json(image),
                 "layer": layer_blob_to_json(layer),
             }),
             &[],
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(engine_err) => {
+                if let Some(client) = &self.registry
+                    && let Ok(rref) = crate::registry::RegistryRef::parse(&image.reference)
+                    && should_fallback_to_registry(client, &rref, &engine_err)
+                {
+                    return client.download_layer_to(&rref, layer, out);
+                }
+                return Err(engine_err);
+            }
+        };
         let Some(fd) = fds.drain(..).next() else {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -199,6 +199,14 @@ impl Drop for LocalStore {
             }
         }
         let _ = self.flush();
+        if let Some(f) = &self._active_build_lock {
+            // Explicitly unlock the open file description before closing so a
+            // concurrent `fork()` in another thread before `execve` never holds `LOCK_SH`.
+            // SAFETY: `f` is a valid open descriptor owned by `self`.
+            unsafe {
+                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
     }
 }
 

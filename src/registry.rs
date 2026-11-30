@@ -373,13 +373,17 @@ pub struct RegistryConfig {
     pub allow_insecure: bool,
     /// Optional override for `$DOCKER_CONFIG` directory containing `config.json`.
     pub docker_config_dir: Option<PathBuf>,
+    /// Disables external `docker-credential-*` helper binary execution while still allowing
+    /// inline `auths` entries when false is not appropriate.
+    pub disable_credential_helpers: bool,
     /// Additional root CA certificates trusted by this client (for testing or private PKI).
     pub extra_roots: Vec<CertificateDer<'static>>,
 }
 
 impl RegistryConfig {
     /// Loads default registry configuration from environment (`KIRI_FORGE_INSECURE_REGISTRIES`)
-    /// and `/etc/docker/daemon.json` (`insecure-registries`) when present.
+    /// and `/etc/docker/daemon.json`, `~/.docker/daemon.json`, and `~/.kiri/daemon.json`
+    /// (`insecure-registries`) when present.
     pub fn from_env() -> RegistryConfig {
         let mut cfg = RegistryConfig::default();
         if let Ok(list) = std::env::var("KIRI_FORGE_INSECURE_REGISTRIES") {
@@ -387,7 +391,20 @@ impl RegistryConfig {
                 cfg.add_insecure_host(item);
             }
         }
-        if let Ok(bytes) = fs::read("/etc/docker/daemon.json")
+        cfg.add_daemon_json(Path::new("/etc/docker/daemon.json"));
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            cfg.add_daemon_json(&home.join(".docker/daemon.json"));
+            cfg.add_daemon_json(&home.join(".kiri/daemon.json"));
+        }
+        if let Some(d) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()) {
+            cfg.add_daemon_json(&PathBuf::from(d).join("daemon.json"));
+        }
+        cfg
+    }
+
+    /// Loads `insecure-registries` entries from a `daemon.json` file if present.
+    pub fn add_daemon_json(&mut self, path: &Path) {
+        if let Ok(bytes) = fs::read(path)
             && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
         {
             for item in v["insecure-registries"]
@@ -396,10 +413,9 @@ impl RegistryConfig {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                cfg.add_insecure_host(item);
+                self.add_insecure_host(item);
             }
         }
-        cfg
     }
 
     /// Marks `host` (`registry.lan:5000` or `http://registry.lan:5000/`) as insecure-allowed.
@@ -808,10 +824,29 @@ impl Credentials {
     }
 
     fn basic_header(&self) -> Option<String> {
-        (!self.username.is_empty() || !self.password.is_empty()).then(|| {
+        ((!self.username.is_empty() && self.identity_token.is_empty())
+            || !self.password.is_empty())
+        .then(|| {
             format!(
                 "Basic {}",
                 b64::encode(format!("{}:{}", self.username, self.password).as_bytes())
+            )
+        })
+    }
+
+    fn basic_or_token_header(&self) -> Option<String> {
+        if let Some(h) = self.basic_header() {
+            return Some(h);
+        }
+        (!self.identity_token.is_empty()).then(|| {
+            let user = if self.username.is_empty() {
+                "<token>"
+            } else {
+                self.username.as_str()
+            };
+            format!(
+                "Basic {}",
+                b64::encode(format!("{user}:{}", self.identity_token).as_bytes())
             )
         })
     }
@@ -883,36 +918,122 @@ fn valid_helper_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn find_credential_helper_binary(name: &str) -> Option<PathBuf> {
-    let bin = format!("docker-credential-{name}{}", std::env::consts::EXE_SUFFIX);
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(
-        [
-            "/usr/local/bin",
-            "/opt/homebrew/bin",
-            "/Applications/Docker.app/Contents/Resources/bin",
-        ]
-        .map(PathBuf::from),
-    );
-    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(h.join(".docker/bin"));
-        dirs.push(h.join(".kiri/bin"));
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
-    dirs.into_iter().map(|d| d.join(&bin)).find(|p| p.is_file())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
-fn query_credential_helper(helper_bin: &Path, server_arg: &str) -> Option<Credentials> {
-    let mut child = Command::new(helper_bin)
-        .arg("get")
-        .stdin(Stdio::piped())
+fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
+fn credential_helper_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(p) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&p) {
+            push_unique_dir(&mut dirs, d);
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        for rel in [
+            ".docker/bin",
+            ".docker/cli-plugins",
+            ".kiri/bin",
+            ".local/bin",
+            "bin",
+            ".orbstack/bin",
+            ".rd/bin",
+            "google-cloud-sdk/bin",
+            ".nix-profile/bin",
+        ] {
+            push_unique_dir(&mut dirs, h.join(rel));
+        }
+    }
+    for sys in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+        "/Applications/OrbStack.app/Contents/MacOS/xbin",
+        "/opt/homebrew/share/google-cloud-sdk/bin",
+        "/usr/local/share/google-cloud-sdk/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/run/current-system/sw/bin",
+    ] {
+        push_unique_dir(&mut dirs, PathBuf::from(sys));
+    }
+    #[cfg(target_os = "linux")]
+    for sys in [
+        "/snap/bin",
+        "/mnt/c/Program Files/Docker/Docker/resources/bin",
+    ] {
+        push_unique_dir(&mut dirs, PathBuf::from(sys));
+    }
+    dirs
+}
+
+fn find_credential_helper_binary_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let bin = format!("docker-credential-{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(found) = dirs
+        .iter()
+        .map(|d| d.join(&bin))
+        .find(|p| is_executable_file(p))
+    {
+        return Some(found);
+    }
+    #[cfg(target_os = "linux")]
+    if !name.ends_with(".exe") {
+        let exe_bin = format!("docker-credential-{name}.exe");
+        if let Some(found) = dirs
+            .iter()
+            .map(|d| d.join(&exe_bin))
+            .find(|p| is_executable_file(p))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn run_credential_helper(
+    helper_bin: &Path,
+    subcmd: &str,
+    stdin_payload: Option<&[u8]>,
+    dirs: &[PathBuf],
+) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(helper_bin);
+    cmd.arg(subcmd)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(server_arg.as_bytes());
+        .stderr(Stdio::null());
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        cmd.env("PATH", joined);
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(payload) = stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(payload);
     }
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -933,15 +1054,31 @@ fn query_credential_helper(helper_bin: &Path, server_arg: &str) -> Option<Creden
         }
     };
     let out = reader.join().ok()?;
-    if !status.success() {
-        return None;
-    }
+    status.success().then_some(out)
+}
+
+fn query_credential_helper_in(
+    helper_bin: &Path,
+    server_arg: &str,
+    dirs: &[PathBuf],
+) -> Option<Credentials> {
+    let out = run_credential_helper(helper_bin, "get", Some(server_arg.as_bytes()), dirs)?;
     let v: Value = serde_json::from_slice(&out).ok()?;
     let username = obj_str_ci(&v, "Username").unwrap_or_default().to_owned();
     let secret = obj_str_ci(&v, "Secret")
         .filter(|s| !s.is_empty())?
         .to_owned();
-    if username == "<token>" {
+    if username == "<token>" || server_arg.ends_with("/refresh-token") {
+        Some(Credentials {
+            username: if username == "<token>" {
+                String::new()
+            } else {
+                username
+            },
+            identity_token: secret,
+            ..Credentials::default()
+        })
+    } else if username.is_empty() {
         Some(Credentials {
             identity_token: secret,
             ..Credentials::default()
@@ -953,6 +1090,149 @@ fn query_credential_helper(helper_bin: &Path, server_arg: &str) -> Option<Creden
             ..Credentials::default()
         })
     }
+}
+
+fn list_credential_helper_servers(helper_bin: &Path, dirs: &[PathBuf]) -> Option<Vec<String>> {
+    let out = run_credential_helper(helper_bin, "list", None, dirs)?;
+    let v: Value = serde_json::from_slice(&out).ok()?;
+    Some(v.as_object()?.keys().cloned().collect())
+}
+
+fn wildcard_cred_helper_suffix_len(pattern_key: &str, want_key: &str) -> Option<usize> {
+    let s = pattern_key.trim().to_ascii_lowercase();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(&s);
+    let host = s.split('/').next().unwrap_or_default();
+    let suffix = host.strip_prefix("*.")?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let dot_suffix = format!(".{suffix}");
+    (want_key.len() > dot_suffix.len() && want_key.ends_with(&dot_suffix))
+        .then_some(dot_suffix.len())
+}
+
+fn is_wildcard_server_key(key: &str) -> bool {
+    let s = key.trim();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    s.starts_with("*.")
+}
+
+fn push_unique_str(out: &mut Vec<String>, s: impl Into<String>) {
+    let s = s.into();
+    if !s.is_empty() && !out.contains(&s) {
+        out.push(s);
+    }
+}
+
+type HelperListMemo = Mutex<HashMap<PathBuf, Option<Vec<String>>>>;
+
+fn probe_helper_for_registry(
+    bin: &Path,
+    want_key: &str,
+    raw_keys: &[&str],
+    prefer_http: bool,
+    dirs: &[PathBuf],
+    list_memo: Option<&HelperListMemo>,
+) -> Option<Credentials> {
+    let mut primary = Vec::new();
+    for rk in raw_keys {
+        if !is_wildcard_server_key(rk) {
+            push_unique_str(&mut primary, *rk);
+        }
+    }
+    push_unique_str(&mut primary, want_key);
+    if want_key == DOCKER_HUB_AUTH_KEY {
+        push_unique_str(&mut primary, "https://index.docker.io/v1/access-token");
+        push_unique_str(&mut primary, "https://index.docker.io/v1/refresh-token");
+    } else {
+        push_unique_str(&mut primary, format!("https://{want_key}"));
+        if prefer_http {
+            push_unique_str(&mut primary, format!("http://{want_key}"));
+        }
+    }
+
+    let mut probed = BTreeSet::new();
+    for key in &primary {
+        probed.insert(key.clone());
+        if let Some(c) = query_credential_helper_in(bin, key, dirs) {
+            return Some(c);
+        }
+    }
+
+    let listed = match list_memo {
+        Some(memo) => {
+            let cached = memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(bin)
+                .cloned();
+            match cached {
+                Some(v) => v,
+                None => {
+                    let loaded = list_credential_helper_servers(bin, dirs);
+                    memo.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(bin.to_path_buf(), loaded.clone());
+                    loaded
+                }
+            }
+        }
+        None => list_credential_helper_servers(bin, dirs),
+    };
+
+    if let Some(keys) = &listed {
+        for k in keys {
+            if server_auth_key(k) == want_key
+                && probed.insert(k.clone())
+                && let Some(c) = query_credential_helper_in(bin, k, dirs)
+            {
+                return Some(c);
+            }
+        }
+        if !keys.is_empty() {
+            return None;
+        }
+    }
+
+    // Dynamic or non-listing helpers (`ecr-login`, `gcloud`, custom scripts):
+    // probe remaining standard URL variants.
+    let mut secondary = Vec::new();
+    if want_key == DOCKER_HUB_AUTH_KEY {
+        for cand in [
+            "https://index.docker.io/v1",
+            "https://index.docker.io",
+            "index.docker.io",
+            "https://registry-1.docker.io",
+            "registry-1.docker.io",
+            "https://docker.io",
+            "docker.io",
+        ] {
+            push_unique_str(&mut secondary, cand);
+        }
+    } else {
+        push_unique_str(&mut secondary, format!("https://{want_key}/"));
+        push_unique_str(&mut secondary, format!("https://{want_key}/v2/"));
+        push_unique_str(&mut secondary, format!("https://{want_key}/v1/"));
+        if prefer_http {
+            push_unique_str(&mut secondary, format!("http://{want_key}/"));
+            push_unique_str(&mut secondary, format!("http://{want_key}/v2/"));
+            push_unique_str(&mut secondary, format!("http://{want_key}/v1/"));
+        }
+    }
+    for key in secondary {
+        if probed.insert(key.clone())
+            && let Some(c) = query_credential_helper_in(bin, &key, dirs)
+        {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn obj_str_ci<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -995,52 +1275,156 @@ fn parse_inline_auth_entry(entry: &Value) -> Option<Credentials> {
     (!creds.is_empty()).then_some(creds)
 }
 
-/// Resolves registry credentials for `registry` (`docker.io`, `ghcr.io`, `127.0.0.1:5000`)
-/// from `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`.
-pub fn load_registry_credentials(
-    registry: &str,
-    override_config_dir: Option<&Path>,
-) -> Option<Credentials> {
+fn read_docker_config_json(override_config_dir: Option<&Path>) -> Option<Value> {
     let config_dir = override_config_dir
         .map(Path::to_path_buf)
         .or_else(default_docker_config_dir)?;
     let raw = fs::read(config_dir.join("config.json")).ok()?;
     let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-    let cfg: Value = serde_json::from_slice(raw).ok()?;
+    serde_json::from_slice(raw).ok()
+}
 
-    let want_key = server_auth_key(registry);
-
-    // 1. Per-registry `credHelpers`
-    if let Some(helpers) = cfg["credHelpers"].as_object()
-        && let Some((raw_srv, helper_val)) =
-            helpers.iter().find(|(k, _)| server_auth_key(k) == want_key)
-        && let Some(helper_name) = helper_val.as_str().filter(|n| valid_helper_name(n))
-        && let Some(bin) = find_credential_helper_binary(helper_name)
+fn is_safe_custom_header(name: &str, value: &str) -> bool {
+    if name.is_empty()
+        || name.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b':' | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+        || value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || (b.is_ascii_control() && b != b'\t'))
     {
-        if let Some(c) = query_credential_helper(&bin, raw_srv) {
-            return Some(c);
-        }
-        if raw_srv != &want_key
-            && let Some(c) = query_credential_helper(&bin, &want_key)
-        {
-            return Some(c);
-        }
+        return false;
     }
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "trailer"
+    )
+}
 
-    // 2. Global `credsStore`
-    if let Some(store_name) = cfg["credsStore"].as_str().filter(|n| valid_helper_name(n))
-        && let Some(bin) = find_credential_helper_binary(store_name)
-    {
-        let auth_raw_key = cfg["auths"]
-            .as_object()
-            .and_then(|m| m.keys().find(|k| server_auth_key(k) == want_key))
-            .map(String::as_str);
-        if let Some(rk) = auth_raw_key
-            && let Some(c) = query_credential_helper(&bin, rk)
+fn load_registry_http_headers(override_config_dir: Option<&Path>) -> Vec<(String, String)> {
+    let Some(cfg) = read_docker_config_json(override_config_dir) else {
+        return Vec::new();
+    };
+    let Some(map) = cfg
+        .get("HttpHeaders")
+        .or_else(|| cfg.get("httpHeaders"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| {
+            let val = v.as_str()?;
+            is_safe_custom_header(k, val).then(|| (k.clone(), val.to_owned()))
+        })
+        .collect()
+}
+
+fn load_registry_credentials_inner(
+    registry: &str,
+    override_config_dir: Option<&Path>,
+    allow_helpers: bool,
+    prefer_http: bool,
+    list_memo: Option<&HelperListMemo>,
+) -> Option<Credentials> {
+    let cfg = read_docker_config_json(override_config_dir)?;
+    let want_key = server_auth_key(registry);
+    let auth_raw_keys: Vec<&str> = cfg["auths"]
+        .as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| server_auth_key(k) == want_key)
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if allow_helpers {
+        let mut search_dirs = Vec::new();
+        if let Some(d) = override_config_dir
+            .map(Path::to_path_buf)
+            .or_else(default_docker_config_dir)
         {
-            return Some(c);
+            push_unique_dir(&mut search_dirs, d.join("bin"));
         }
-        if let Some(c) = query_credential_helper(&bin, &want_key) {
+        for d in credential_helper_search_dirs() {
+            push_unique_dir(&mut search_dirs, d);
+        }
+
+        // 1. Per-registry `credHelpers` (exact host match first, then longest `*.domain` wildcard)
+        if let Some(helpers) = cfg["credHelpers"].as_object() {
+            let matched = helpers
+                .iter()
+                .find(|(k, _)| server_auth_key(k) == want_key)
+                .or_else(|| {
+                    helpers
+                        .iter()
+                        .filter_map(|pair| {
+                            wildcard_cred_helper_suffix_len(pair.0, &want_key).map(|len| (pair, len))
+                        })
+                        .max_by_key(|(_, len)| *len)
+                        .map(|(pair, _)| pair)
+                });
+            if let Some((raw_srv, helper_val)) = matched
+                && let Some(helper_name) = helper_val.as_str().filter(|n| valid_helper_name(n))
+                && let Some(bin) = find_credential_helper_binary_in(helper_name, &search_dirs)
+            {
+                let mut raws = vec![raw_srv.as_str()];
+                raws.extend_from_slice(&auth_raw_keys);
+                if let Some(c) = probe_helper_for_registry(
+                    &bin,
+                    &want_key,
+                    &raws,
+                    prefer_http,
+                    &search_dirs,
+                    list_memo,
+                ) {
+                    return Some(c);
+                }
+            }
+        }
+
+        // 2. Global `credsStore`
+        if let Some(store_name) = cfg["credsStore"].as_str().filter(|n| valid_helper_name(n))
+            && let Some(bin) = find_credential_helper_binary_in(store_name, &search_dirs)
+            && let Some(c) = probe_helper_for_registry(
+                &bin,
+                &want_key,
+                &auth_raw_keys,
+                prefer_http,
+                &search_dirs,
+                list_memo,
+            )
+        {
             return Some(c);
         }
     }
@@ -1049,8 +1433,18 @@ pub fn load_registry_credentials(
     cfg["auths"]
         .as_object()?
         .iter()
-        .find(|(k, _)| server_auth_key(k) == want_key)
-        .and_then(|(_, v)| parse_inline_auth_entry(v))
+        .filter(|(k, _)| server_auth_key(k) == want_key)
+        .find_map(|(_, v)| parse_inline_auth_entry(v))
+}
+
+/// Resolves registry credentials for `registry` (`docker.io`, `ghcr.io`, `127.0.0.1:5000`)
+/// from `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`.
+pub fn load_registry_credentials(
+    registry: &str,
+    override_config_dir: Option<&Path>,
+) -> Option<Credentials> {
+    let prefer_http = !is_docker_hub(registry) && is_default_insecure_host(registry);
+    load_registry_credentials_inner(registry, override_config_dir, true, prefer_http, None)
 }
 
 // ---- 5. WWW-Authenticate challenge parser & token cache ----
@@ -2172,6 +2566,8 @@ pub struct RegistryClient {
     verified_agent: ureq::Agent,
     insecure_agent: ureq::Agent,
     creds_memo: Arc<Mutex<HashMap<String, Option<Credentials>>>>,
+    helper_list_memo: Arc<HelperListMemo>,
+    http_headers: Arc<OnceLock<Vec<(String, String)>>>,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -2203,6 +2599,8 @@ impl RegistryClient {
             verified_agent,
             insecure_agent: shared_insecure_agent(),
             creds_memo: Arc::new(Mutex::new(HashMap::new())),
+            helper_list_memo: Arc::new(Mutex::new(HashMap::new())),
+            http_headers: Arc::new(OnceLock::new()),
         }
     }
 
@@ -2211,13 +2609,30 @@ impl RegistryClient {
         &self.config
     }
 
+    /// Whether credentials (`credsStore`, `credHelpers`, or inline `auths`) are configured for `registry`.
+    pub fn has_credentials_for(&self, registry: &str) -> bool {
+        self.credentials_for(registry).is_some()
+    }
+
+    fn custom_http_headers(&self) -> &[(String, String)] {
+        self.http_headers
+            .get_or_init(|| load_registry_http_headers(self.config.docker_config_dir.as_deref()))
+    }
+
     fn credentials_for(&self, registry: &str) -> Option<Credentials> {
         let key = server_auth_key(registry);
         let mut memo = self.creds_memo.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = memo.get(&key) {
             return found.clone();
         }
-        let loaded = load_registry_credentials(registry, self.config.docker_config_dir.as_deref());
+        let prefer_http = !is_docker_hub(registry) && self.config.is_insecure(registry);
+        let loaded = load_registry_credentials_inner(
+            registry,
+            self.config.docker_config_dir.as_deref(),
+            !self.config.disable_credential_helpers,
+            prefer_http,
+            Some(&self.helper_list_memo),
+        );
         memo.insert(key, loaded.clone());
         loaded
     }
@@ -2388,6 +2803,13 @@ impl RegistryClient {
             if let Some(len) = content_length {
                 req = req.header("Content-Length", &len.to_string());
             }
+            if send_auth {
+                for (k, v) in self.custom_http_headers() {
+                    if !k.eq_ignore_ascii_case("content-type") {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+            }
             if let Some(a) = auth.filter(|_| send_auth) {
                 req = req.header("Authorization", a);
             }
@@ -2456,6 +2878,13 @@ impl RegistryClient {
                 }
                 for (k, v) in headers {
                     req = req.header(*k, *v);
+                }
+                if keep_auth {
+                    for (k, v) in self.custom_http_headers() {
+                        if !headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
                 }
                 if let Some(a) = auth.filter(|_| keep_auth) {
                     req = req.header("Authorization", a);
@@ -2551,6 +2980,23 @@ impl RegistryClient {
             return Ok((tok, Some(until)));
         }
 
+        let get_with_basic = |basic_hdr: Option<String>| {
+            let mut query: Vec<(&str, &str)> = Vec::new();
+            if !service.is_empty() {
+                query.push(("service", service));
+            }
+            if !scope.is_empty() {
+                query.push(("scope", scope));
+            }
+            if let Some(c) = creds
+                && !c.username.is_empty()
+            {
+                query.push(("account", c.username.as_str()));
+            }
+            self.send_following(false, realm, api_host, basic_hdr.as_deref(), &[], &query)
+                .map_err(|e| Error::Io(io::Error::other(e.to_string())))
+        };
+
         let mut resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
             let mut form = vec![
                 ("grant_type", "refresh_token"),
@@ -2564,34 +3010,28 @@ impl RegistryClient {
                 form.push(("scope", scope));
             }
             let body_bytes = form_urlencoded(&form);
-            self.send_body_following(
-                BodyMethod::Post,
-                realm,
-                api_host,
-                None,
-                false,
-                Some("application/x-www-form-urlencoded"),
-                Some(body_bytes.len() as u64),
-                RewindBody::Bytes(&body_bytes),
-            )
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+            let post_resp = self
+                .send_body_following(
+                    BodyMethod::Post,
+                    realm,
+                    api_host,
+                    None,
+                    false,
+                    Some("application/x-www-form-urlencoded"),
+                    Some(body_bytes.len() as u64),
+                    RewindBody::Bytes(&body_bytes),
+                )
+                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+            if matches!(post_resp.status().as_u16(), 400 | 401 | 403 | 404 | 405)
+                && let Some(basic_hdr) = c.basic_or_token_header()
+            {
+                drain_body(post_resp);
+                get_with_basic(Some(basic_hdr))?
+            } else {
+                post_resp
+            }
         } else {
-            let mut query: Vec<(&str, &str)> = Vec::new();
-            if !service.is_empty() {
-                query.push(("service", service));
-            }
-            if !scope.is_empty() {
-                query.push(("scope", scope));
-            }
-            let mut basic = None;
-            if let Some(c) = creds {
-                if !c.username.is_empty() {
-                    query.push(("account", c.username.as_str()));
-                }
-                basic = c.basic_header();
-            }
-            self.send_following(false, realm, api_host, basic.as_deref(), &[], &query)
-                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+            get_with_basic(creds.and_then(Credentials::basic_header))?
         };
 
         let status = resp.status().as_u16();
@@ -2657,7 +3097,7 @@ impl RegistryClient {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&host_key)
         {
-            return creds.and_then(Credentials::basic_header);
+            return creds.and_then(Credentials::basic_or_token_header);
         }
         let (realm, service) = REALM_CACHE
             .lock()
@@ -2728,7 +3168,7 @@ impl RegistryClient {
                     AuthChallenge::Basic => {
                         let basic = creds
                             .as_ref()
-                            .and_then(Credentials::basic_header)
+                            .and_then(Credentials::basic_or_token_header)
                             .ok_or_else(|| {
                                 Error::NotFound(format!(
                                     "authentication required for {rref} (Basic)"
@@ -5084,6 +5524,331 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
             waiter.join().unwrap().unwrap();
         });
         assert!(store.find_layer(&layer.diff_id).unwrap().is_some());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_helpers_url_variants_list_wildcards_hub_split_and_oauth_fallback() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "kf-cred-helper-suite-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let write_helper = |name: &str, script: &str| {
+            let p = bin_dir.join(format!("docker-credential-{name}"));
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Helper 1 (`mockstore`): stores `https://dhi.io` (without `auths` stub),
+        // `https://listed.example.io:8443/v2/custom` (only discoverable via `list`),
+        // and Docker Hub `https://index.docker.io/v1/refresh-token` with non-`<token>` Username.
+        // Also verifies augmented PATH includes `bin_dir` by calling a sibling tool `helper-subtool`.
+        let subtool = bin_dir.join("helper-subtool");
+        fs::write(&subtool, "#!/bin/sh\nprintf 'subtool-ok'\n").unwrap();
+        fs::set_permissions(&subtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_helper(
+            "mockstore",
+            "#!/bin/sh\n\
+             set -eu\n\
+             [ \"$(helper-subtool)\" = \"subtool-ok\" ] || exit 1\n\
+             case \"${1:-}\" in\n\
+               list)\n\
+                 printf '%s' '{\"https://dhi.io\":\"dhi-user\",\"https://listed.example.io:8443/v2/custom\":\"list-user\",\"https://index.docker.io/v1/refresh-token\":\"hub-sso-user\"}'\n\
+                 ;;\n\
+               get)\n\
+                 key=$(cat)\n\
+                 case \"$key\" in\n\
+                   'https://dhi.io') printf '%s' '{\"Username\":\"dhi-user\",\"Secret\":\"dhi-secret\"}' ;;\n\
+                   'https://listed.example.io:8443/v2/custom') printf '%s' '{\"Username\":\"list-user\",\"Secret\":\"list-secret\"}' ;;\n\
+                   'https://index.docker.io/v1/refresh-token') printf '%s' '{\"Username\":\"hub-sso-user\",\"Secret\":\"oauth-refresh-jwt\"}' ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n\
+                 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+        );
+
+        // Helper 2 (`mockwild`): dynamic non-listing helper (`list` exits 1), echoes queried server.
+        write_helper(
+            "mockwild",
+            "#!/bin/sh\n\
+             [ \"${1:-}\" = \"get\" ] || exit 1\n\
+             key=$(cat)\n\
+             case \"$key\" in\n\
+               'https://123456.dkr.ecr.us-east-1.amazonaws.com/v2/') printf '%s' '{\"Username\":\"AWS\",\"Secret\":\"ecr-specific-tok\"}' ;;\n\
+               'us-docker.pkg.dev') printf '%s' '{\"Username\":\"_json_key\",\"Secret\":\"gcp-tok\"}' ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+        );
+        write_helper(
+            "mockawsbroad",
+            "#!/bin/sh\n\
+             printf '%s' '{\"Username\":\"AWS\",\"Secret\":\"wrong-broad-tok\"}'\n",
+        );
+
+        // Helper 3 (`mockhubpat`): returns Docker Desktop `access-token` split key.
+        write_helper(
+            "mockhubpat",
+            "#!/bin/sh\n\
+             [ \"${1:-}\" = \"get\" ] || exit 1\n\
+             key=$(cat)\n\
+             if [ \"$key\" = \"https://index.docker.io/v1/access-token\" ]; then\n\
+               printf '%s' '{\"Username\":\"pat-user\",\"Secret\":\"dckr_pat_123\"}'\n\
+             else\n\
+               exit 1\n\
+             fi\n",
+        );
+
+        fs::write(
+            root.join("config.json"),
+            serde_json::to_vec(&json!({
+                "credsStore": "mockstore",
+                "credHelpers": {
+                    "*.pkg.dev": "mockwild",
+                    "*.amazonaws.com": "mockawsbroad",
+                    "https://*.dkr.ecr.us-east-1.amazonaws.com": "mockwild",
+                    "docker.io": "mockhubpat"
+                },
+                "auths": {
+                    "inline.example.io": {},
+                    "https://inline.example.io/v2/": {
+                        "auth": b64::encode(b"inline-u:inline-p")
+                    }
+                },
+                "HttpHeaders": {
+                    "X-Custom-Client": "forge-test",
+                    "Authorization": "Bearer must-be-filtered",
+                    "Host": "evil.example.com",
+                    "X-Bad-CRLF": "line1\r\nline2"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. `credsStore` resolves `https://dhi.io` even with no `auths` entry for `dhi.io`.
+        let dhi = load_registry_credentials("dhi.io", Some(&root)).unwrap();
+        assert_eq!(dhi.username, "dhi-user");
+        assert_eq!(dhi.password, "dhi-secret");
+
+        // 2. `credsStore` falls back to `<helper> list` for custom stored server URLs.
+        let listed = load_registry_credentials("listed.example.io:8443", Some(&root)).unwrap();
+        assert_eq!(listed.username, "list-user");
+        assert_eq!(listed.password, "list-secret");
+
+        // 3. `credHelpers` supports `*.domain` wildcards, enforces dot boundary, and picks longest suffix.
+        let gcp = load_registry_credentials("us-docker.pkg.dev", Some(&root)).unwrap();
+        assert_eq!(gcp.username, "_json_key");
+        assert_eq!(gcp.password, "gcp-tok");
+        assert!(load_registry_credentials("evilpkg.dev", Some(&root)).is_none());
+
+        let ecr =
+            load_registry_credentials("123456.dkr.ecr.us-east-1.amazonaws.com", Some(&root))
+                .unwrap();
+        assert_eq!(ecr.password, "ecr-specific-tok");
+
+        // 4. Docker Hub `access-token` (`credHelpers`) and `refresh-token` (`credsStore` SSO).
+        let hub_pat = load_registry_credentials("docker.io", Some(&root)).unwrap();
+        assert_eq!(hub_pat.username, "pat-user");
+        assert_eq!(hub_pat.password, "dckr_pat_123");
+        assert!(hub_pat.identity_token.is_empty());
+
+        let sso_dir = root.join("sso");
+        fs::create_dir_all(sso_dir.join("bin")).unwrap();
+        fs::copy(
+            bin_dir.join("docker-credential-mockstore"),
+            sso_dir.join("bin/docker-credential-mockstore"),
+        )
+        .unwrap();
+        fs::copy(&subtool, sso_dir.join("bin/helper-subtool")).unwrap();
+        fs::write(
+            sso_dir.join("config.json"),
+            b"{\"credsStore\":\"mockstore\",\"auths\":{\"https://index.docker.io/v1/\":{}}}",
+        )
+        .unwrap();
+        let hub_sso = load_registry_credentials("index.docker.io", Some(&sso_dir)).unwrap();
+        assert_eq!(hub_sso.username, "hub-sso-user");
+        assert_eq!(hub_sso.identity_token, "oauth-refresh-jwt");
+        assert!(hub_sso.password.is_empty());
+
+        // 5. Multiple matching `auths` keys skip empty `{}` stub to find populated entry.
+        let inl = load_registry_credentials("inline.example.io", Some(&root)).unwrap();
+        assert_eq!(inl.username, "inline-u");
+        assert_eq!(inl.password, "inline-p");
+
+        // 6. `daemon.json` `insecure-registries` & `HttpHeaders` filtering + OAuth2 POST->GET fallback.
+        let daemon_json = root.join("daemon.json");
+        fs::write(
+            &daemon_json,
+            b"{\"insecure-registries\":[\"http://reg.corp.example:5000/\"]}",
+        )
+        .unwrap();
+        let mut reg_cfg = RegistryConfig {
+            docker_config_dir: Some(root.clone()),
+            ..RegistryConfig::default()
+        };
+        reg_cfg.add_daemon_json(&daemon_json);
+        assert!(reg_cfg.is_insecure("reg.corp.example:5000"));
+        assert!(!reg_cfg.is_insecure("docker.io"));
+
+        let headers = load_registry_http_headers(Some(&root));
+        assert_eq!(
+            headers,
+            vec![("X-Custom-Client".to_owned(), "forge-test".to_owned())]
+        );
+
+        // Live Bearer server that rejects OAuth2 `POST /token` with 405 and accepts `GET /token` Basic `<token>:tok-secret`,
+        // while verifying `X-Custom-Client: forge-test` arrives on registry requests.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        write_helper(
+            "mocktok",
+            "#!/bin/sh\nprintf '%s' '{\"Username\":\"<token>\",\"Secret\":\"tok-secret\"}'\n",
+        );
+        let tok_dir = root.join("tokcfg");
+        fs::create_dir_all(tok_dir.join("bin")).unwrap();
+        fs::copy(
+            bin_dir.join("docker-credential-mocktok"),
+            tok_dir.join("bin/docker-credential-mocktok"),
+        )
+        .unwrap();
+        fs::write(
+            tok_dir.join("config.json"),
+            serde_json::to_vec(&json!({
+                "credsStore": "mocktok",
+                "HttpHeaders": { "X-Custom-Client": "forge-test" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg_blob = br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
+        let cfg_digest = Digest::of(cfg_blob);
+        let man_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": { "mediaType": OCI_CONFIG, "digest": cfg_digest.as_str(), "size": cfg_blob.len() },
+            "layers": []
+        }))
+        .unwrap();
+        let saw_custom_hdr = Arc::new(AtomicBool::new(false));
+        let saw_post_405 = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_hdr_c = Arc::clone(&saw_custom_hdr);
+        let saw_post_c = Arc::clone(&saw_post_405);
+        let stop_c = Arc::clone(&stop);
+        let cfg_digest_srv = cfg_digest.clone();
+        let want_basic = format!("Basic {}", b64::encode(b"<token>:tok-secret"));
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if req
+                            .lines()
+                            .any(|l| l.eq_ignore_ascii_case("x-custom-client: forge-test"))
+                        {
+                            saw_hdr_c.store(true, Ordering::SeqCst);
+                        }
+                        let has_bearer = req
+                            .lines()
+                            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer issued-jwt"));
+                        let has_basic = req.lines().any(|l| {
+                            l.to_ascii_lowercase()
+                                == format!("authorization: {}", want_basic.to_ascii_lowercase())
+                        });
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first.starts_with("POST /token ") {
+                            saw_post_c.store(true, Ordering::SeqCst);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first.starts_with("GET /token") {
+                            if has_basic {
+                                let body = b"{\"token\":\"issued-jwt\"}";
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = s.write_all(hdr.as_bytes());
+                                let _ = s.write_all(body);
+                            } else {
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        } else if !has_bearer {
+                            let hdr = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                        } else if first.starts_with("GET /v2/app/manifests/v1 ") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {OCI_MANIFEST}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                man_bytes.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&man_bytes);
+                        } else if first.starts_with(&format!("GET /v2/app/blobs/{cfg_digest_srv} ")) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                cfg_blob.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(cfg_blob);
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = RegistryClient::new(RegistryConfig {
+            docker_config_dir: Some(tok_dir),
+            ..RegistryConfig::default()
+        });
+        let (resolved, got_cfg) = client
+            .resolve_image(
+                &format!("{addr}/app:v1"),
+                &Platform {
+                    os: "linux".into(),
+                    architecture: "amd64".into(),
+                    variant: String::new(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(resolved.config_digest, cfg_digest);
+        assert_eq!(got_cfg, cfg_blob);
+        assert!(saw_post_405.load(Ordering::SeqCst));
+        assert!(saw_custom_hdr.load(Ordering::SeqCst));
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();

@@ -106,8 +106,18 @@ struct RunningWorker {
 
 impl RunningWorker {
     fn start(tag: &str) -> (RunningWorker, PathBuf) {
+        Self::start_with_docker_config(tag, None)
+    }
+
+    fn start_with_docker_config(
+        tag: &str,
+        docker_config: Option<&Path>,
+    ) -> (RunningWorker, PathBuf) {
         let dir = TempDir::new(&format!("worker-{tag}"));
         let state = dir.path().join("state");
+        let default_docker = dir.path().join("empty-docker");
+        fs::create_dir_all(&default_docker).unwrap();
+        let cfg_dir = docker_config.unwrap_or(&default_docker);
         // Plant a stale file under `state/tmp` to verify startup sweep removes it.
         fs::create_dir_all(state.join("tmp")).unwrap();
         fs::write(state.join("tmp/stale-spool"), b"leftover").unwrap();
@@ -124,6 +134,7 @@ impl RunningWorker {
                 "--state",
                 state.to_str().unwrap(),
             ])
+            .env("DOCKER_CONFIG", cfg_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1023,6 +1034,233 @@ COPY --from=build /a.txt /x
         vec![default_expected]
     );
 
+    let sock = worker.connect();
+    rpc::send_frame(&sock, &json!({"op": "shutdown"}), &[]).unwrap();
+    let (ack, _) = rpc::recv_frame(&sock).unwrap().unwrap();
+    assert_eq!(ack["ok"], true);
+    assert!(worker.child.wait().unwrap().success());
+}
+
+#[test]
+fn worker_rpc_authenticated_registry_creds_store_and_pinned_syntax() {
+    use std::net::TcpListener;
+
+    let host = host_linux();
+    let base_tar = tar_of(&[
+        ("etc/", b""),
+        ("etc/passwd", b"root:x:0:0::/root:/bin/sh\n"),
+        ("usr/", b""),
+        ("usr/bin/", b""),
+        ("usr/bin/uv", b"#!/bin/sh\necho uv\n"),
+    ]);
+    let base_gz = {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&base_tar).unwrap();
+        e.finish().unwrap()
+    };
+    let layer_diff_id = Digest::of(&base_tar);
+    let layer_digest = Digest::of(&base_gz);
+    let cfg_bytes = serde_json::to_vec(&json!({
+        "architecture": host.architecture,
+        "os": host.os,
+        "config": { "Env": ["PATH=/usr/bin:/bin"] },
+        "rootfs": { "type": "layers", "diff_ids": [layer_diff_id.as_str()] }
+    }))
+    .unwrap();
+    let cfg_digest = Digest::of(&cfg_bytes);
+    let man_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_digest.as_str(),
+            "size": cfg_bytes.len()
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+            "digest": layer_digest.as_str(),
+            "size": base_gz.len()
+        }]
+    }))
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let want_basic = format!("Basic {}", b64::encode(b"dhi-user:dhi-secret"));
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let has_bearer = req
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case("authorization: Bearer dhi-valid-jwt"));
+                    let has_basic = req.lines().any(|l| {
+                        l.to_ascii_lowercase()
+                            == format!("authorization: {}", want_basic.to_ascii_lowercase())
+                    });
+                    if first.starts_with("GET /v2/ ") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if first.starts_with("GET /token") {
+                        if has_basic {
+                            let body = b"{\"token\":\"dhi-valid-jwt\"}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(body);
+                        } else {
+                            let body = b"{\"details\":\"incorrect username or password\"}";
+                            let hdr = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(body);
+                        }
+                    } else if !has_bearer {
+                        let hdr = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"dhi.io\",scope=\"repository:uv:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                    } else if first.starts_with("GET /v2/uv/manifests/0.13.7 ") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            man_bytes.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&man_bytes);
+                    } else if first.starts_with(&format!("GET /v2/uv/blobs/{cfg_digest} ")) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            cfg_bytes.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&cfg_bytes);
+                    } else if first.starts_with(&format!("GET /v2/uv/blobs/{layer_digest} ")) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            base_gz.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&base_gz);
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Configure `credsStore: "mockkeychain"` with empty `auths: {}` and helper stored under `http://<addr>`.
+    let docker_cfg = TempDir::new("worker-creds-cfg");
+    let bin_dir = docker_cfg.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let helper_path = bin_dir.join("docker-credential-mockkeychain");
+    let helper_script = format!(
+        "#!/bin/sh\n\
+         case \"${{1:-}}\" in\n\
+           list) printf '%s' '{{\"http://{addr}\":\"dhi-user\"}}' ;;\n\
+           get)\n\
+             key=$(cat)\n\
+             if [ \"$key\" = \"http://{addr}\" ]; then\n\
+               printf '%s' '{{\"Username\":\"dhi-user\",\"Secret\":\"dhi-secret\"}}'\n\
+             else\n\
+               exit 1\n\
+             fi\n\
+             ;;\n\
+           *) exit 1 ;;\n\
+         esac\n"
+    );
+    fs::write(&helper_path, helper_script).unwrap();
+    fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        docker_cfg.path().join("config.json"),
+        b"{\"credsStore\":\"mockkeychain\",\"auths\":{}}",
+    )
+    .unwrap();
+
+    let (mut worker, state_dir) =
+        RunningWorker::start_with_docker_config("creds-syntax", Some(docker_cfg.path()));
+    // MockKiriEngine has NO images in its local OCI layout (`&[]`), so `resolve_image` fails!
+    let engine_dir = TempDir::new("mock-kiri-creds");
+    let engine = MockKiriEngine::new(engine_dir.path(), &[]);
+
+    let ctx_dir = TempDir::new("rpc-creds-ctx");
+    let ctx = ctx_dir.path().canonicalize().unwrap();
+    fs::write(ctx.join("hello.py"), b"print('from dhi')\n").unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        format!(
+            "# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e\n\
+             FROM {addr}/uv:0.13.7\n\
+             COPY hello.py /app/hello.py\n"
+        ),
+    )
+    .unwrap();
+
+    let sock = worker.connect();
+    let (cancel_r, _cancel_w) = std::io::pipe().unwrap();
+    let flag = AtomicBool::new(false);
+    rpc::send_frame(
+        &sock,
+        &json!({
+            "op": "build",
+            "ask": {
+                "context": ctx.to_str().unwrap(),
+                "tags": ["dhi-app:latest"],
+            },
+            "caller": null,
+            "refused": [state_dir.to_str().unwrap()],
+            "host": {
+                "os": host.os,
+                "architecture": host.architecture,
+                "variant": host.variant,
+            },
+            "verify_layers": true,
+        }),
+        &[cancel_r.as_raw_fd()],
+    )
+    .unwrap();
+    drop(cancel_r);
+
+    let (done, _stream, _warnings) = engine.serve_build(&sock, &flag);
+    assert_eq!(
+        done["done"], "built",
+        "expected built without fallback, got: {done:?}"
+    );
+    let img_id = Digest::parse(done["id"].as_str().unwrap()).unwrap();
+    let recorded = engine.store.image(&img_id).expect("image recorded");
+    let layer_ids: Vec<String> = recorded["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(layer_ids.len(), 2, "base layer + COPY layer");
+    assert!(
+        engine.store.find_layer(&layer_diff_id).unwrap().is_some(),
+        "private base layer must be imported into engine store"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
     let sock = worker.connect();
     rpc::send_frame(&sock, &json!({"op": "shutdown"}), &[]).unwrap();
     let (ack, _) = rpc::recv_frame(&sock).unwrap().unwrap();

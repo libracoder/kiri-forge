@@ -34,11 +34,26 @@ pub(super) fn before_plan(dockerfile: &[u8], opts: &Options, runs: &[crate::port
     None
 }
 
-/// `docker/dockerfile:1`, `:1.N` or `:1.N.M` no newer than the frontend
-/// BuildKit v0.33.1 has built in (1.27.1): the one this builder ports.
+/// `docker/dockerfile:1`, `:1.N` or `:1.N.M` (with an optional `@sha256:...`
+/// digest pin) no newer than the frontend BuildKit v0.33.1 has built in
+/// (1.27.1): the one this builder ports.
 fn builtin_frontend(v: &str) -> bool {
     let v = v.trim();
-    let Some(tag) = v.strip_prefix("docker/dockerfile:").or_else(|| v.strip_prefix("docker.io/docker/dockerfile:")) else { return false };
+    let Some(rest) = [
+        "docker/dockerfile:",
+        "docker.io/docker/dockerfile:",
+        "index.docker.io/docker/dockerfile:",
+        "registry-1.docker.io/docker/dockerfile:",
+    ]
+    .into_iter()
+    .find_map(|p| v.strip_prefix(p)) else {
+        return false;
+    };
+    let tag = match rest.split_once('@') {
+        Some((tag, digest)) if crate::ports::Digest::parse(digest).is_ok() => tag,
+        Some(_) => return false,
+        None => rest,
+    };
     let parts: Vec<&str> = tag.split('.').collect();
     let n: Vec<u32> = match parts.iter().map(|p| p.parse::<u32>()).collect::<Result<Vec<_>, _>>() {
         Ok(n) if !n.is_empty() && n.len() <= 3 => n,
@@ -198,10 +213,33 @@ mod tests {
 
     #[test]
     fn the_built_in_frontend_by_syntax() {
-        for v in ["docker/dockerfile:1", "docker/dockerfile:1.4", "docker/dockerfile:1.27", "docker/dockerfile:1.27.1", "docker.io/docker/dockerfile:1"] {
+        for v in [
+            "docker/dockerfile:1",
+            "docker/dockerfile:1.4",
+            "docker/dockerfile:1.27",
+            "docker/dockerfile:1.27.1",
+            "docker.io/docker/dockerfile:1",
+            "index.docker.io/docker/dockerfile:1",
+            "registry-1.docker.io/docker/dockerfile:1.27.1",
+            "docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "docker.io/docker/dockerfile:1.7.0@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "index.docker.io/docker/dockerfile:1.27.1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+        ] {
             assert!(builtin_frontend(v), "{v}");
         }
-        for v in ["docker/dockerfile:1.28", "docker/dockerfile:1.27.2", "docker/dockerfile:1-labs", "docker/dockerfile:latest", "docker/dockerfile@sha256:00", "example/frontend:1"] {
+        for v in [
+            "docker/dockerfile:1.28",
+            "docker/dockerfile:1.28@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "docker/dockerfile:1.27.2",
+            "docker/dockerfile:1-labs",
+            "docker/dockerfile:1-labs@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "docker/dockerfile:latest",
+            "docker/dockerfile@sha256:00",
+            "docker/dockerfile@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "docker/dockerfile:1@sha256:00",
+            "docker/dockerfile:1@md5:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e",
+            "example/frontend:1",
+        ] {
             assert!(!builtin_frontend(v), "{v}");
         }
     }
