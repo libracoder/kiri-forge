@@ -2157,7 +2157,9 @@ impl<'a> Driver<'a, '_> {
         let folder = outcome.changes.ok_or_else(failed)?;
         let mode = if self.opts.no_cache && !self.opts.verify_layers && !self.opts.export_cache {
             match self.current_stage {
-                Some(i) if !self.exported_stages.contains(&i) => ports::StepLayerMode::Ephemeral,
+                Some(i) if !self.exported_stages.contains(&i) && self.ports.store.can_read_ephemeral_layers() => {
+                    ports::StepLayerMode::Ephemeral
+                }
                 Some(_) => ports::StepLayerMode::Pipelined,
                 None => ports::StepLayerMode::Persistent,
             }

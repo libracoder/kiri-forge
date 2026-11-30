@@ -188,6 +188,9 @@ struct MockKiriEngine {
     xattrs_seen: Mutex<Vec<String>>,
     host_bind_fds_seen: AtomicUsize,
     slow_step_started: Arc<AtomicBool>,
+    step_modes: Mutex<Vec<String>>,
+    ephemeral_layers: Mutex<Vec<String>>,
+    allow_ephemeral_reads: AtomicBool,
 }
 
 impl MockKiriEngine {
@@ -207,6 +210,9 @@ impl MockKiriEngine {
             xattrs_seen: Mutex::new(Vec::new()),
             host_bind_fds_seen: AtomicUsize::new(0),
             slow_step_started: Arc::new(AtomicBool::new(false)),
+            step_modes: Mutex::new(Vec::new()),
+            ephemeral_layers: Mutex::new(Vec::new()),
+            allow_ephemeral_reads: AtomicBool::new(true),
         }
     }
 
@@ -304,11 +310,23 @@ impl MockKiriEngine {
         }
         if let Some(p) = frame.get("diff_id") {
             let l = LayerId(p["layer"].as_str().unwrap().to_owned());
+            if !self.allow_ephemeral_reads.load(Ordering::SeqCst)
+                && self.ephemeral_layers.lock().unwrap().contains(&l.0)
+            {
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )));
+            }
             let d = self.store.diff_id(&l)?;
             return Ok((json!({"diff_id": d.as_str()}), Vec::new()));
         }
         if let Some(p) = frame.get("layer_file") {
             let l = LayerId(p["layer"].as_str().unwrap().to_owned());
+            if !self.allow_ephemeral_reads.load(Ordering::SeqCst)
+                && self.ephemeral_layers.lock().unwrap().contains(&l.0)
+            {
+                return Ok((json!({"path": null}), Vec::new()));
+            }
             let path = if self.store.diff_id(&l).is_ok() {
                 Some(self.store.layer_path_of(&l))
             } else {
@@ -321,6 +339,13 @@ impl MockKiriEngine {
         }
         if let Some(p) = frame.get("open_layer") {
             let l = LayerId(p["layer"].as_str().unwrap().to_owned());
+            if !self.allow_ephemeral_reads.load(Ordering::SeqCst)
+                && self.ephemeral_layers.lock().unwrap().contains(&l.0)
+            {
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )));
+            }
             let d = self.store.diff_id(&l)?;
             let path = self.store.layer_path_of(&l);
             let f = File::open(&path)?;
@@ -387,6 +412,8 @@ impl MockKiriEngine {
             return Ok((json!({"layer": id.0}), Vec::new()));
         }
         if let Some(p) = frame.get("take_step_layer") {
+            let mode = p["mode"].as_str().unwrap_or("persistent").to_owned();
+            self.step_modes.lock().unwrap().push(mode.clone());
             let folder_path = PathBuf::from(p["folder"].as_str().unwrap());
             let removals = if p["removals"].is_object() {
                 Removals::Listed {
@@ -419,6 +446,9 @@ impl MockKiriEngine {
                 },
                 &lower,
             )?;
+            if mode == "ephemeral" {
+                self.ephemeral_layers.lock().unwrap().push(nl.id.0.clone());
+            }
             return Ok((json!({"layer": nl.id.0, "folder_times": []}), Vec::new()));
         }
         if let Some(p) = frame.get("record_image") {
@@ -906,4 +936,96 @@ RUN --mount=type=bind,source=src,target=/mnt/src echo compiling && touch /app/bu
         !worker.socket.exists(),
         "worker must unlink its socket on clean shutdown"
     );
+}
+
+#[test]
+fn worker_rpc_ephemeral_layer_files_capability() {
+    let (mut worker, state_dir) = RunningWorker::start("eph-cap");
+    let engine_dir = TempDir::new("mock-kiri-eph");
+    let engine = MockKiriEngine::new(
+        engine_dir.path(),
+        &[base_image("docker.io/library/alpine:3.20")],
+    );
+    engine.runner.script(
+        &["/bin/sh", "-c", "echo hi > /a.txt"],
+        Script {
+            exit_code: 0,
+            output: Vec::new(),
+            files: vec![("a.txt".into(), b"hi\n".to_vec())],
+            removed: Vec::new(),
+            opaque: Vec::new(),
+            millis: 0,
+        },
+    );
+
+    let ctx_dir = TempDir::new("rpc-eph-ctx");
+    let ctx = ctx_dir.path().canonicalize().unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        "\
+FROM alpine:3.20 AS build
+RUN echo hi > /a.txt
+FROM scratch
+COPY --from=build /a.txt /x
+",
+    )
+    .unwrap();
+
+    let host = host_linux();
+    let run_case = |eph_flag: Option<bool>, allow_reads: bool| -> Vec<String> {
+        engine
+            .allow_ephemeral_reads
+            .store(allow_reads, Ordering::SeqCst);
+        engine.step_modes.lock().unwrap().clear();
+        engine.ephemeral_layers.lock().unwrap().clear();
+        let sock = worker.connect();
+        let (cancel_r, _cancel_w) = std::io::pipe().unwrap();
+        let flag = AtomicBool::new(false);
+        let mut req = json!({
+            "op": "build",
+            "ask": {
+                "context": ctx.to_str().unwrap(),
+                "no_cache": true,
+            },
+            "caller": null,
+            "refused": [state_dir.to_str().unwrap()],
+            "host": {
+                "os": host.os,
+                "architecture": host.architecture,
+                "variant": host.variant,
+            },
+            "verify_layers": false,
+        });
+        if let Some(v) = eph_flag {
+            req["ephemeral_layer_files"] = json!(v);
+        }
+        rpc::send_frame(&sock, &req, &[cancel_r.as_raw_fd()]).unwrap();
+        drop(cancel_r);
+        let (done, _, _) = engine.serve_build(&sock, &flag);
+        assert_eq!(done["done"], "built", "case {eph_flag:?} failed: {done:?}");
+        engine.step_modes.lock().unwrap().clone()
+    };
+
+    // 1. Explicit false: must avoid `"ephemeral"` even under `--no-cache`.
+    assert_eq!(run_case(Some(false), false), vec!["pipelined"]);
+
+    // 2. Explicit true: uses `"ephemeral"` on every OS once the engine advertises support.
+    assert_eq!(run_case(Some(true), true), vec!["ephemeral"]);
+
+    // 3. Omitted (Kiri 0.3.0): defaults to `cfg!(target_os = "linux")`.
+    let default_expected = if cfg!(target_os = "linux") {
+        "ephemeral"
+    } else {
+        "pipelined"
+    };
+    assert_eq!(
+        run_case(None, cfg!(target_os = "linux")),
+        vec![default_expected]
+    );
+
+    let sock = worker.connect();
+    rpc::send_frame(&sock, &json!({"op": "shutdown"}), &[]).unwrap();
+    let (ack, _) = rpc::recv_frame(&sock).unwrap().unwrap();
+    assert_eq!(ack["ok"], true);
+    assert!(worker.child.wait().unwrap().success());
 }

@@ -742,6 +742,12 @@ pub trait LayerStore: Send + Sync {
         false
     }
 
+    /// Returns `false` when [`StepLayerMode::Ephemeral`] step layers cannot yet
+    /// be read or viewed outside the step runner.
+    fn can_read_ephemeral_layers(&self) -> bool {
+        true
+    }
+
     /// The merged root of `layers` (bottom first) as a folder to read. The
     /// default holds it as a manifest built from the layer tars' headers
     /// ([`tree_view`]): owners, modes, times, xattrs and special files whole

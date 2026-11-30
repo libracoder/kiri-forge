@@ -1376,6 +1376,9 @@ fn built_all_layer_diff_ids_skips_ephemeral_layers() {
         fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
             self.flagged.lock().unwrap().contains(layer) || self.inner.is_ephemeral_layer(layer)
         }
+        fn can_read_ephemeral_layers(&self) -> bool {
+            self.inner.can_read_ephemeral_layers()
+        }
         fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
             self.inner.read_layer(layer, out)
         }
@@ -1480,4 +1483,280 @@ COPY --from=builder /work/artifact.txt /artifact.txt
             "ephemeral builder layer {eph_digest} leaked into Built::all_layer_diff_ids (M2)"
         );
     }
+}
+
+#[test]
+fn no_cache_multistage_builds_guard_unreadable_ephemeral_layers() {
+    use kiri_forge::ports::{
+        CopyLayer, FolderTime, ImageRecord, LayerId, LayerStore, NewLayer, PreviousLayer, RootView,
+        StepLayerMode,
+    };
+    use kiri_forge::splice::{Bodies, Run};
+    use support::runner::{FakeRunner, Script};
+
+    struct EphemeralGuardStore {
+        inner: LocalStore,
+        readable: bool,
+        ephemeral: Mutex<Vec<LayerId>>,
+        modes: Mutex<Vec<StepLayerMode>>,
+        unreadable_touches: AtomicUsize,
+    }
+
+    impl EphemeralGuardStore {
+        fn new(inner: LocalStore, readable: bool) -> Self {
+            Self {
+                inner,
+                readable,
+                ephemeral: Mutex::new(Vec::new()),
+                modes: Mutex::new(Vec::new()),
+                unreadable_touches: AtomicUsize::new(0),
+            }
+        }
+
+        fn is_unreadable_ephemeral(&self, layer: &LayerId) -> bool {
+            !self.readable && self.ephemeral.lock().unwrap().contains(layer)
+        }
+
+        fn check_readable(&self, layer: &LayerId) -> Result<(), Error> {
+            if self.is_unreadable_ephemeral(layer) {
+                self.unreadable_touches.fetch_add(1, Ordering::SeqCst);
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl LayerStore for EphemeralGuardStore {
+        fn can_read_ephemeral_layers(&self) -> bool {
+            self.readable
+        }
+        fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+            self.ephemeral.lock().unwrap().contains(layer) || self.inner.is_ephemeral_layer(layer)
+        }
+        fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+            self.inner.find_layer(diff_id)
+        }
+        fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
+            self.check_readable(layer)?;
+            self.inner.diff_id(layer)
+        }
+        fn layer_file(&self, layer: &LayerId) -> Option<std::path::PathBuf> {
+            if self.is_unreadable_ephemeral(layer) {
+                self.unreadable_touches.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            self.inner.layer_file(layer)
+        }
+        fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
+            self.check_readable(layer)?;
+            self.inner.read_layer(layer, out)
+        }
+        fn take_step_layer(
+            &self,
+            folder: WritableFolder,
+            lower: &[LayerId],
+        ) -> Result<NewLayer, Error> {
+            self.take_step_layer_mode(folder, lower, StepLayerMode::Persistent)
+        }
+        fn take_step_layer_mode(
+            &self,
+            folder: WritableFolder,
+            lower: &[LayerId],
+            mode: StepLayerMode,
+        ) -> Result<NewLayer, Error> {
+            self.modes.lock().unwrap().push(mode);
+            let nl = self.inner.take_step_layer_mode(folder, lower, mode)?;
+            if mode == StepLayerMode::Ephemeral {
+                self.ephemeral.lock().unwrap().push(nl.id.clone());
+            }
+            Ok(nl)
+        }
+        fn take_copy_layer(&self, copy: CopyLayer) -> Result<NewLayer, Error> {
+            self.inner.take_copy_layer(copy)
+        }
+        fn take_copy_layer_from(
+            &self,
+            copy: CopyLayer,
+            previous: Option<PreviousLayer>,
+        ) -> Result<(NewLayer, Option<Bodies>), Error> {
+            self.inner.take_copy_layer_from(copy, previous)
+        }
+        fn take_copy_layer_patched(
+            &self,
+            copy: &CopyLayer,
+            previous: PreviousLayer,
+            runs: &[Run],
+        ) -> Result<(NewLayer, Option<Bodies>), Error> {
+            self.inner.take_copy_layer_patched(copy, previous, runs)
+        }
+        fn import_layer(
+            &self,
+            diff_id: &Digest,
+            fill: &mut dyn FnMut(&mut dyn Write) -> Result<(), Error>,
+        ) -> Result<LayerId, Error> {
+            self.inner.import_layer(diff_id, fill)
+        }
+        fn record_image(&self, image: ImageRecord) -> Result<Digest, Error> {
+            self.inner.record_image(image)
+        }
+        fn root_view(
+            &self,
+            layers: &[LayerId],
+            times: &[&[FolderTime]],
+            work: &Path,
+        ) -> Result<RootView, Error> {
+            for l in layers {
+                self.check_readable(l)?;
+            }
+            self.inner.root_view(layers, times, work)
+        }
+    }
+
+    let dir = TempDir::new("issue-26-ephemeral-guard");
+    let oci_dir = dir.path().join("base-oci");
+    create_local_base_oci(&oci_dir, "localbase:1");
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("a.txt"), b"from-ctx\n").unwrap();
+
+    let extra_ctx = dir.path().join("extra");
+    fs::create_dir_all(&extra_ctx).unwrap();
+    fs::write(extra_ctx.join("file.txt"), b"from-extra\n").unwrap();
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "run-then-copy-from",
+            "\
+FROM localbase:1 AS build
+RUN echo hi > /a.txt
+FROM scratch
+COPY --from=build /a.txt /x
+",
+            b"hi\n",
+        ),
+        (
+            "run-then-ctx-copy",
+            "\
+FROM localbase:1 AS build
+RUN true
+COPY a.txt /a.txt
+FROM scratch
+COPY --from=build /a.txt /x
+",
+            b"from-ctx\n",
+        ),
+        (
+            "run-then-named-ctx-copy",
+            "\
+FROM localbase:1 AS build
+RUN true
+COPY --from=extra file.txt /file.txt
+FROM scratch
+COPY --from=build /file.txt /x
+",
+            b"from-extra\n",
+        ),
+    ];
+
+    for (name, df, expected_x) in cases {
+        let paths = ensure_state_paths(Some(&dir.path().join(format!("state-{name}")))).unwrap();
+        let inner = LocalStore::open(&paths.store).unwrap();
+        let cache = StepCache::open(&paths.steps).unwrap();
+        let store = EphemeralGuardStore::new(inner, false);
+
+        let runner = FakeRunner::new(&dir.path().join(format!("run-{name}")));
+        runner.script(
+            &["/bin/sh", "-c", "echo hi > /a.txt"],
+            Script {
+                files: vec![("a.txt".into(), b"hi\n".to_vec())],
+                ..Default::default()
+            },
+        );
+        runner.script(&["/bin/sh", "-c", "true"], Script::default());
+
+        let images = StandaloneImageSource::new(Some(oci_dir.clone()), None);
+        let mut opts = build::Options::for_engine(host_port_platform());
+        opts.work = dir.path().join(format!("work-{name}"));
+        opts.no_cache = true;
+        opts.export_cache = false;
+        opts.named_contexts
+            .insert("extra".into(), build::NamedContext::Local(extra_ctx.clone()));
+
+        let res = build::build(
+            df.as_bytes(),
+            &ctx,
+            &opts,
+            Ports {
+                runner: &runner,
+                store: &store,
+                images: &images,
+                cache: &cache,
+            },
+            &mut |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name} failed under unreadable ephemeral guard: {e:?}"));
+        let Outcome::Built(built) = res else {
+            panic!("{name}: expected Built, got {res:?}");
+        };
+        assert_eq!(
+            *store.modes.lock().unwrap(),
+            vec![StepLayerMode::Pipelined],
+            "{name}: unreadable ephemeral store must not use StepLayerMode::Ephemeral"
+        );
+        assert!(store.ephemeral.lock().unwrap().is_empty());
+        assert_eq!(store.unreadable_touches.load(Ordering::SeqCst), 0);
+
+        let rec = store.inner.recorded_image(&built.id).unwrap();
+        assert_eq!(rec.layers.len(), 1);
+        let mut tar_bytes = Vec::new();
+        store
+            .inner
+            .read_layer(&rec.layers[0], &mut tar_bytes)
+            .unwrap();
+        let files = unpack_tar_map(&tar_bytes);
+        assert_eq!(files.get("x").map(Vec::as_slice), Some(*expected_x), "{name}");
+    }
+
+    // When `can_read_ephemeral_layers()` is `true`, non-exported `--no-cache` stages keep `Ephemeral`.
+    let paths = ensure_state_paths(Some(&dir.path().join("state-readable"))).unwrap();
+    let inner = LocalStore::open(&paths.store).unwrap();
+    let cache = StepCache::open(&paths.steps).unwrap();
+    let store = EphemeralGuardStore::new(inner, true);
+    let runner = FakeRunner::new(&dir.path().join("run-readable"));
+    runner.script(
+        &["/bin/sh", "-c", "echo hi > /a.txt"],
+        Script {
+            files: vec![("a.txt".into(), b"hi\n".to_vec())],
+            ..Default::default()
+        },
+    );
+    let images = StandaloneImageSource::new(Some(oci_dir), None);
+    let mut opts = build::Options::for_engine(host_port_platform());
+    opts.work = dir.path().join("work-readable");
+    opts.no_cache = true;
+    opts.export_cache = false;
+
+    let res = build::build(
+        cases[0].1.as_bytes(),
+        &ctx,
+        &opts,
+        Ports {
+            runner: &runner,
+            store: &store,
+            images: &images,
+            cache: &cache,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(matches!(res, Outcome::Built(_)));
+    assert_eq!(
+        *store.modes.lock().unwrap(),
+        vec![StepLayerMode::Ephemeral],
+        "readable store must still use StepLayerMode::Ephemeral for unexported --no-cache stage"
+    );
+    assert_eq!(store.ephemeral.lock().unwrap().len(), 1);
 }

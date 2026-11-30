@@ -1309,6 +1309,10 @@ impl LayerStore for LazyCacheStore {
         self.inner.is_ephemeral_layer(layer)
     }
 
+    fn can_read_ephemeral_layers(&self) -> bool {
+        self.inner.can_read_ephemeral_layers()
+    }
+
     fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
         self.inner.diff_id(layer)
     }

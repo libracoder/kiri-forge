@@ -1066,6 +1066,7 @@ fn run_build_op(
     let ports = RpcPorts {
         chan: Arc::clone(&chan),
         extra_platforms,
+        can_read_ephemeral_layers: can_read_ephemeral_layers(op_req),
         diff_ids: Mutex::new(HashMap::new()),
     };
     let done = execute_build(state, &mut ask, caller, &refused, &ports);
@@ -1239,6 +1240,7 @@ fn run_golden_op(
     let ports = RpcPorts {
         chan: Arc::clone(&chan),
         extra_platforms,
+        can_read_ephemeral_layers: can_read_ephemeral_layers(op_req),
         diff_ids: Mutex::new(HashMap::new()),
     };
     let mut names: HashMap<usize, String> = HashMap::new();
@@ -1320,9 +1322,16 @@ impl<W: io::Write> io::Write for HashingOut<W> {
     }
 }
 
+fn can_read_ephemeral_layers(op_req: &Value) -> bool {
+    op_req["ephemeral_layer_files"]
+        .as_bool()
+        .unwrap_or(cfg!(target_os = "linux"))
+}
+
 struct RpcPorts {
     chan: Arc<RpcChannel>,
     extra_platforms: Vec<Platform>,
+    can_read_ephemeral_layers: bool,
     diff_ids: Mutex<HashMap<String, Digest>>,
 }
 
@@ -1628,6 +1637,10 @@ impl StepRunner for RpcPorts {
 }
 
 impl LayerStore for RpcPorts {
+    fn can_read_ephemeral_layers(&self) -> bool {
+        self.can_read_ephemeral_layers
+    }
+
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
         let (ok, _) = self
             .chan
@@ -2131,5 +2144,19 @@ mod tests {
             parse_build_ask(&bad).unwrap_err(),
             "build tag cannot contain a digest"
         );
+    }
+
+    #[test]
+    fn ephemeral_layer_files_flag_defaults_by_host_os_and_honours_override() {
+        assert_eq!(
+            can_read_ephemeral_layers(&json!({})),
+            cfg!(target_os = "linux")
+        );
+        assert!(can_read_ephemeral_layers(&json!({
+            "ephemeral_layer_files": true,
+        })));
+        assert!(!can_read_ephemeral_layers(&json!({
+            "ephemeral_layer_files": false,
+        })));
     }
 }
