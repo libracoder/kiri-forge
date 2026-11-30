@@ -61,7 +61,7 @@ fn cli_version_and_help_commands() {
         assert!(out.status.success(), "{flag}: {out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(
-            text.starts_with("kiri-forge 0.1.2 (") && text.trim_end().ends_with(')'),
+            text.starts_with("kiri-forge 0.1.3 (") && text.trim_end().ends_with(')'),
             "unexpected version output: {text:?}"
         );
     }
@@ -73,7 +73,7 @@ fn cli_version_and_help_commands() {
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["name"], "kiri-forge");
-    assert_eq!(v["version"], "0.1.2");
+    assert_eq!(v["version"], "0.1.3");
     assert_eq!(v["protocol"], PROTOCOL_VERSION);
     assert!(!v["os"].as_str().unwrap().is_empty());
     assert!(!v["arch"].as_str().unwrap().is_empty());
