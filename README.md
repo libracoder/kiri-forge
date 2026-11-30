@@ -82,6 +82,10 @@ Run each a second time without `--no-cache` to compare rebuilds.
 
 ## Install
 
+On its own, Kiri Forge needs nothing else: install `kfg` below and build.
+Inside Kiri it requires **Kiri 0.3.0 or later**; see
+[Inside Kiri](#inside-kiri).
+
 ### Homebrew
 
 On macOS and Linux:
@@ -395,8 +399,10 @@ without it therefore use two different stores.
 
 ### Inside Kiri
 
-From Kiri 0.3.0, `kiri build` uses Forge, and a build Forge cannot do yet goes
-to BuildKit with a line saying why.
+**Requires Kiri 0.3.0 or later.** From that version, `kiri build` uses Forge,
+and a build Forge cannot do yet goes to BuildKit with a line saying why. On
+older versions of Kiri, install `kfg` on its own as shown under
+[Install](#install).
 
 ```sh
 kiri builder status                       # which builder kiri build uses
