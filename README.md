@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://runkiri.com/forge"><img src="docs/banner.png" alt="Kiri Forge: up to 30× faster than BuildKit" width="100%"></a>
+  <a href="https://runkiri.com/forge"><img src="docs/banner.png" alt="Kiri Forge: up to 30× faster than BuildKit. Reduce your CI bill by 20 to 80%." width="100%"></a>
 </p>
 
 # Kiri Forge: the modern image builder for containers
