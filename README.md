@@ -16,7 +16,7 @@ sooner than BuildKit.
 - [Install](#install)
 - [Build your first image](#build-your-first-image)
 - [Everyday use](#everyday-use)
-- [In CI](#in-ci)
+- [In CI: GitHub Actions and GitLab CI](#in-ci)
 - [Why it is fast](#why-it-is-fast)
 - [Known issues](#known-issues-and-limits)
 
@@ -431,6 +431,12 @@ cache. How much that saves depends on the runner:
   are not run. With nothing cached at all, expect the last row of the table:
   about twice as fast as BuildKit.
 
+There is a recipe below for [GitHub Actions](#github-actions) and for
+[GitLab CI](#gitlab-ci). On anything else the steps are the same: install the
+binary, log in to your registry, build with `--standalone`.
+
+### GitHub Actions
+
 On GitHub Actions, [one step](https://github.com/libracoder/kiri-forge-action)
 installs Forge, checks the download and builds:
 
@@ -445,8 +451,7 @@ installs Forge, checks the download and builds:
 It is tested on GitHub's Linux runners, x86_64 and arm64. Log in to your
 registry in a step before it.
 
-Without the action, the steps are the same on any Linux runner: install the
-binary, log in, build with `--standalone`. As a GitHub Actions workflow:
+Without the action, the same thing as a plain workflow:
 
 ```yaml
 name: image
@@ -490,6 +495,68 @@ jobs:
             --cache-to type=registry,ref="$IMAGE:cache",mode=max \
             --push .
 ```
+
+### GitLab CI
+
+One job in `.gitlab-ci.yml` installs Forge, checks the download, logs in and
+builds. It pushes to your project's own container registry and keeps the
+build cache there too, so the next pipeline skips every step that has not
+changed:
+
+```yaml
+build-image:
+  image: debian:12-slim
+  variables:
+    FORGE_VERSION: "0.1.2"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates
+    - |
+      # Install Kiri Forge. Download outside the project folder, so the
+      # files stay out of the build.
+      cd /tmp
+      FILE="kiri-forge-$FORGE_VERSION-linux-$(uname -m).tar.gz"
+      curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$FORGE_VERSION/$FILE"
+      curl -fsSLO "https://github.com/libracoder/kiri-forge/releases/download/v$FORGE_VERSION/SHA256SUMS"
+      sha256sum --check --ignore-missing SHA256SUMS
+      tar -xzf "$FILE" -C /usr/local/bin kiri-forge
+      ln -sf kiri-forge /usr/local/bin/kfg
+      cd "$CI_PROJECT_DIR"
+    - |
+      # Log in. GitLab gives every job a login for the project's registry.
+      mkdir -p ~/.docker
+      printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" \
+        "$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 -w0)" \
+        > ~/.docker/config.json
+  script:
+    - |
+      kfg build --standalone \
+        -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" \
+        --cache-from type=registry,ref="$CI_REGISTRY_IMAGE:cache",ignore-error=true \
+        --cache-to type=registry,ref="$CI_REGISTRY_IMAGE:cache",mode=max \
+        --push .
+```
+
+A GitLab job runs inside a container, and Forge needs that container to be
+allowed to create namespaces: it uses them to sandbox every `RUN` step.
+
+- **GitLab.com's hosted Linux runners** allow it already. The job above needs
+  no changes.
+- **Your own runner, Docker executor:** a job container is locked down by
+  default, and a `RUN` step stops with `Linux namespace unshare failed`. In the
+  runner's `config.toml`, either set `privileged = true`, or grant only what
+  Forge needs:
+
+  ```toml
+  [runners.docker]
+    cap_add = ["SYS_ADMIN"]
+    security_opt = ["seccomp:unconfined", "apparmor:unconfined"]
+  ```
+
+- **Your own runner, shell executor:** the job runs straight on the machine,
+  so the notes under [Where it runs](#where-it-runs) apply and nothing else is
+  needed. Forge's store stays on the machine between pipelines.
 
 ## Why it is fast
 
