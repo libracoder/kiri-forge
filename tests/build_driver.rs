@@ -760,6 +760,40 @@ fn unsupported_features_fall_back_with_their_reason() {
     assert!(fs::read_dir(b.dir.path().join("store/images")).unwrap().next().is_none(), "nothing recorded");
 }
 
+#[test]
+fn cache_mount_with_source_subpath_is_refused_before_running() {
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    let mut opts = b.opts();
+    opts.mount_kinds.insert("cache".into());
+    for df in [
+        "FROM base:1\nRUN --mount=type=cache,id=c,source=sub,target=/d ls /d\n",
+        "FROM base:1\nRUN --mount=type=cache,id=c,source=cache,target=/d ls /d\n",
+        "FROM base:1 AS s\nRUN true\nFROM base:1\nRUN --mount=type=cache,id=c,from=s,source=sub,target=/d ls /d\n",
+    ] {
+        match b.build_with(df, &opts) {
+            (Ok(Outcome::Unsupported(r)), text) => {
+                assert_eq!(r, "RUN --mount=type=cache,source=", "{df}");
+                assert_eq!(text, "", "no progress before fallback: {df}");
+            }
+            other => panic!("{df}: {other:?}"),
+        }
+    }
+    assert_eq!(b.runner.calls(), 0, "no step should run when cache source= is refused");
+
+    // Root source= (., /) and uid/gid/mode without source= remain supported.
+    b.runner.script(&["/bin/sh", "-c", "true"], Script::default());
+    for df in [
+        "FROM base:1\nRUN --mount=type=cache,id=c,source=.,target=/d true\n",
+        "FROM base:1\nRUN --mount=type=cache,id=c,source=/,target=/d true\n",
+        "FROM base:1\nRUN --mount=type=cache,id=c,uid=1001,gid=1002,mode=0751,target=/d true\n",
+    ] {
+        match b.build_with(df, &opts).0 {
+            Ok(Outcome::Built(_)) => {}
+            other => panic!("{df}: {other:?}"),
+        }
+    }
+}
+
 /// Kiri's builder fetches no git repository in this release: every form
 /// of `ADD <git address>` goes to BuildKit with one reason, before
 /// anything runs, with the engine's own options too (they fetch URLs).

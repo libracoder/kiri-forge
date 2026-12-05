@@ -148,6 +148,15 @@ fn op_reason(op: &Op, opts: &Options) -> Option<String> {
                     let t = kind.strip_suffix("-context").unwrap_or(kind);
                     return Some(format!("RUN --mount=type={t}"));
                 }
+                // A cache mount with a non-root `source=` selector mounts a
+                // subfolder of the cache (and with `from=` seeds the whole
+                // stage before selecting that subfolder). Neither the sandbox
+                // nor the worker protocol selects a cache subfolder yet, so
+                // fall back before any step runs rather than silently mounting
+                // the whole cache (#38).
+                if matches!(m.kind, plan::MountKind::Cache { .. }) && !prepared_cache && !m.selector.is_empty() && m.selector != "/" {
+                    return Some("RUN --mount=type=cache,source=".into());
+                }
             }
             if !r.secret_env.is_empty() && !opts.mount_kinds.contains("secret") {
                 return Some("RUN --mount=type=secret".into());
