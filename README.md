@@ -648,10 +648,14 @@ Known issues in 0.1.4:
 
 - **Ubuntu, as an ordinary user.** Builds are refused until AppArmor allows
   user namespaces. See [Where it runs](#where-it-runs).
-- **macOS, `--ssh` in a standalone build.** Forge cannot pass the SSH agent
-  to a step that runs in a container engine, so the build stops with a
-  sentence saying so. With Kiri running, build without `--standalone` and
-  Kiri forwards the agent.
+- **macOS, `--ssh`.** Forge cannot pass the SSH agent to a step that runs
+  in a container engine, so a `--standalone` build stops with a sentence
+  saying so. With Kiri running, build without `--standalone`: Kiri builds
+  the image and forwards the agent. A build that also pushes, writes a
+  file, uses a cache or names platforms needs Kiri 0.3.0 or newer. In such
+  a build `--cache-from` and `--cache-to` are not used, a base image from
+  `--oci-dir` is refused, and a base image built by Forge must also be,
+  unchanged, in the engine or in its registry (push it first).
 
 Where Forge does not yet do what BuildKit does:
 

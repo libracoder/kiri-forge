@@ -3545,6 +3545,49 @@ impl RegistryClient {
         ))
     }
 
+    /// The image ID of the image `reference` names for `platform` in its
+    /// registry: the digest of its config, as its manifest gives it (the
+    /// digest [`RegistryClient::resolve_image`] checks the config against,
+    /// and the one Forge's store keys an image under). Read from the
+    /// manifests alone; no blob is fetched. None when the registry has no
+    /// manifest of that name (404) or its index has none for `platform`.
+    pub fn image_config_digest(
+        &self,
+        reference: &str,
+        platform: &Platform,
+    ) -> Result<Option<Digest>, Error> {
+        let rref = RegistryRef::parse(reference)?;
+        let Some((top_bytes, top_ct)) =
+            self.fetch_manifest_bytes_opt(&rref, rref.manifest_ref(), None)?
+        else {
+            return Ok(None);
+        };
+        let top_val: Value = serde_json::from_slice(&top_bytes)
+            .map_err(|e| Error::Refused(format!("invalid manifest JSON for {reference}: {e}")))?;
+        let top_mt = top_val["mediaType"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(top_ct.as_str());
+        let manifest_val = if matches!(top_mt, OCI_INDEX | DOCKER_LIST)
+            || top_val.get("manifests").and_then(Value::as_array).is_some()
+        {
+            let entries = top_val["manifests"].as_array().ok_or_else(|| {
+                Error::Refused(format!("manifest index for {reference} has no manifests array"))
+            })?;
+            let Some(chosen) = select_platform_manifest(entries, platform) else {
+                return Ok(None);
+            };
+            let child_digest = Digest::parse(chosen["digest"].as_str().unwrap_or_default())?;
+            let (child_bytes, _) = self.fetch_manifest_bytes(&rref, child_digest.as_str(), None)?;
+            serde_json::from_slice::<Value>(&child_bytes).map_err(|e| {
+                Error::Refused(format!("invalid platform manifest JSON for {reference}: {e}"))
+            })?
+        } else {
+            top_val
+        };
+        Digest::parse(manifest_val["config"]["digest"].as_str().unwrap_or_default()).map(Some)
+    }
+
     /// Streams one layer blob from `rref`, decompressing on the fly and strictly
     /// verifying compressed SHA-256, compressed byte length, stream framing,
     /// and uncompressed `diff_id` before returning `Ok(())`.

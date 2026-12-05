@@ -31,7 +31,7 @@ use kiri_forge::standalone::{
     LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient, build_multi_oci_index,
     discover_engine_socket_or_wake, engine_search_places, export_docker_tar, export_local_dir, export_multi_oci_dir,
     export_multi_oci_tar, export_oci_dir_with_annotations, export_oci_tar_with_annotations,
-    resolve_ssh_specs,
+    engine_temp_name, resolve_ssh_specs, ENGINE_REMOVE_TIMEOUT,
 };
 use kiri_forge::store_gc::{
     PruneOptions, compute_du, du_to_json, ensure_state_paths, format_du_text, format_images_text,
@@ -888,15 +888,310 @@ fn read_special_dockerfile(path: &str) -> Option<Vec<u8>> {
     Some(t)
 }
 
+/// Why the RUN steps of a build that forwards an SSH agent went to a
+/// container engine, which cannot be given the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotInKiri {
+    /// `--standalone` was given.
+    Standalone,
+    /// No engine is running, so Kiri could not build it.
+    NoEngine,
+    /// The engine answered 404 at `/kiri/build/ssh`: it is not Kiri 0.3.0 or
+    /// newer, the first to offer SSH agent sessions there.
+    OldEngine,
+    /// The build pushes, writes a file or names several platforms, and
+    /// Forge could not tell from the Dockerfile before the build that a RUN
+    /// step mounts the agent, so it did not send the build to Kiri.
+    Undecided(Unseen),
+}
+
+/// Why Forge could not tell before a build that a RUN step mounts the
+/// agent ([`NotInKiri::Undecided`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unseen {
+    /// The build has a remote context (a git or HTTP URL), whose Dockerfile
+    /// Forge does not read before the build, and which Kiri's build does
+    /// not take from git.
+    RemoteContext,
+    /// No RUN step the Dockerfile itself reaches mounts the agent: the one
+    /// that does comes from a base image (ONBUILD).
+    BaseImage,
+    /// The Dockerfile could not be read or planned before the build.
+    NotPlanned,
+}
+
+impl Unseen {
+    /// For a build of `dockerfile`, the Dockerfile the build read.
+    fn of(cli: &BuildCli, dockerfile: &[u8]) -> Unseen {
+        if remote_context(cli) {
+            return Unseen::RemoteContext;
+        }
+        match plan_ssh_build(cli, dockerfile) {
+            Some(plan) if !plan.mounts_agent => Unseen::BaseImage,
+            _ => Unseen::NotPlanned,
+        }
+    }
+}
+
+impl NotInKiri {
+    /// For a build without `--standalone`: `kiri` is whether it was sent
+    /// to Kiri first ([`Route::KiriThenExport`]), `engine` whether an engine
+    /// answers, `forge_only` as in [`build_route`], `unseen` why Forge could
+    /// not tell before the build that a step mounts the agent.
+    fn of(standalone: bool, kiri: bool, engine: bool, forge_only: bool, unseen: Unseen) -> NotInKiri {
+        match (standalone, kiri, engine) {
+            (true, _, _) => NotInKiri::Standalone,
+            (false, true, true) => NotInKiri::OldEngine,
+            (false, false, _) if forge_only => NotInKiri::Undecided(unseen),
+            _ => NotInKiri::NoEngine,
+        }
+    }
+}
+
 /// Why a build that forwards an SSH agent is refused when its RUN steps go
 /// to a container engine, and what to do instead, on the system `os` names
 /// (`std::env::consts::OS`).
-fn ssh_in_engine_refusal(os: &str) -> String {
-    match os {
-        "macos" => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS; with Kiri running, build without --standalone and Kiri forwards the agent".into(),
-        "linux" => "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent".into(),
+fn ssh_in_engine_refusal(os: &str, why: NotInKiri) -> String {
+    match (os, why) {
+        ("macos", NotInKiri::Standalone) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS; with Kiri running, build without --standalone and Kiri forwards the agent".into(),
+        ("macos", NotInKiri::OldEngine) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and the engine in use is not Kiri 0.3.0 or newer; with Kiri 0.3.0 or newer as the engine, Kiri forwards the agent".into(),
+        ("macos", NotInKiri::NoEngine) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and no engine is running; start Kiri and build again, and Kiri forwards the agent".into(),
+        ("macos", NotInKiri::Undecided(Unseen::RemoteContext)) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and Forge could not tell before the build that a RUN step mounts the agent, so the build was not sent to Kiri; clone or download the remote context and build from the local folder, where Forge reads the Dockerfile before the build".into(),
+        ("macos", NotInKiri::Undecided(Unseen::BaseImage)) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and the step that mounts the agent comes from a base image (ONBUILD), not from the Dockerfile, so Forge could not tell before the build and did not send the build to Kiri; build with --load alone, so that Kiri builds the image with the agent, then push it with docker push or save it with docker save".into(),
+        ("macos", NotInKiri::Undecided(Unseen::NotPlanned)) => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and Forge could not tell from the Dockerfile before the build that a RUN step mounts the agent, so the build was not sent to Kiri; build with --load alone, so that Kiri builds the image with the agent, then push it with docker push or save it with docker save".into(),
+        ("linux", _) => "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent".into(),
         _ => "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine".into(),
     }
+}
+
+/// The warning a build sent to Kiri ([`Route::KiriThenExport`]) prints for
+/// the flags it was given that Kiri's build does not take, so they are not
+/// applied there; None when it was given none of them.
+fn kiri_ssh_flags_warning(cli: &BuildCli) -> Option<String> {
+    let mut flags: Vec<&str> = Vec::new();
+    if !cli.cache_from.is_empty() {
+        flags.push("--cache-from");
+    }
+    if !cli.cache_to.is_empty() {
+        flags.push("--cache-to");
+    }
+    if cli.pull {
+        flags.push("--pull");
+    }
+    if !cli.insecure_registries.is_empty() {
+        flags.push(if cli.push { "--insecure-registry (for base images; the push still uses it)" } else { "--insecure-registry" });
+    }
+    if cli.progress == Progress::Tty {
+        flags.push("--progress tty");
+    }
+    (!flags.is_empty()).then(|| {
+        format!(
+            "WARNING: a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which is not given these flags, so it is built without them: {}",
+            flags.join(", ")
+        )
+    })
+}
+
+/// Where a build goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// To the engine's `/kiri/build` (Kiri), or in-process with its RUN
+    /// steps in plain Docker when the engine answers 404 there.
+    Engine,
+    /// In-process, in Forge's own store.
+    Standalone,
+    /// Built in Kiri, which gives RUN steps the SSH agent, then taken out of
+    /// the engine into Forge's store for what only Forge does: push, write a
+    /// file or an OCI layout, build an index of several platforms. Forge's
+    /// own RUN steps go to a container engine here, which cannot be given
+    /// the agent. Taken only when the engine is Kiri; otherwise the build is
+    /// standalone, as it was.
+    KiriThenExport,
+}
+
+/// The route for a build: `standalone` is `--standalone`, `forge_only`
+/// whether it asks for something only Forge's store does ([`forge_only`]),
+/// `ssh` whether a RUN step the build reaches mounts the SSH agent it
+/// forwards, `linux` whether Forge runs on Linux, where its own sandbox
+/// forwards the agent.
+fn build_route(standalone: bool, forge_only: bool, ssh: bool, linux: bool) -> Route {
+    if standalone {
+        Route::Standalone
+    } else if !forge_only {
+        Route::Engine
+    } else if ssh && !linux {
+        Route::KiriThenExport
+    } else {
+        Route::Standalone
+    }
+}
+
+/// Whether a build asks for something only Forge's store does: `--push`,
+/// `--output` other than the engine, `--oci-dir`, cache flags, several
+/// platforms.
+fn forge_only(cli: &BuildCli) -> bool {
+    cli.push
+        || cli.oci_dir.is_some()
+        || !matches!(cli.output, OutputSpec::Engine)
+        || !cli.cache_from.is_empty()
+        || !cli.cache_to.is_empty()
+        || cli.platforms.len() > 1
+}
+
+/// The route for `cli` on a system that is Linux when `linux` is set, and,
+/// for a build sent to Kiri, what its Dockerfile asks. A build that
+/// forwards an agent goes to Kiri only when a RUN step it reaches mounts
+/// the agent; when no step does, or that cannot be told before the build
+/// (the Dockerfile comes with a remote context, or cannot be planned
+/// without its base images), it is built by Forge as before.
+fn choose_route(cli: &BuildCli, dockerfile_text: Option<&str>, linux: bool) -> (Route, Option<SshPlan>) {
+    let route = build_route(cli.standalone, forge_only(cli), !cli.ssh.is_empty(), linux);
+    if route != Route::KiriThenExport {
+        return (route, None);
+    }
+    match dockerfile_before_build(cli, dockerfile_text).and_then(|df| plan_ssh_build(cli, &df)) {
+        Some(plan) if plan.mounts_agent => (route, Some(plan)),
+        _ => (Route::Standalone, None),
+    }
+}
+
+/// What the Dockerfile of a build that forwards an SSH agent asks, read
+/// before the build with Forge's own planner.
+#[derive(Debug, Default)]
+struct SshPlan {
+    /// A RUN step in a stage the build reaches (for its `--target`, on any
+    /// of its platforms) mounts the agent (`--mount=type=ssh`).
+    mounts_agent: bool,
+    /// Every image the reached stages name (base images, `COPY --from` and
+    /// mount sources), as the build looks each up, with the platform it is
+    /// looked up for.
+    images: Vec<(String, Platform)>,
+}
+
+/// An image source for planning a build before it starts: every name gets
+/// an empty image of the platform asked for, and is remembered. Nothing is
+/// fetched. A base image's own ONBUILD steps are not seen.
+#[derive(Default)]
+struct NamesOnly {
+    asked: std::sync::Mutex<Vec<(String, Platform)>>,
+    configs: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl kiri_forge::ports::ImageSource for NamesOnly {
+    fn resolve(&self, reference: &str, platform: &Platform) -> Result<kiri_forge::ports::ResolvedImage, kiri_forge::ports::Error> {
+        let config = json!({
+            "architecture": platform.architecture,
+            "os": platform.os,
+            "variant": platform.variant,
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": []},
+        })
+        .to_string()
+        .into_bytes();
+        let digest = Digest::of(&config);
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).push((reference.to_owned(), platform.clone()));
+        self.configs.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.as_str().to_owned(), config);
+        Ok(kiri_forge::ports::ResolvedImage {
+            reference: reference.to_owned(),
+            root_digest: digest.clone(),
+            manifest_digest: digest.clone(),
+            config_digest: digest,
+            layers: Vec::new(),
+        })
+    }
+
+    fn fetch_config(&self, image: &kiri_forge::ports::ResolvedImage) -> Result<Vec<u8>, kiri_forge::ports::Error> {
+        self.configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(image.config_digest.as_str())
+            .cloned()
+            .ok_or_else(|| kiri_forge::ports::Error::NotFound(image.reference.clone()))
+    }
+
+    fn fetch_layer(
+        &self,
+        _image: &kiri_forge::ports::ResolvedImage,
+        _layer: &kiri_forge::ports::LayerBlob,
+        _out: &mut dyn io::Write,
+    ) -> Result<(), kiri_forge::ports::Error> {
+        Err(kiri_forge::ports::Error::Unsupported("reading a layer while planning".into()))
+    }
+}
+
+/// Plans `dockerfile` for each platform `cli` builds, as the build would
+/// but without its base images ([`NamesOnly`]). None when it cannot be
+/// planned so.
+fn plan_ssh_build(cli: &BuildCli, dockerfile: &[u8]) -> Option<SshPlan> {
+    use kiri_forge::convert::plan::{MountKind, Op};
+    let host = host_platform_for_standalone(true);
+    let build_platform = conv_platform::normalize(&conv_platform::Platform::new(&host.os, &host.architecture, &host.variant));
+    let targets: Vec<Option<conv_platform::Platform>> = if cli.platforms.is_empty() {
+        vec![None]
+    } else {
+        cli.platforms.iter().cloned().map(Some).collect()
+    };
+    let images = NamesOnly::default();
+    let mut mounts_agent = false;
+    for platform in targets {
+        let opts = kiri_forge::convert::Options {
+            build_args: cli.build_args.clone(),
+            target: cli.target.clone(),
+            platform,
+            build_platform: build_platform.clone(),
+            multi_platform: cli.platforms.len() > 1,
+            named_contexts: cli
+                .named_contexts
+                .iter()
+                .map(|(k, v)| {
+                    (k.clone(), match v {
+                        NamedContext::Image(r) => format!("docker-image://{r}"),
+                        NamedContext::Local(_) => format!("local:{k}"),
+                        NamedContext::Url(u) => u.clone(),
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let plan = kiri_forge::convert::convert(dockerfile, &opts, &images).result.ok()?;
+        mounts_agent |= plan.stages.iter().flat_map(|s| &s.steps).any(|st| {
+            matches!(&st.op, Some(Op::Run(r)) if r.mounts.iter().any(|m| matches!(m.kind, MountKind::Ssh { .. })))
+        });
+    }
+    let images = images.asked.into_inner().unwrap_or_else(|e| e.into_inner());
+    Some(SshPlan { mounts_agent, images })
+}
+
+/// The Dockerfile a build reads, read as the build reads it, when that can
+/// be done before the build: the text given (`-f -`, or a special file),
+/// else the file in a local context. None for a remote context, whose
+/// Dockerfile comes with it, and for a file that cannot be read.
+fn dockerfile_before_build(cli: &BuildCli, dockerfile_text: Option<&str>) -> Option<Vec<u8>> {
+    if let Some(t) = dockerfile_text {
+        return Some(t.as_bytes().to_vec());
+    }
+    if remote_context(cli) {
+        return None;
+    }
+    let p = match &cli.dockerfile {
+        Some(df) => std::path::absolute(Path::new(df)).ok()?,
+        None => std::path::absolute(Path::new(&cli.context_arg)).ok()?.join("Dockerfile"),
+    };
+    match fs::read(&p) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && p.file_name().is_some_and(|n| n == "Dockerfile") => {
+            fs::read(p.with_file_name("dockerfile")).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Whether the build's context is remote: a URL or a git reference, unless
+/// it is a folder on disk, as `github.com/org/repo` can be, which is local,
+/// as the standalone build reads it.
+fn remote_context(cli: &BuildCli) -> bool {
+    !Path::new(&cli.context_arg).is_dir()
+        && (cli.context_arg.contains("://") || !matches!(kiri_forge::convert::git::parse_git_ref(&cli.context_arg), Ok(None)))
 }
 
 fn run_build_cmd(args: &[String]) -> Result<(), i32> {
@@ -923,16 +1218,9 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
         dockerfile_text = Some(String::from_utf8_lossy(&t).into_owned());
     }
 
-    let multi_platform = cli.platforms.len() > 1;
-    let wants_standalone = cli.standalone
-        || cli.push
-        || cli.oci_dir.is_some()
-        || !matches!(cli.output, OutputSpec::Engine)
-        || !cli.cache_from.is_empty()
-        || !cli.cache_to.is_empty()
-        || multi_platform;
+    let (route, ssh_plan) = choose_route(&cli, dockerfile_text.as_deref(), cfg!(target_os = "linux"));
 
-    if !wants_standalone {
+    if route == Route::Engine {
         let explicit_socket = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
             || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
         if let Some(sock) = discover_engine_socket_or_wake()
@@ -943,16 +1231,29 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
         // No Kiri or Docker socket is running on this host: automatically
         // run standalone using LocalStore + RegistrySource!
     }
+    if route == Route::KiriThenExport {
+        // Only an engine that answers can be Kiri; with none, the build is
+        // standalone and a step that asks for the agent is refused.
+        let kiri = KiriExport {
+            sock: discover_engine_socket_or_wake().filter(|s| std::os::unix::net::UnixStream::connect(s).is_ok()),
+            images: ssh_plan.map(|p| p.images).unwrap_or_default(),
+        };
+        return run_standalone_build(&cli, dockerfile_text, None, Some(kiri));
+    }
 
-    run_standalone_build(&cli, dockerfile_text, None)
+    run_standalone_build(&cli, dockerfile_text, None, None)
 }
 
-fn build_kiri_request_body(cli: &BuildCli, dockerfile_text: Option<&str>) -> Result<Value, String> {
+/// The body of a build sent to Kiri's `/kiri/build`. With `folder_first`, a
+/// context that is a folder on disk is local even when it reads as a git
+/// reference (`github.com/org/repo`), as [`remote_context`] decides.
+fn build_kiri_request_body(cli: &BuildCli, dockerfile_text: Option<&str>, folder_first: bool) -> Result<Value, String> {
     let mut body = Map::new();
-    let git = !matches!(
-        kiri_forge::convert::git::parse_git_ref(&cli.context_arg),
-        Ok(None)
-    );
+    let git = !(folder_first && Path::new(&cli.context_arg).is_dir())
+        && !matches!(
+            kiri_forge::convert::git::parse_git_ref(&cli.context_arg),
+            Ok(None)
+        );
     let http = cli.context_arg.starts_with("http://") || cli.context_arg.starts_with("https://");
     if http && !git {
         body.insert("context_url".into(), cli.context_arg.clone().into());
@@ -1086,7 +1387,7 @@ fn run_engine_build(
     dockerfile_text: Option<String>,
     sock: &Path,
 ) -> Result<(), i32> {
-    let mut body = match build_kiri_request_body(cli, dockerfile_text.as_deref()) {
+    let mut body = match build_kiri_request_body(cli, dockerfile_text.as_deref(), false) {
         Ok(b) => b,
         Err(m) => {
             eprintln!("ERROR: failed to build: {m}");
@@ -1107,28 +1408,8 @@ fn run_engine_build(
         }
     }
 
-    let mut answer: Option<Value> = None;
-    let mut warnings = Vec::new();
-    let mut err = io::stderr();
-    let mut said = false;
-    let status = match client.post_json_lines("/kiri/build", &body, |v| {
-        if let Some(text) = v["stream"].as_str() {
-            if !said {
-                said = true;
-                if !cli.quiet && io::stderr().is_terminal() {
-                    eprintln!("building with Forge");
-                }
-            }
-            if !cli.quiet {
-                let _ = err.write_all(text.as_bytes());
-            }
-        } else if let Some(w) = v["warnings"].as_array() {
-            warnings.extend(w.iter().filter_map(|x| x.as_str().map(str::to_owned)));
-        } else {
-            answer = Some(v);
-        }
-    }) {
-        Ok(st) => st,
+    let (status, answer, warnings) = match post_kiri_build(cli, &client, &body, |_| {}) {
+        Ok(r) => r,
         Err(e) => {
             let explicit_sock = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
                 || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
@@ -1138,7 +1419,7 @@ fn run_engine_build(
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                 )
             {
-                return run_standalone_build(cli, dockerfile_text, None);
+                return run_standalone_build(cli, dockerfile_text, None, None);
             }
             eprintln!("ERROR: cannot connect to {}: {e}", sock.display());
             return Err(1);
@@ -1148,10 +1429,9 @@ fn run_engine_build(
     // Plain upstream `dockerd` returns 404 for `/kiri/build` -> build in-process
     // with `kiri-forge` against `dockerd`'s HTTP API and load the image!
     if status == 404 {
-        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()));
+        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None);
     }
 
-    let answer = answer.unwrap_or(Value::Null);
     if !cli.quiet {
         eprint!("{}", build::warnings_summary(&warnings));
     }
@@ -1167,9 +1447,49 @@ fn run_engine_build(
         }
         return Ok(());
     }
+    Err(kiri_build_failure(status, &answer))
+}
+
+/// Sends one build to Kiri's `/kiri/build`, showing its log as it comes
+/// unless `--quiet`: the HTTP status, Kiri's last answer (`Null` when it
+/// gave none) and the warnings it sent. `on_connect` is given the
+/// connection before the request goes out on it.
+fn post_kiri_build(
+    cli: &BuildCli,
+    client: &UnixHttpClient,
+    body: &Value,
+    on_connect: impl FnOnce(&std::os::unix::net::UnixStream),
+) -> io::Result<(u16, Value, Vec<String>)> {
+    let mut answer: Option<Value> = None;
+    let mut warnings = Vec::new();
+    let mut err = io::stderr();
+    let mut said = false;
+    let status = client.post_json_lines_watched("/kiri/build", body, on_connect, |v| {
+        if let Some(text) = v["stream"].as_str() {
+            if !said {
+                said = true;
+                if !cli.quiet && io::stderr().is_terminal() {
+                    eprintln!("building with Forge");
+                }
+            }
+            if !cli.quiet {
+                let _ = err.write_all(text.as_bytes());
+            }
+        } else if let Some(w) = v["warnings"].as_array() {
+            warnings.extend(w.iter().filter_map(|x| x.as_str().map(str::to_owned)));
+        } else {
+            answer = Some(v);
+        }
+    })?;
+    Ok((status, answer.unwrap_or(Value::Null), warnings))
+}
+
+/// Reports a Kiri build that answered without an image ID; returns the
+/// code to exit with.
+fn kiri_build_failure(status: u16, answer: &Value) -> i32 {
     if let Some(reason) = answer["fallback"].as_str() {
         eprintln!("ERROR: Forge does not cover this build yet ({reason})");
-        return Err(1);
+        return 1;
     }
     let m = answer["error"]
         .as_str()
@@ -1178,7 +1498,448 @@ fn run_engine_build(
         .unwrap_or_else(|| format!("the engine answered HTTP {status}"));
     eprint!("{}", answer["source"].as_str().unwrap_or_default());
     eprintln!("ERROR: failed to build: failed to solve: {m}");
-    Err(1)
+    1
+}
+
+/// A build sent to Kiri first ([`Route::KiriThenExport`]).
+struct KiriExport {
+    /// The engine that answers, if any: only it can be Kiri.
+    sock: Option<PathBuf>,
+    /// The images the Dockerfile names ([`SshPlan::images`]).
+    images: Vec<(String, Platform)>,
+}
+
+/// The names a build gives its images in the engine while it takes them
+/// out ([`engine_temp_name`]). Each is removed as soon as its image is in
+/// Forge's store; any still here are removed when this is dropped, and on
+/// SIGINT, SIGTERM or SIGHUP while it lives.
+struct EngineTempNames {
+    client: UnixHttpClient,
+    names: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The build on its way to the engine, for a signal to stop.
+    building: Arc<std::sync::Mutex<Building>>,
+    /// Dropped after the names are removed, so a signal on the way out
+    /// still removes them.
+    _signals: StandaloneSignalCancel,
+}
+
+/// A build on its way to the engine ([`EngineTempNames::post`]).
+#[derive(Default)]
+struct Building {
+    /// The temporary name it gives its image.
+    name: Option<String>,
+    /// A copy of its connection, once its request is going out.
+    conn: Option<std::os::unix::net::UnixStream>,
+}
+
+/// How long a signal waits before it asks the engine a second time to
+/// remove the name of a build it stopped, when the engine had not given
+/// the name yet the first time.
+const IN_FLIGHT_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long each removal a signal makes waits for the engine's answer, so
+/// that a stopped build exits soon (twice this and [`IN_FLIGHT_RETRY_WAIT`]
+/// at most) even when the engine does not answer; a removal it cannot
+/// confirm is named in a warning.
+const SIGNAL_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl EngineTempNames {
+    /// Names for images in the engine `client` talks to. On SIGINT, SIGTERM
+    /// or SIGHUP (each unless the process ignores it), the connection of a
+    /// build on its way to the engine is closed first, so that an engine
+    /// that stops a build when its client goes away stops it, then the names
+    /// still held are removed, then the build's work folder `work`, and the
+    /// build exits as a process the signal ended would (128 + the signal).
+    fn new(client: UnixHttpClient, work: &Path) -> Self {
+        let names: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let building: Arc<std::sync::Mutex<Building>> = Arc::default();
+        let (on_signal_client, on_signal_names, on_signal_building, work) =
+            (client.clone(), Arc::clone(&names), Arc::clone(&building), work.to_path_buf());
+        let signals = StandaloneSignalCancel::arm_with(
+            move |sig| {
+                // Locked before the connection is closed, so that the build,
+                // which then fails, cannot remove the names first.
+                let mut held = on_signal_names.lock().unwrap_or_else(|e| e.into_inner());
+                let in_flight = {
+                    let mut b = on_signal_building.lock().unwrap_or_else(|e| e.into_inner());
+                    b.conn.take().and_then(|conn| {
+                        let _ = conn.shutdown(std::net::Shutdown::Both);
+                        b.name.clone()
+                    })
+                };
+                let warnings = remove_held_temp_names(
+                    &on_signal_client,
+                    &mut held,
+                    None,
+                    in_flight.as_deref(),
+                    IN_FLIGHT_RETRY_WAIT,
+                    SIGNAL_REMOVE_TIMEOUT,
+                );
+                let _ = fs::remove_dir_all(&work);
+                // Written as it can be: after SIGHUP the terminal may be gone.
+                for w in warnings {
+                    let _ = writeln!(io::stderr(), "{w}");
+                }
+                std::process::exit(128 + sig);
+            },
+            &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP],
+            true,
+        );
+        EngineTempNames { client, names, building, _signals: signals }
+    }
+
+    /// Sends `body`, the build of the image named `name`, to the engine as
+    /// [`post_kiri_build`] does, with its connection held for a signal to
+    /// close while the build runs.
+    fn post(&self, cli: &BuildCli, name: &str, body: &Value) -> io::Result<(u16, Value, Vec<String>)> {
+        self.building.lock().unwrap_or_else(|e| e.into_inner()).name = Some(name.to_owned());
+        let got = post_kiri_build(cli, &self.client, body, |conn| {
+            let mut b = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            if SIGNAL_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+                // A signal came first: the request never goes out.
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            } else {
+                b.conn = conn.try_clone().ok();
+            }
+        });
+        *self.building.lock().unwrap_or_else(|e| e.into_inner()) = Building::default();
+        got
+    }
+
+    /// A new name for an image of `architecture`, removed with the others.
+    fn add(&self, architecture: &str) -> String {
+        let name = engine_temp_name(architecture);
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).push(name.clone());
+        name
+    }
+
+    /// Removes `name` from the engine now, printing a warning if it stays.
+    fn remove(&self, name: &str) {
+        for w in remove_engine_temp_names(&self.client, &self.names, Some(name)) {
+            eprintln!("{w}");
+        }
+    }
+}
+
+impl Drop for EngineTempNames {
+    fn drop(&mut self) {
+        for w in remove_engine_temp_names(&self.client, &self.names, None) {
+            eprintln!("{w}");
+        }
+    }
+}
+
+/// Removes from the engine each name in `names` that `only` selects (all of
+/// them when None), taking it off the list, so that each is removed once,
+/// whichever of the build and a signal comes to it first: the list stays
+/// locked until the engine has answered. Returns a warning for each name
+/// the engine kept, naming it so that it can be removed by hand.
+fn remove_engine_temp_names(client: &UnixHttpClient, names: &std::sync::Mutex<Vec<String>>, only: Option<&str>) -> Vec<String> {
+    let mut held = names.lock().unwrap_or_else(|e| e.into_inner());
+    remove_held_temp_names(client, &mut held, only, None, IN_FLIGHT_RETRY_WAIT, ENGINE_REMOVE_TIMEOUT)
+}
+
+/// As [`remove_engine_temp_names`], on the list `held`, already locked,
+/// each removal given up after `timeout`. `in_flight` is the name of a
+/// build that was on its way to the engine when a signal stopped it: the
+/// engine may not have given that name yet, so when it does not have it,
+/// it is asked once more after `wait`, and when it still does not, the
+/// warning says that it may yet give it.
+fn remove_held_temp_names(
+    client: &UnixHttpClient,
+    held: &mut Vec<String>,
+    only: Option<&str>,
+    in_flight: Option<&str>,
+    wait: std::time::Duration,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    let taken: Vec<String> = match only {
+        Some(n) => held.iter().position(|x| x == n).map(|i| held.remove(i)).into_iter().collect(),
+        None => std::mem::take(held),
+    };
+    let mut warnings = Vec::new();
+    for n in taken {
+        let mut answer = client.remove_image_name_within(&n, timeout);
+        if answer == Ok(false) && in_flight == Some(n.as_str()) {
+            std::thread::sleep(wait);
+            answer = client.remove_image_name_within(&n, timeout);
+            if answer == Ok(false) {
+                warnings.push(format!(
+                    "WARNING: the engine had not named the temporary image {n} when the build was stopped; if it still finishes that build, remove the image with: docker rmi {n}"
+                ));
+            }
+        }
+        if let Err(e) = answer {
+            warnings.push(engine_temp_name_warning(&n, &e));
+        }
+    }
+    warnings
+}
+
+/// The warning for a temporary name the engine kept: `why` says why.
+fn engine_temp_name_warning(name: &str, why: &str) -> String {
+    format!("WARNING: the temporary image {name} could not be removed from the engine ({why}); remove it with: docker rmi {name}")
+}
+
+/// What a registry holds under a name for a platform: the image ID (the
+/// digest of its config), None when it holds no image of that name for the
+/// platform, or, as an error, why it could not be asked.
+type RegistryLookup<'a> = dyn Fn(&str, &Platform) -> Result<Option<Digest>, String> + 'a;
+
+/// How long Forge waits for a registry's answer when it checks an image in
+/// its own store against the registry ([`local_image_refusal`]).
+const REGISTRY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The image ID the registry holds under `name` for `platform`
+/// ([`RegistryClient::image_config_digest`]), asked on a thread of its own
+/// and given up after `timeout`.
+fn registry_image_id(
+    client: &RegistryClient,
+    name: &str,
+    platform: &Platform,
+    timeout: std::time::Duration,
+) -> Result<Option<Digest>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (client, name, platform) = (client.clone(), name.to_owned(), platform.clone());
+    std::thread::Builder::new()
+        .name("kiri-forge-check".into())
+        .spawn(move || {
+            let _ = tx.send(client.image_config_digest(&name, &platform).map_err(|e| e.to_string()));
+        })
+        .map_err(|e| format!("the lookup could not be started: {e}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(answer) => answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("no answer within {} seconds", timeout.as_secs())),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the lookup ended without an answer".to_owned()),
+    }
+}
+
+/// What the engine holds under a name: the image's id (the digest of its
+/// config, `sha256:...`) and the platform it is held for, None when it holds
+/// no image of that name, or, as an error, why it could not be asked.
+type EngineLookup<'a> = dyn Fn(&str) -> Result<Option<kiri_forge::standalone::EngineImage>, String> + 'a;
+
+/// How long Forge waits for the engine's answer when it asks which image
+/// the engine holds under a name ([`local_image_refusal`]).
+const ENGINE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why a build must not be sent to Kiri, which looks each image its
+/// Dockerfile names (`images`) up itself: one is in the `--oci-dir`
+/// layout, which Kiri cannot read, or, unless `--pull`, in Forge's own
+/// store (where a build by Forge finds it first) and not the same image as
+/// the one Kiri would find. Kiri builds from the engine's image of a name
+/// only when it is held for the platform being built; otherwise it pulls
+/// the name from its registry. So, for a name in Forge's store, `engine`
+/// says what the engine holds under it. Held for the platform: the same
+/// image goes to Kiri, a different one is refused. Held for another
+/// platform, or not held: the registry is asked (`registry`), for the
+/// platform, and the build goes to Kiri only when it holds the same image.
+/// No answer from the engine is refused.
+/// An engine holds one platform under a name, and a pull replaces it. So
+/// when the build wants a name for more than one platform, the engine's
+/// copy may be gone by the time its platform is built: the same image in
+/// the engine is then not enough, and the registry must hold it too. None
+/// when the build may go to Kiri.
+fn local_image_refusal(
+    cli: &BuildCli,
+    store: &LocalStore,
+    images: &[(String, Platform)],
+    engine: &EngineLookup<'_>,
+    registry: &RegistryLookup<'_>,
+) -> Option<String> {
+    for (name, platform) in images {
+        let shown = kiri_forge::convert::reference::parse_normalized_named(name).map_or_else(|_| name.clone(), |r| r.familiar());
+        if let Some(dir) = &cli.oci_dir
+            && StandaloneImageSource::oci_layout_holds(dir, name, platform)
+        {
+            let place = format!("the --oci-dir layout {}", dir.display());
+            return Some(format!(
+                "the Dockerfile builds from {shown}, which is in {place}, and a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which cannot read it there and would look {shown} up itself, so it could build from a different image; build without --ssh, or push {shown} to a registry and build from it there"
+            ));
+        }
+        if cli.pull {
+            continue;
+        }
+        let Some((local, _, _)) = store.resolve_local_image(name, platform) else {
+            continue;
+        };
+        let on = if platform.variant.is_empty() {
+            format!("{}/{}", platform.os, platform.architecture)
+        } else {
+            format!("{}/{}/{}", platform.os, platform.architecture, platform.variant)
+        };
+        let kiri = format!(
+            "a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which cannot read Forge's store and would look {shown} up itself"
+        );
+        match engine(name) {
+            Ok(Some(held)) if !held.is_for(&platform.os, &platform.architecture) => {}
+            Ok(Some(held)) if held.id == local.config_digest.as_str() => {
+                let platforms: std::collections::HashSet<_> =
+                    images.iter().filter(|(n, _)| n == name).map(|(_, p)| (p.os.as_str(), p.architecture.as_str())).collect();
+                if platforms.len() < 2 {
+                    continue;
+                }
+            }
+            Ok(Some(held)) => {
+                let id = held.id;
+                let short = id.strip_prefix("sha256:").unwrap_or(&id);
+                return Some(format!(
+                    "the Dockerfile builds from {shown}, and the engine holds an image under that name (ID {}) that differs from the one Forge's own image store holds for {on} (ID {}); {kiri}, finding the engine's first, so it would build from an image other than Forge's; remove the engine's copy (docker rmi {shown}) so that Kiri pulls {shown} from its registry, or put Forge's image in the engine (build {shown} again with --standalone --load)",
+                    short.get(..12).unwrap_or(short),
+                    &local.config_digest.hex()[..12],
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Some(format!(
+                    "the Dockerfile builds from {shown}, which is in Forge's own image store, and Forge could not ask the engine whether it holds an image under that name ({e}); {kiri}, finding the engine's first if it holds one, so it could build from an image other than Forge's; build again once the engine answers"
+                ));
+            }
+        }
+        let refusal = match registry(name, platform) {
+            Ok(Some(remote)) if remote == local.config_digest => continue,
+            Ok(Some(remote)) => format!(
+                "the Dockerfile builds from {shown}, and the image Forge's own image store holds under that name (ID {}) differs from the one its registry holds for {on} (ID {}); {kiri}, so it could build from an image other than Forge's; push Forge's image first (build {shown} again with --push), or pass --pull to build from the one Kiri looks up (the registry's, unless the engine holds an image of that name)",
+                &local.config_digest.hex()[..12],
+                &remote.hex()[..12],
+            ),
+            Ok(None) => format!(
+                "the Dockerfile builds from {shown}, which is in Forge's own image store but not in its registry for {on}; {kiri}, so it could build from a different image or find none; push {shown} first (build it again with --push)"
+            ),
+            Err(e) => format!(
+                "the Dockerfile builds from {shown}, which is in Forge's own image store, and Forge could not ask its registry whether it holds the same image ({e}); {kiri}, so it could build from a different image; push {shown} first (build it again with --push)"
+            ),
+        };
+        return Some(refusal);
+    }
+    None
+}
+
+/// Builds each platform the build asks for in Kiri, with the SSH agent
+/// forwarded as in [`run_engine_build`], under a name of Forge's own, then
+/// takes each image out of the engine into `store` and removes the name,
+/// so the rest of a standalone build (push, `--output`, the index of several
+/// platforms, `--load`, `--iidfile`) runs on it as on its own images. No
+/// later step needs the name: `--load` sends Forge's own copy. Any name
+/// still held is removed on every way out, SIGINT, SIGTERM and SIGHUP
+/// included. Refused, before anything is built, when an image the
+/// Dockerfile names (`images`) is one Forge would find where Kiri would not
+/// find the same image ([`local_image_refusal`], asking the engine, then
+/// `registry`).
+///
+/// `None` when the engine is not Kiri 0.3.0 or newer (it answers 404 at
+/// `/kiri/build/ssh` or `/kiri/build`) or cannot be reached: nothing was
+/// built, and the build goes on standalone, as it did before.
+#[allow(clippy::too_many_arguments)]
+fn build_in_kiri(
+    cli: &BuildCli,
+    dockerfile_text: Option<&str>,
+    sock: &Path,
+    store: &LocalStore,
+    work: &Path,
+    tags: &[String],
+    images: &[(String, Platform)],
+    registry: &RegistryClient,
+) -> Result<Option<BuiltImages>, i32> {
+    let base = build_kiri_request_body(cli, dockerfile_text, true).map_err(|m| {
+        eprintln!("ERROR: failed to build: {m}");
+        1
+    })?;
+    let client = UnixHttpClient::new(sock.to_path_buf(), work.to_path_buf());
+    let platforms: Vec<Option<conv_platform::Platform>> = if cli.platforms.is_empty() {
+        vec![None]
+    } else {
+        cli.platforms.iter().cloned().map(Some).collect()
+    };
+    let multi_platform = platforms.len() > 1;
+    let host = host_platform_for_standalone(true);
+    let temp = EngineTempNames::new(client.clone(), work);
+    let mut ids = Vec::with_capacity(platforms.len());
+    let mut warnings: Vec<String> = Vec::new();
+    for (idx, plat) in platforms.iter().enumerate() {
+        let session = match client.try_open_ssh_session(&cli.ssh) {
+            Ok(Some(token)) => token,
+            Ok(None) if idx == 0 => return Ok(None),
+            Ok(None) => {
+                eprintln!("ERROR: failed to build: the engine stopped offering SSH agent sessions (POST /kiri/build/ssh answered HTTP 404) after the first platform was built");
+                return Err(1);
+            }
+            Err(m) => {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+        };
+        if idx == 0 {
+            let in_engine = |name: &str| client.image_id(name, ENGINE_CHECK_TIMEOUT);
+            let lookup = |name: &str, platform: &Platform| registry_image_id(registry, name, platform, REGISTRY_CHECK_TIMEOUT);
+            if let Some(m) = local_image_refusal(cli, store, images, &in_engine, &lookup) {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+            if !cli.quiet
+                && let Some(w) = kiri_ssh_flags_warning(cli)
+            {
+                eprintln!("{w}");
+            }
+        }
+        let arch = plat.as_ref().map_or(host.architecture.as_str(), |p| p.architecture.as_str());
+        // Held before the build starts, so the name is removed whatever
+        // happens from here on.
+        let name = temp.add(arch);
+        let mut body = base.clone();
+        body["tags"] = json!([name]);
+        if let Some(p) = plat {
+            body["platform"] = conv_platform::format_all(p).into();
+        }
+        body["ssh"] = json!({"session": session});
+        let (status, answer, sent) = match temp.post(cli, &name, &body) {
+            Ok(r) => r,
+            // A signal closed the connection: it removes the names and ends
+            // the build, and there is nothing more to say.
+            Err(_) if SIGNAL_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) => return Err(130),
+            Err(e)
+                if idx == 0
+                    && matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                eprintln!("ERROR: cannot connect to {}: {e}", sock.display());
+                return Err(1);
+            }
+        };
+        if status == 404 && idx == 0 {
+            return Ok(None);
+        }
+        for w in sent {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        if answer["aux"]["ID"].as_str().is_none() {
+            return Err(kiri_build_failure(status, &answer));
+        }
+        let names = if multi_platform { Vec::new() } else { tags.to_vec() };
+        match client.import_engine_image(&name, store, &names) {
+            Ok(id) => ids.push(id),
+            Err(e) => {
+                eprintln!("ERROR: failed to build: the image Kiri built could not be taken out of the engine: {e}");
+                return Err(1);
+            }
+        }
+        // In Forge's store now: the engine's copy is not needed.
+        temp.remove(&name);
+    }
+    if !cli.quiet {
+        eprint!("{}", build::warnings_summary(&warnings));
+    }
+    Ok(Some(BuiltImages {
+        annotations: vec![BTreeMap::new(); ids.len()],
+        ids,
+        platforms,
+        tags: tags.to_vec(),
+        cache: None,
+    }))
 }
 
 fn registry_cache_backend(client: &RegistryClient) -> Option<Arc<dyn RegistryCacheBackend>> {
@@ -1287,10 +2048,14 @@ fn host_platform_for_standalone(using_daemon: bool) -> Platform {
     }
 }
 
+/// `kiri_export` is set when the build is sent to Kiri first
+/// ([`Route::KiriThenExport`], [`build_in_kiri`]); when the engine is not
+/// Kiri, or none answers, the build runs here.
 fn run_standalone_build(
     cli: &BuildCli,
     dockerfile_text: Option<String>,
     load_into_socket: Option<PathBuf>,
+    kiri_export: Option<KiriExport>,
 ) -> Result<(), i32> {
     let began = Instant::now();
     let base_tmp = std::env::temp_dir()
@@ -1364,6 +2129,20 @@ fn run_standalone_build(
         scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
     }
     let reg_client = RegistryClient::new(reg_cfg);
+    if let Some(KiriExport { sock: Some(sock), images }) = &kiri_export {
+        // As in a build by Forge, SIGINT and SIGTERM stop neither the push
+        // nor the load, so the work folder is removed when they end. While
+        // the images are built in Kiri, the guard of their temporary names
+        // acts on them instead; dropped, it puts this one back.
+        let _signals = StandaloneSignalCancel::arm_with(|_| {}, &[libc::SIGINT, libc::SIGTERM], true);
+        match build_in_kiri(cli, dockerfile_text.as_deref(), sock, &store, &work, &normalized_tags, images, &reg_client) {
+            Ok(Some(built)) => {
+                return finish_standalone_build(cli, store, reg_client, work, built, cli.load.then(|| sock.clone()));
+            }
+            Ok(None) => {}
+            Err(code) => return Err(code),
+        }
+    }
     let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)))
         .with_always_pull(cli.pull);
 
@@ -1736,7 +2515,14 @@ fn run_standalone_build(
                     let _ = stderr.write_all(rest.as_bytes());
                 }
                 if ssh_in_engine && reason == "RUN --mount=type=ssh" {
-                    eprintln!("ERROR: failed to build: {}", ssh_in_engine_refusal(std::env::consts::OS));
+                    let why = NotInKiri::of(
+                        cli.standalone,
+                        kiri_export.is_some(),
+                        daemon_client.is_some(),
+                        forge_only(cli),
+                        Unseen::of(cli, &dockerfile_bytes),
+                    );
+                    eprintln!("ERROR: failed to build: {}", ssh_in_engine_refusal(std::env::consts::OS, why));
                 } else {
                     eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
                 }
@@ -1791,6 +2577,47 @@ fn run_standalone_build(
     if !cli.quiet {
         eprint!("{}", build::warnings_summary(&warnings));
     }
+
+    let built = BuiltImages {
+        ids: built_ids,
+        annotations: per_platform_annotations,
+        platforms: target_platforms,
+        tags: normalized_tags,
+        cache: Some(combined_cache),
+    };
+    finish_standalone_build(cli, store, reg_client, work, built, load_into_socket)
+}
+
+/// What a build's steps made, per platform, for what comes after them:
+/// writing the output, pushing, exporting the cache and loading.
+struct BuiltImages {
+    ids: Vec<Digest>,
+    annotations: Vec<BTreeMap<String, String>>,
+    platforms: Vec<Option<conv_platform::Platform>>,
+    /// The tags in full (`docker.io/library/app:latest`).
+    tags: Vec<String>,
+    /// What `--cache-to` exports; `None` skips `--cache-to`.
+    cache: Option<CacheBuildData>,
+}
+
+fn finish_standalone_build(
+    cli: &BuildCli,
+    store: Arc<LocalStore>,
+    reg_client: RegistryClient,
+    work: PathBuf,
+    built: BuiltImages,
+    load_into_socket: Option<PathBuf>,
+) -> Result<(), i32> {
+    let BuiltImages {
+        ids: built_ids,
+        annotations: per_platform_annotations,
+        platforms: target_platforms,
+        tags: normalized_tags,
+        cache,
+    } = built;
+    let multi_platform = built_ids.len() > 1;
+    let cache_to = if cache.is_some() { &cli.cache_to[..] } else { &[] };
+    let combined_cache = cache.unwrap_or_default();
 
     // Export built image(s) and determine the final image/index digest.
     let final_id: Digest = if !multi_platform {
@@ -1958,7 +2785,7 @@ fn run_standalone_build(
     }
 
     // Export build cache (`--cache-to`).
-    for spec in &cli.cache_to {
+    for spec in cache_to {
         match spec {
             CacheExportSpec::Local {
                 dest,
@@ -2461,23 +3288,54 @@ fn prepare_remote_url_context(
 }
 
 static SIGNAL_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last signal [`on_build_signal`] caught.
+static SIGNAL_NUMBER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-extern "C" fn on_build_signal(_sig: libc::c_int) {
+extern "C" fn on_build_signal(sig: libc::c_int) {
+    SIGNAL_NUMBER.store(sig, std::sync::atomic::Ordering::SeqCst);
     SIGNAL_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 struct StandaloneSignalCancel {
     done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Each signal this caught with its disposition from before, put back
+    /// when this is dropped; empty when nothing is put back.
+    previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl StandaloneSignalCancel {
     fn arm(cancel: kiri_forge::ports::Cancel) -> Self {
-        SIGNAL_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
-        // SAFETY: `on_build_signal` only performs a lock-free atomic store.
-        unsafe {
-            libc::signal(libc::SIGINT, on_build_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGTERM, on_build_signal as *const () as libc::sighandler_t);
+        Self::arm_with(move |_| cancel.cancel(), &[libc::SIGINT, libc::SIGTERM], false)
+    }
+
+    /// Catches `signals` until dropped, and runs `on_signal` with the
+    /// signal, once, on a thread of its own, when one comes. Without
+    /// `put_back`, as a build by Forge has always done: a signal that came
+    /// before is forgotten, and each signal stays caught, with nothing done
+    /// about it, after this is dropped. With `put_back`, a signal the
+    /// process ignores stays ignored, one that came while another of these
+    /// was armed is acted on at once, and each signal's disposition from
+    /// before is put back when this is dropped.
+    fn arm_with(on_signal: impl FnOnce(libc::c_int) + Send + 'static, signals: &[libc::c_int], put_back: bool) -> Self {
+        if !put_back {
+            SIGNAL_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut previous = Vec::new();
+        for &sig in signals {
+            if put_back {
+                // SAFETY: an all-zero `sigaction` is a valid value, and a
+                // null new action only reads the disposition of `sig`.
+                let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0 || old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                previous.push((sig, old));
+            }
+            // SAFETY: `on_build_signal` only performs lock-free atomic stores.
+            unsafe {
+                libc::signal(sig, on_build_signal as *const () as libc::sighandler_t);
+            }
         }
         let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let done_bg = Arc::clone(&done);
@@ -2487,7 +3345,8 @@ impl StandaloneSignalCancel {
                 let mut g = done_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                 while !*g {
                     if SIGNAL_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
-                        cancel.cancel();
+                        drop(g);
+                        on_signal(SIGNAL_NUMBER.load(std::sync::atomic::Ordering::SeqCst));
                         return;
                     }
                     g = done_bg
@@ -2498,7 +3357,7 @@ impl StandaloneSignalCancel {
                 }
             })
             .ok();
-        StandaloneSignalCancel { done, thread }
+        StandaloneSignalCancel { done, thread, previous }
     }
 }
 
@@ -2512,6 +3371,12 @@ impl Drop for StandaloneSignalCancel {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        for (sig, old) in &self.previous {
+            // SAFETY: puts back the disposition `sig` had when this was armed.
+            unsafe {
+                libc::sigaction(*sig, old, std::ptr::null_mut());
+            }
+        }
     }
 }
 
@@ -2521,12 +3386,781 @@ mod tests {
 
     #[test]
     fn ssh_in_engine_refusal_gives_each_system_its_own_advice() {
-        assert!(ssh_in_engine_refusal("macos").ends_with("on macOS; with Kiri running, build without --standalone and Kiri forwards the agent"));
+        use NotInKiri::*;
+        // An explicit --standalone on macOS: building without it is the way.
         assert_eq!(
-            ssh_in_engine_refusal("linux"),
-            "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent"
+            ssh_in_engine_refusal("macos", Standalone),
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS; with Kiri running, build without --standalone and Kiri forwards the agent"
         );
-        assert_eq!(ssh_in_engine_refusal("freebsd"), "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine");
+        // Without --standalone, the sentence must not tell the user to drop
+        // a flag they did not give. A 404 at /kiri/build/ssh means older
+        // than Kiri 0.3.0, not "not Kiri".
+        let old = ssh_in_engine_refusal("macos", OldEngine);
+        assert_eq!(
+            old,
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and the engine in use is not Kiri 0.3.0 or newer; with Kiri 0.3.0 or newer as the engine, Kiri forwards the agent"
+        );
+        let no_engine = ssh_in_engine_refusal("macos", NoEngine);
+        assert_eq!(
+            no_engine,
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and no engine is running; start Kiri and build again, and Kiri forwards the agent"
+        );
+        // Each reason Forge could not tell before the build has its own way
+        // out: a remote context, whose Dockerfile Forge does not read first
+        // and which Kiri does not take from git, is cloned; a step that
+        // comes from a base image is built with --load alone, then pushed or
+        // saved from the engine.
+        let remote = ssh_in_engine_refusal("macos", Undecided(Unseen::RemoteContext));
+        assert_eq!(
+            remote,
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and Forge could not tell before the build that a RUN step mounts the agent, so the build was not sent to Kiri; clone or download the remote context and build from the local folder, where Forge reads the Dockerfile before the build"
+        );
+        let onbuild = ssh_in_engine_refusal("macos", Undecided(Unseen::BaseImage));
+        assert_eq!(
+            onbuild,
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and the step that mounts the agent comes from a base image (ONBUILD), not from the Dockerfile, so Forge could not tell before the build and did not send the build to Kiri; build with --load alone, so that Kiri builds the image with the agent, then push it with docker push or save it with docker save"
+        );
+        let unplanned = ssh_in_engine_refusal("macos", Undecided(Unseen::NotPlanned));
+        assert_eq!(
+            unplanned,
+            "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine on macOS, and Forge could not tell from the Dockerfile before the build that a RUN step mounts the agent, so the build was not sent to Kiri; build with --load alone, so that Kiri builds the image with the agent, then push it with docker push or save it with docker save"
+        );
+        for m in [&old, &no_engine, &remote, &onbuild, &unplanned] {
+            assert!(!m.contains("--standalone") && !m.contains("not Kiri;"), "{m}");
+        }
+        // Linux and other systems are as they were, whatever the reason.
+        let undecided = Undecided(Unseen::NotPlanned);
+        for why in [Standalone, NoEngine, OldEngine, undecided] {
+            assert_eq!(
+                ssh_in_engine_refusal("linux", why),
+                "SSH agent forwarding (--ssh) is not available when RUN steps run as containers in a Docker engine; build with --standalone and Forge's own sandbox forwards the agent"
+            );
+            assert_eq!(
+                ssh_in_engine_refusal("freebsd", why),
+                "SSH agent forwarding (--ssh) is not available when RUN steps go to a container engine"
+            );
+        }
+        // (standalone, sent to Kiri, engine answers, forge_only) -> reason
+        let table = [
+            ((true, false, true, true), Standalone),
+            ((true, true, true, true), Standalone),
+            ((false, true, true, true), OldEngine),
+            ((false, true, false, true), NoEngine),
+            ((false, false, true, true), undecided),
+            ((false, false, false, true), undecided),
+            // --load alone with no engine: built here because none answered.
+            ((false, false, false, false), NoEngine),
+        ];
+        for ((standalone, kiri, engine, forge_only), want) in table {
+            let got = NotInKiri::of(standalone, kiri, engine, forge_only, Unseen::NotPlanned);
+            assert_eq!(got, want, "{standalone} {kiri} {engine} {forge_only}");
+        }
+    }
+
+    #[test]
+    fn unseen_tells_a_remote_context_and_a_base_image_step_apart() {
+        let s = Scratch::new("unseen");
+        let ctx = s.0.join("ctx").display().to_string();
+        let local = cli_of(&["--push", "-t", "r.example/a:1", &ctx]);
+        // The Dockerfile's own steps mount no agent: one came from a base
+        // image's ONBUILD.
+        assert_eq!(Unseen::of(&local, b"FROM alpine:3\nRUN true\n"), Unseen::BaseImage);
+        assert_eq!(Unseen::of(&local, b"FROM alpine:3 AS k\nRUN --mount=type=ssh true\nFROM alpine:3\n"), Unseen::BaseImage, "not reached");
+        // A Dockerfile that cannot be planned before the build.
+        assert_eq!(Unseen::of(&local, b"FROM\n"), Unseen::NotPlanned);
+        // A remote context, whatever its Dockerfile.
+        for remote in ["https://example.com/ctx.tar", "git@example.com:x/y.git", "https://example.com/x/y.git#main"] {
+            let cli = cli_of(&["--push", "-t", "r.example/a:1", remote]);
+            assert_eq!(Unseen::of(&cli, b"FROM alpine:3\nRUN true\n"), Unseen::RemoteContext, "{remote}");
+        }
+    }
+
+    /// A build's options as parsed from `args` (the context last).
+    fn cli_of(args: &[&str]) -> BuildCli {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        parse_build_cli(&args).unwrap().unwrap()
+    }
+
+    #[test]
+    fn choose_route_sends_a_build_to_kiri_only_when_a_reached_run_mounts_the_agent() {
+        let s = Scratch::new("route");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let ctx = s.0.join("ctx");
+        let ssh = format!("default={}", agent.display());
+        let route = |dockerfile: &str, extra: &[&str], linux: bool| {
+            fs::write(ctx.join("Dockerfile"), dockerfile).unwrap();
+            let mut args = vec!["--ssh", ssh.as_str(), "--push", "-t", "reg.example/app:1"];
+            args.extend_from_slice(extra);
+            let ctx = ctx.display().to_string();
+            args.push(&ctx);
+            let (r, plan) = choose_route(&cli_of(&args), None, linux);
+            (r, plan.map(|p| p.images))
+        };
+        use Route::*;
+
+        // --ssh given, but no RUN mounts the agent: built by Forge, as before.
+        assert_eq!(route("FROM alpine:3\nRUN true\n", &[], false).0, Standalone);
+        assert_eq!(route("FROM alpine:3\nRUN --mount=type=secret,id=x true\n", &[], false).0, Standalone);
+        // A reached RUN mounts it: Kiri, with the images the build names.
+        let (r, images) = route("FROM alpine:3\nRUN --mount=type=ssh true\n", &[], false);
+        assert_eq!(r, KiriThenExport);
+        let names: Vec<String> = images.unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["docker.io/library/alpine:3"]);
+        // Only stages the build reaches count, for its --target.
+        let staged = "FROM alpine:3 AS keys\nRUN --mount=type=ssh true\nFROM busybox AS app\nRUN true\n";
+        assert_eq!(route(staged, &[], false).0, Standalone, "the ssh stage is not reached");
+        assert_eq!(route(staged, &["--target", "keys"], false).0, KiriThenExport);
+        let copied = "FROM alpine:3 AS keys\nRUN --mount=type=ssh true > /k\nFROM busybox\nCOPY --from=keys /k /k\n";
+        let (r, images) = route(copied, &[], false);
+        assert_eq!(r, KiriThenExport, "reached through COPY --from");
+        let names: Vec<String> = images.unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["docker.io/library/busybox:latest", "docker.io/library/alpine:3"]);
+        // Through build args, on each platform asked for.
+        let arg = "ARG STAGE=plain\nFROM alpine:3 AS plain\nRUN true\nFROM alpine:3 AS keys\nRUN --mount=type=ssh true\nFROM ${STAGE}\n";
+        assert_eq!(route(arg, &[], false).0, Standalone);
+        assert_eq!(route(arg, &["--build-arg", "STAGE=keys"], false).0, KiriThenExport);
+        let by_arch = "FROM alpine:3 AS amd64\nRUN true\nFROM alpine:3 AS arm64\nRUN --mount=type=ssh true\nFROM ${TARGETARCH}\n";
+        assert_eq!(route(by_arch, &["--platform", "linux/amd64"], false).0, Standalone);
+        let (r, images) = route(by_arch, &["--platform", "linux/amd64,linux/arm64"], false);
+        assert_eq!(r, KiriThenExport);
+        let archs: Vec<String> = images.unwrap().into_iter().map(|(_, p)| p.architecture).collect();
+        assert_eq!(archs, ["amd64", "arm64"], "each image is looked up for its own platform");
+        // Cannot be told before the build: built by Forge, as before.
+        assert_eq!(route("FROM alpine:3\nRUN --mount=type=ssh true\nFROM\n", &[], false).0, Standalone, "a Dockerfile that does not plan");
+        fs::remove_file(ctx.join("Dockerfile")).unwrap();
+        let (r, _) = choose_route(&cli_of(&["--ssh", &ssh, "--push", "-t", "reg.example/app:1", ctx.to_str().unwrap()]), None, false);
+        assert_eq!(r, Standalone, "no Dockerfile to read");
+        let (r, _) = choose_route(&cli_of(&["--ssh", &ssh, "--push", "-t", "reg.example/app:1", "https://example.com/ctx.tar"]), None, false);
+        assert_eq!(r, Standalone, "a remote context");
+        // The text given with -f - is what is read.
+        let cli = cli_of(&["--ssh", &ssh, "--push", "-t", "reg.example/app:1", ctx.to_str().unwrap()]);
+        assert_eq!(choose_route(&cli, Some("FROM alpine:3\nRUN --mount=type=ssh true\n"), false).0, KiriThenExport);
+
+        // Linux, --standalone, no --ssh, and --ssh with --load alone keep
+        // their routes, whatever the Dockerfile.
+        let mounts = "FROM alpine:3\nRUN --mount=type=ssh true\n";
+        assert_eq!(route(mounts, &[], true).0, Standalone);
+        assert_eq!(route(mounts, &["--standalone"], false).0, Standalone);
+        fs::write(ctx.join("Dockerfile"), mounts).unwrap();
+        let (r, plan) = choose_route(&cli_of(&["--push", "-t", "reg.example/app:1", ctx.to_str().unwrap()]), None, false);
+        assert_eq!((r, plan.is_none()), (Standalone, true));
+        let (r, plan) = choose_route(&cli_of(&["--ssh", &ssh, "--load", ctx.to_str().unwrap()]), None, false);
+        assert_eq!((r, plan.is_none()), (Engine, true));
+    }
+
+    #[test]
+    fn kiri_ssh_flags_warning_names_each_flag_kiri_is_not_given() {
+        let s = Scratch::new("flags");
+        let ctx = s.0.join("ctx").display().to_string();
+        assert_eq!(kiri_ssh_flags_warning(&cli_of(&["--push", "-t", "r.example/a:1", "--progress", "plain", &ctx])), None);
+        let cache = format!("type=local,src={}", s.0.join("cache").display());
+        let w = kiri_ssh_flags_warning(&cli_of(&[
+            "--push", "-t", "r.example/a:1", "--cache-from", &cache, "--pull", "--insecure-registry", "r.example", "--progress", "tty", &ctx,
+        ]));
+        assert_eq!(
+            w.as_deref(),
+            Some("WARNING: a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which is not given these flags, so it is built without them: --cache-from, --pull, --insecure-registry (for base images; the push still uses it), --progress tty")
+        );
+        let w = kiri_ssh_flags_warning(&cli_of(&["-o", "type=oci,dest=/dev/null", "--insecure-registry", "r.example", &ctx]));
+        assert!(w.unwrap().ends_with("so it is built without them: --insecure-registry"));
+    }
+
+    #[test]
+    fn build_route_sends_ssh_builds_forge_must_finish_through_kiri_off_linux() {
+        use Route::*;
+        // (standalone, forge_only, ssh, linux) -> route
+        let table = [
+            ((false, false, false, false), Engine),
+            ((false, false, true, false), Engine),
+            ((false, false, false, true), Engine),
+            ((false, false, true, true), Engine),
+            ((false, true, false, false), Standalone),
+            ((false, true, true, false), KiriThenExport),
+            ((false, true, false, true), Standalone),
+            // Linux: Forge's own sandbox forwards the agent; unchanged.
+            ((false, true, true, true), Standalone),
+            // An explicit --standalone always stays standalone.
+            ((true, false, false, false), Standalone),
+            ((true, false, true, false), Standalone),
+            ((true, true, true, false), Standalone),
+            ((true, true, true, true), Standalone),
+            ((true, false, true, true), Standalone),
+        ];
+        for ((standalone, forge_only, ssh, linux), want) in table {
+            assert_eq!(
+                build_route(standalone, forge_only, ssh, linux),
+                want,
+                "standalone={standalone} forge_only={forge_only} ssh={ssh} linux={linux}"
+            );
+        }
+    }
+
+    /// One request the mock engine was sent.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    }
+
+    /// A stand-in for an engine on a Unix socket: records each request,
+    /// then answers it with `answer(method, path, body)`.
+    fn mock_engine(
+        sock: &Path,
+        answer: impl Fn(&str, &str, &[u8]) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> Arc<std::sync::Mutex<Vec<Seen>>> {
+        use std::io::{BufRead as _, BufReader};
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_owned();
+                let path = parts.next().unwrap_or_default().to_owned();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                seen_srv.lock().unwrap().push(Seen { method: method.clone(), path: path.clone(), body: body.clone() });
+                let (status, reply) = answer(&method, &path, &body);
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let _ = out.write_all(&reply);
+            }
+        });
+        seen
+    }
+
+    /// A one-layer image for `arch` as the engine saves it
+    /// (`GET /images/{name}/get`): the archive and the image's config.
+    fn engine_archive(arch: &str) -> (Vec<u8>, Vec<u8>) {
+        let file = |b: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]| {
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            b.append_data(&mut h, name, data).unwrap();
+        };
+        let mut layer = tar::Builder::new(Vec::new());
+        file(&mut layer, "built.txt", format!("built for {arch}").as_bytes());
+        let layer = layer.into_inner().unwrap();
+        let diff_id = Digest::of(&layer);
+        let config = serde_json::to_vec(&json!({
+            "architecture": arch,
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [diff_id.as_str()]},
+        }))
+        .unwrap();
+        let config_path = format!("blobs/sha256/{}", Digest::of(&config).hex());
+        let layer_path = format!("blobs/sha256/{}", diff_id.hex());
+        let manifest = json!([{"Config": config_path, "RepoTags": [], "Layers": [layer_path]}]);
+        let mut b = tar::Builder::new(Vec::new());
+        file(&mut b, "manifest.json", &serde_json::to_vec(&manifest).unwrap());
+        file(&mut b, &config_path, &config);
+        file(&mut b, &layer_path, &layer);
+        (b.into_inner().unwrap(), config)
+    }
+
+    /// The engine name in a request path (`/images/<name>/get`, with `:`
+    /// sent as `%3A`).
+    fn image_name_in(path: &str) -> String {
+        let rest = path.strip_prefix("/images/").unwrap_or_default();
+        let name = rest.split(['/', '?']).next().unwrap_or_default();
+        name.replace("%3A", ":")
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Short: a Unix socket path has a small limit on macOS.
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = PathBuf::from(format!("/tmp/kfg-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(p.join("ctx")).unwrap();
+            fs::write(p.join("ctx/Dockerfile"), "FROM scratch\nRUN --mount=type=ssh true\n").unwrap();
+            fs::create_dir_all(p.join("work")).unwrap();
+            Scratch(p)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A Kiri stand-in: offers SSH sessions, builds what `/kiri/build` asks
+    /// for under the name it is given, and saves it on `GET .../get`, except
+    /// for `fail_arch`, whose save fails.
+    fn mock_kiri(sock: &Path, fail_arch: Option<&'static str>) -> Arc<std::sync::Mutex<Vec<Seen>>> {
+        let built = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+        mock_engine(sock, move |method, path, body| match (method, path) {
+            ("POST", "/kiri/build/ssh") => (200, br#"{"session":"ssh-session-1"}"#.to_vec()),
+            ("POST", "/kiri/build") => {
+                let v: Value = serde_json::from_slice(body).unwrap();
+                let name = v["tags"][0].as_str().unwrap().to_owned();
+                let arch = v["platform"].as_str().unwrap_or("linux/arm64").split('/').nth(1).unwrap().to_owned();
+                let (_, config) = engine_archive(&arch);
+                built.lock().unwrap().insert(name, arch);
+                let lines = format!(
+                    "{}\n{}\n",
+                    json!({"stream": "#1 [1/1] RUN --mount=type=ssh true\n"}),
+                    json!({"aux": {"ID": Digest::of(&config).as_str()}})
+                );
+                (200, lines.into_bytes())
+            }
+            ("GET", p) if p.starts_with("/images/") => {
+                let Some(arch) = built.lock().unwrap().get(&image_name_in(p)).cloned() else {
+                    return (404, br#"{"message":"No such image"}"#.to_vec());
+                };
+                if p.ends_with("/json") {
+                    (200, b"{}".to_vec())
+                } else if Some(arch.as_str()) == fail_arch {
+                    (500, br#"{"message":"save failed"}"#.to_vec())
+                } else {
+                    (200, engine_archive(&arch).0)
+                }
+            }
+            ("DELETE", p) if p.starts_with("/images/") => (200, b"[]".to_vec()),
+            _ => (404, br#"{"message":"page not found"}"#.to_vec()),
+        })
+    }
+
+    fn kiri_build_cli(s: &Scratch, agent: &Path, extra: &[&str]) -> BuildCli {
+        let mut args: Vec<String> = vec!["--ssh".into(), format!("default={}", agent.display()), "-q".into()];
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        args.push(s.0.join("ctx").display().to_string());
+        parse_build_cli(&args).unwrap().unwrap()
+    }
+
+    #[test]
+    fn build_in_kiri_builds_each_platform_in_kiri_and_removes_each_temporary_name_once_it_is_in_the_store() {
+        let s = Scratch::new("kx-ok");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let sock = s.0.join("kiri.sock");
+        let seen = mock_kiri(&sock, None);
+        let cli = kiri_build_cli(&s, &agent, &["--platform", "linux/amd64,linux/arm64", "-o", "type=oci,dest=/dev/null", "-t", "app:1"]);
+        let store = LocalStore::open(&s.0.join("store")).unwrap();
+        let tags = vec!["docker.io/library/app:1".to_owned()];
+
+        let built = build_in_kiri(&cli, None, &sock, &store, &s.0.join("work"), &tags, &[], &no_registry()).unwrap().expect("the engine is Kiri");
+
+        // One SSH session and one build per platform, each build under its
+        // own temporary name, with its platform and its session.
+        let requests = seen.lock().unwrap().clone();
+        let builds: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/kiri/build")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(builds.len(), 2);
+        let names: Vec<String> = builds.iter().map(|b| b["tags"][0].as_str().unwrap().to_owned()).collect();
+        for (b, want_platform) in builds.iter().zip(["linux/amd64", "linux/arm64"]) {
+            assert_eq!(b["platform"], want_platform);
+            assert_eq!(b["ssh"]["session"], "ssh-session-1");
+            assert_eq!(b["tags"].as_array().unwrap().len(), 1);
+            assert_eq!(b["builder"], "forge");
+        }
+        assert!(names[0].starts_with("kiri-forge-export-amd64-") && names[0].ends_with(":tmp"), "{names:?}");
+        assert!(names[1].starts_with("kiri-forge-export-arm64-") && names[1].ends_with(":tmp"), "{names:?}");
+        assert!(!builds.iter().any(|b| b["tags"].to_string().contains("app")), "the user's tag must not be given to Kiri here");
+
+        // Each name is removed as soon as its image is out of the engine,
+        // before the next platform is built; nothing else is removed.
+        let lines: Vec<String> = requests.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
+        let mut want = Vec::new();
+        for n in &names {
+            let e = n.replace(':', "%3A");
+            want.extend([
+                "POST /kiri/build/ssh".to_owned(),
+                "POST /kiri/build".to_owned(),
+                format!("GET /images/{e}/get"),
+                format!("DELETE /images/{e}?noprune=1"),
+            ]);
+        }
+        assert_eq!(lines, want);
+
+        // Each image is in Forge's store, as the engine had it; untagged,
+        // since several platforms are tagged on their index.
+        let want_ids: Vec<Digest> = ["amd64", "arm64"].iter().map(|a| Digest::of(&engine_archive(a).1)).collect();
+        assert_eq!(built.ids, want_ids);
+        assert_eq!(built.tags, tags);
+        assert!(built.cache.is_none(), "--cache-to has nothing to export");
+        assert_eq!(built.annotations.len(), 2);
+        for id in &built.ids {
+            let rec = store.recorded_image(id).expect("recorded in the store");
+            assert!(rec.names.is_empty());
+            assert!(store.layer_file(&rec.layers[0]).is_some());
+        }
+    }
+
+    #[test]
+    fn build_in_kiri_removes_its_temporary_names_when_it_fails() {
+        let s = Scratch::new("kx-fail");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let sock = s.0.join("kiri.sock");
+        // The second platform's image cannot be taken out of the engine.
+        let seen = mock_kiri(&sock, Some("arm64"));
+        let cli = kiri_build_cli(&s, &agent, &["--platform", "linux/amd64,linux/arm64", "--push", "-t", "reg.example/app:1"]);
+        let store = LocalStore::open(&s.0.join("store")).unwrap();
+
+        let got = build_in_kiri(&cli, None, &sock, &store, &s.0.join("work"), &[], &[], &no_registry());
+        assert!(matches!(got, Err(1)), "{:?}", got.as_ref().map(|o| o.is_some()));
+
+        let requests = seen.lock().unwrap().clone();
+        let built: Vec<String> = requests
+            .iter()
+            .filter(|r| r.path == "/kiri/build")
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["tags"][0].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(built.len(), 2);
+        let deleted: Vec<String> = requests.iter().filter(|r| r.method == "DELETE").map(|r| image_name_in(&r.path)).collect();
+        assert_eq!(deleted, built, "every temporary name, and only those, must be removed, once");
+    }
+
+    #[test]
+    fn build_in_kiri_leaves_an_engine_that_is_not_kiri_alone() {
+        let s = Scratch::new("kx-docker");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let sock = s.0.join("docker.sock");
+        // Plain Docker: 404 on every /kiri/ path.
+        let seen = mock_engine(&sock, |_, _, _| (404, br#"{"message":"page not found"}"#.to_vec()));
+        let cli = kiri_build_cli(&s, &agent, &["--push", "-t", "reg.example/app:1"]);
+        let store = LocalStore::open(&s.0.join("store")).unwrap();
+
+        let got = build_in_kiri(&cli, None, &sock, &store, &s.0.join("work"), &[], &[], &no_registry());
+        assert!(matches!(got, Ok(None)), "the build must go on standalone");
+        let requests: Vec<String> = seen.lock().unwrap().iter().map(|r| format!("{} {}", r.method, r.path)).collect();
+        assert_eq!(requests, ["POST /kiri/build/ssh"], "nothing built, named or removed");
+    }
+
+    #[test]
+    fn a_temporary_name_the_engine_keeps_is_named_in_one_warning_and_removed_once() {
+        let s = Scratch::new("kx-keep");
+        let sock = s.0.join("kiri.sock");
+        let seen = mock_engine(&sock, |method, path, _| match method {
+            "DELETE" if path.contains("amd64") => (409, br#"{"message":"image is in use by a container"}"#.to_vec()),
+            "DELETE" if path.contains("gone") => (404, br#"{"message":"No such image"}"#.to_vec()),
+            _ => (200, b"[]".to_vec()),
+        });
+        let client = UnixHttpClient::new(sock.clone(), s.0.join("work"));
+        let names = std::sync::Mutex::new(vec![
+            "kiri-forge-export-amd64-1:tmp".to_owned(),
+            "kiri-forge-export-arm64-2:tmp".to_owned(),
+            "kiri-forge-export-gone-3:tmp".to_owned(),
+        ]);
+
+        // One name now: only that one.
+        assert!(remove_engine_temp_names(&client, &names, Some("kiri-forge-export-arm64-2:tmp")).is_empty());
+        assert!(remove_engine_temp_names(&client, &names, Some("kiri-forge-export-arm64-2:tmp")).is_empty(), "already removed");
+        // The rest: one warning for the name the engine kept, none for a
+        // name it does not have.
+        assert_eq!(
+            remove_engine_temp_names(&client, &names, None),
+            ["WARNING: the temporary image kiri-forge-export-amd64-1:tmp could not be removed from the engine (the engine answered HTTP 409: image is in use by a container); remove it with: docker rmi kiri-forge-export-amd64-1:tmp"]
+        );
+        assert!(remove_engine_temp_names(&client, &names, None).is_empty(), "each name is tried once");
+        let deleted: Vec<String> = seen.lock().unwrap().iter().map(|r| format!("{} {}", r.method, r.path)).collect();
+        assert_eq!(
+            deleted,
+            [
+                "DELETE /images/kiri-forge-export-arm64-2%3Atmp?noprune=1",
+                "DELETE /images/kiri-forge-export-amd64-1%3Atmp?noprune=1",
+                "DELETE /images/kiri-forge-export-gone-3%3Atmp?noprune=1",
+            ],
+            "never forced"
+        );
+    }
+
+    #[test]
+    fn build_in_kiri_refuses_a_build_from_an_image_only_forge_would_find() {
+        let s = Scratch::new("kx-local");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let sock = s.0.join("kiri.sock");
+        let seen = mock_kiri(&sock, None);
+        let platform = Platform { os: "linux".into(), architecture: "arm64".into(), variant: String::new() };
+        let images = vec![("docker.io/library/localbase:1".to_owned(), platform.clone())];
+        let local = |store: &LocalStore| {
+            let config = json!({"architecture": "arm64", "os": "linux", "config": {}, "rootfs": {"type": "layers", "diff_ids": []}}).to_string().into_bytes();
+            store
+                .record_image(kiri_forge::ports::ImageRecord { config, layers: Vec::new(), names: vec!["docker.io/library/localbase:1".into()] })
+                .unwrap()
+        };
+        let empty = LocalStore::open(&s.0.join("empty")).unwrap();
+        // A registry stand-in that records what it is asked.
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        let registry = |answer: Result<Option<Digest>, String>| {
+            let asked = &asked;
+            move |name: &str, p: &Platform| {
+                asked.lock().unwrap().push(format!("{name} {}/{}", p.os, p.architecture));
+                answer.clone()
+            }
+        };
+        let kiri = "a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which cannot read Forge's store and would look localbase:1 up itself";
+        // An engine stand-in that records what it is asked.
+        let engine_asked = std::sync::Mutex::new(Vec::<String>::new());
+        let engine_for = |answer: Result<Option<String>, String>, architecture: &'static str| {
+            let engine_asked = &engine_asked;
+            move |name: &str| {
+                engine_asked.lock().unwrap().push(name.to_owned());
+                answer.clone().map(|held| {
+                    held.map(|id| kiri_forge::standalone::EngineImage { id, os: "linux".into(), architecture: architecture.into() })
+                })
+            }
+        };
+        let engine = |answer: Result<Option<String>, String>| engine_for(answer, "arm64");
+        let no_engine_image = engine(Ok(None));
+
+        // In Forge's own store, and the engine holds the same image under
+        // that name: it goes to Kiri, and the registry is not asked.
+        let held = LocalStore::open(&s.0.join("held")).unwrap();
+        let id = local(&held);
+        let other_id = Digest::of(b"another image's config");
+        let cli = kiri_build_cli(&s, &agent, &["--push", "-t", "reg.example/app:1"]);
+        assert_eq!(local_image_refusal(&cli, &held, &images, &engine(Ok(Some(id.as_str().to_owned()))), &registry(Ok(None))), None);
+        assert_eq!(engine_asked.lock().unwrap().as_slice(), ["docker.io/library/localbase:1"]);
+        assert!(asked.lock().unwrap().is_empty());
+        // The engine holds a different image under that name, whatever the
+        // registry holds: refused, naming both ways out, without asking it.
+        let refused_for_engine = format!(
+            "the Dockerfile builds from localbase:1, and the engine holds an image under that name (ID {}) that differs from the one Forge's own image store holds for linux/arm64 (ID {}); {kiri}, finding the engine's first, so it would build from an image other than Forge's; remove the engine's copy (docker rmi localbase:1) so that Kiri pulls localbase:1 from its registry, or put Forge's image in the engine (build localbase:1 again with --standalone --load)",
+            &other_id.hex()[..12],
+            &id.hex()[..12],
+        );
+        assert_eq!(
+            local_image_refusal(&cli, &held, &images, &engine(Ok(Some(other_id.as_str().to_owned()))), &registry(Ok(Some(id.clone())))),
+            Some(refused_for_engine)
+        );
+        // The engine could not be asked: refused, without asking the registry.
+        assert_eq!(
+            local_image_refusal(&cli, &held, &images, &engine(Err("the engine did not answer within 10 seconds".into())), &registry(Ok(Some(id.clone())))),
+            Some(format!("the Dockerfile builds from localbase:1, which is in Forge's own image store, and Forge could not ask the engine whether it holds an image under that name (the engine did not answer within 10 seconds); {kiri}, finding the engine's first if it holds one, so it could build from an image other than Forge's; build again once the engine answers"))
+        );
+        assert!(asked.lock().unwrap().is_empty());
+
+        // The engine holds an image of that name for another platform. Kiri
+        // passes it over and pulls the name, so the registry decides: the
+        // same image there goes to Kiri, a different one is refused, and the
+        // engine's id plays no part.
+        for held_id in [id.as_str().to_owned(), other_id.as_str().to_owned()] {
+            let other_platform = engine_for(Ok(Some(held_id)), "amd64");
+            assert_eq!(local_image_refusal(&cli, &held, &images, &other_platform, &registry(Ok(Some(id.clone())))), None);
+            let refused = local_image_refusal(&cli, &held, &images, &other_platform, &registry(Ok(Some(other_id.clone())))).unwrap();
+            assert!(refused.contains("differs from the one its registry holds for linux/arm64"), "{refused}");
+        }
+        // The name is wanted for two platforms, so Kiri pulls it for one and
+        // the pull replaces the engine's copy before the other is built. The
+        // same image in the engine is then not enough: the registry is asked
+        // as well, and a different image there is refused.
+        let two = vec![
+            ("docker.io/library/localbase:1".to_owned(), Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() }),
+            ("docker.io/library/localbase:1".to_owned(), platform.clone()),
+        ];
+        asked.lock().unwrap().clear();
+        let same_in_engine = engine(Ok(Some(id.as_str().to_owned())));
+        assert_eq!(local_image_refusal(&cli, &held, &two, &same_in_engine, &registry(Ok(Some(id.clone())))), None);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["docker.io/library/localbase:1 linux/arm64"]);
+        let refused = local_image_refusal(&cli, &held, &two, &same_in_engine, &registry(Ok(Some(other_id.clone())))).unwrap();
+        assert!(refused.contains("differs from the one its registry holds for linux/arm64"), "{refused}");
+        // The same name wanted twice for one platform is still one platform:
+        // the same image in the engine is enough and the registry is not asked.
+        let twice = vec![images[0].clone(), images[0].clone()];
+        asked.lock().unwrap().clear();
+        assert_eq!(local_image_refusal(&cli, &held, &twice, &same_in_engine, &registry(Ok(None))), None);
+        assert!(asked.lock().unwrap().is_empty());
+        // An engine that does not say which platform it holds the image for
+        // still has its id compared.
+        let unsaid = |id: String| move |_: &str| Ok(Some(kiri_forge::standalone::EngineImage { id: id.clone(), os: String::new(), architecture: String::new() }));
+        assert_eq!(local_image_refusal(&cli, &held, &images, &unsaid(id.as_str().to_owned()), &registry(Ok(None))), None);
+        assert!(local_image_refusal(&cli, &held, &images, &unsaid(other_id.as_str().to_owned()), &registry(Ok(Some(id.clone())))).unwrap().contains("the engine holds an image under that name"));
+        asked.lock().unwrap().clear();
+
+        // The engine holds no image of that name: the registry is asked for
+        // the image of that name for the platform, and the same image goes
+        // to Kiri.
+        assert_eq!(local_image_refusal(&cli, &held, &images, &no_engine_image, &registry(Ok(Some(id.clone())))), None);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["docker.io/library/localbase:1 linux/arm64"]);
+        // A different image: both ways out are named.
+        assert_eq!(
+            local_image_refusal(&cli, &held, &images, &no_engine_image, &registry(Ok(Some(other_id.clone())))),
+            Some(format!(
+                "the Dockerfile builds from localbase:1, and the image Forge's own image store holds under that name (ID {}) differs from the one its registry holds for linux/arm64 (ID {}); {kiri}, so it could build from an image other than Forge's; push Forge's image first (build localbase:1 again with --push), or pass --pull to build from the one Kiri looks up (the registry's, unless the engine holds an image of that name)",
+                &id.hex()[..12],
+                &other_id.hex()[..12],
+            ))
+        );
+        // None in the registry, or no answer: pushed first.
+        assert_eq!(
+            local_image_refusal(&cli, &held, &images, &no_engine_image, &registry(Ok(None))),
+            Some(format!("the Dockerfile builds from localbase:1, which is in Forge's own image store but not in its registry for linux/arm64; {kiri}, so it could build from a different image or find none; push localbase:1 first (build it again with --push)"))
+        );
+        assert_eq!(
+            local_image_refusal(&cli, &held, &images, &no_engine_image, &registry(Err("no answer within 20 seconds".into()))),
+            Some(format!("the Dockerfile builds from localbase:1, which is in Forge's own image store, and Forge could not ask its registry whether it holds the same image (no answer within 20 seconds); {kiri}, so it could build from a different image; push localbase:1 first (build it again with --push)"))
+        );
+        // Not in the store, or --pull: neither the engine nor the registry
+        // is asked at all.
+        asked.lock().unwrap().clear();
+        engine_asked.lock().unwrap().clear();
+        assert_eq!(local_image_refusal(&cli, &empty, &images, &no_engine_image, &registry(Ok(None))), None);
+        let pull = kiri_build_cli(&s, &agent, &["--push", "--pull", "-t", "reg.example/app:1"]);
+        assert_eq!(local_image_refusal(&pull, &held, &images, &no_engine_image, &registry(Ok(None))), None);
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(engine_asked.lock().unwrap().is_empty());
+
+        // In the --oci-dir layout: refused, --pull or not, without asking.
+        let layout = s.0.join("layout");
+        export_oci_dir_with_annotations(&held, &id, &layout, &BTreeMap::new()).unwrap();
+        let oci = kiri_build_cli(&s, &agent, &["--push", "--pull", "--oci-dir", layout.to_str().unwrap(), "-t", "reg.example/app:1"]);
+        assert_eq!(
+            local_image_refusal(&oci, &empty, &images, &no_engine_image, &registry(Ok(None))),
+            Some(format!("the Dockerfile builds from localbase:1, which is in the --oci-dir layout {}, and a build that forwards the SSH agent (--ssh) on macOS is built in Kiri, which cannot read it there and would look localbase:1 up itself, so it could build from a different image; build without --ssh, or push localbase:1 to a registry and build from it there", layout.display()))
+        );
+        let other = vec![("docker.io/library/alpine:3".to_owned(), platform)];
+        assert_eq!(local_image_refusal(&oci, &held, &other, &no_engine_image, &registry(Ok(None))), None, "a name found nowhere local goes to Kiri");
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(engine_asked.lock().unwrap().is_empty());
+
+        // Refused before anything is built or named in the engine.
+        let got = build_in_kiri(&oci, None, &sock, &empty, &s.0.join("work"), &[], &images, &no_registry());
+        assert!(matches!(got, Err(1)));
+        let requests: Vec<String> = seen.lock().unwrap().iter().map(|r| format!("{} {}", r.method, r.path)).collect();
+        assert_eq!(requests, ["POST /kiri/build/ssh"]);
+    }
+
+    /// A registry client that is never reached: given to builds that name
+    /// no image in Forge's store.
+    fn no_registry() -> RegistryClient {
+        RegistryClient::new(RegistryConfig::default())
+    }
+
+    #[test]
+    fn a_signal_retries_once_the_name_of_a_build_it_stopped_before_the_engine_gave_it() {
+        let s = Scratch::new("kx-flight");
+        let sock = s.0.join("kiri.sock");
+        // The engine gives the name of the build in flight only after the
+        // first try; it never gives "late".
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tries_srv = Arc::clone(&tries);
+        let seen = mock_engine(&sock, move |method, path, _| match method {
+            "DELETE" if path.contains("flight") && tries_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 => (200, b"[]".to_vec()),
+            "DELETE" if path.contains("flight") || path.contains("late") || path.contains("other") => (404, br#"{"message":"No such image"}"#.to_vec()),
+            _ => (200, b"[]".to_vec()),
+        });
+        let client = UnixHttpClient::new(sock.clone(), s.0.join("work"));
+        let wait = std::time::Duration::from_millis(10);
+
+        // In flight: a 404 is tried once more, and the second try removes it.
+        let mut held = vec!["kiri-forge-export-flight-1:tmp".to_owned(), "kiri-forge-export-other-2:tmp".to_owned()];
+        let warnings = remove_held_temp_names(&client, &mut held, None, Some("kiri-forge-export-flight-1:tmp"), wait, ENGINE_REMOVE_TIMEOUT);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(held.is_empty());
+        let deleted: Vec<String> = seen.lock().unwrap().iter().map(|r| image_name_in(&r.path)).collect();
+        assert_eq!(
+            deleted,
+            ["kiri-forge-export-flight-1:tmp", "kiri-forge-export-flight-1:tmp", "kiri-forge-export-other-2:tmp"],
+            "only the name in flight is tried twice"
+        );
+
+        // Still not there: the warning says the engine may yet give it.
+        seen.lock().unwrap().clear();
+        let mut held = vec!["kiri-forge-export-late-3:tmp".to_owned()];
+        assert_eq!(
+            remove_held_temp_names(&client, &mut held, None, Some("kiri-forge-export-late-3:tmp"), wait, ENGINE_REMOVE_TIMEOUT),
+            ["WARNING: the engine had not named the temporary image kiri-forge-export-late-3:tmp when the build was stopped; if it still finishes that build, remove the image with: docker rmi kiri-forge-export-late-3:tmp"]
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_removal_the_engine_does_not_answer_is_given_up_after_its_timeout_and_named_in_a_warning() {
+        let s = Scratch::new("kx-mute");
+        let sock = s.0.join("kiri.sock");
+        // An engine that takes the connection but never answers.
+        let _mute = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let client = UnixHttpClient::new(sock.clone(), s.0.join("work"));
+        let name = "kiri-forge-export-mute-1:tmp";
+        let mut held = vec![name.to_owned()];
+        let started = Instant::now();
+        let warnings = remove_held_temp_names(
+            &client,
+            &mut held,
+            None,
+            Some(name),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(warnings, [engine_temp_name_warning(name, "the engine did not answer within 2 seconds")]);
+        assert!(held.is_empty(), "tried once");
+        // A signal's removals end well within what a stopped build waits.
+        assert!(SIGNAL_REMOVE_TIMEOUT * 2 + IN_FLIGHT_RETRY_WAIT <= std::time::Duration::from_secs(12));
+    }
+
+    #[test]
+    fn a_signal_guard_that_puts_back_leaves_an_ignored_signal_ignored_and_restores_the_rest() {
+        // SIGUSR2: no other test touches it.
+        let sig = libc::SIGUSR2;
+        let disposition = || {
+            // SAFETY: an all-zero `sigaction` is valid; a null new action
+            // only reads the disposition.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) }, 0);
+            old.sa_sigaction
+        };
+        let handler = on_build_signal as *const () as libc::sighandler_t;
+        for before in [libc::SIG_IGN, libc::SIG_DFL] {
+            // SAFETY: sets the disposition of a signal no test sends.
+            unsafe { libc::signal(sig, before) };
+            let guard = StandaloneSignalCancel::arm_with(|_| {}, &[sig], true);
+            assert_eq!(disposition(), if before == libc::SIG_IGN { libc::SIG_IGN } else { handler });
+            drop(guard);
+            assert_eq!(disposition(), before, "put back as it was");
+        }
+        // SAFETY: as above.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+
+    #[test]
+    fn try_open_ssh_session_says_what_failed() {
+        let s = Scratch::new("kx-probe");
+        let agent = s.0.join("agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let specs = vec![("default".to_owned(), vec![agent.clone()])];
+        let sock = s.0.join("e.sock");
+        let _seen = mock_engine(&sock, |_, path, _| match path {
+            "/kiri/build/ssh" => (500, br#"{"message":"agent forwarding is off"}"#.to_vec()),
+            _ => (404, Vec::new()),
+        });
+        let client = UnixHttpClient::new(sock.clone(), s.0.join("work"));
+        assert_eq!(
+            client.try_open_ssh_session(&specs),
+            Err(format!("the engine at {} did not open an SSH agent session (POST /kiri/build/ssh answered HTTP 500: agent forwarding is off)", sock.display()))
+        );
+        let missing = s.0.join("none.sock");
+        let e = UnixHttpClient::new(missing.clone(), s.0.join("work")).try_open_ssh_session(&specs).unwrap_err();
+        assert!(e.starts_with(&format!("could not connect to the engine at {} to open an SSH agent session: ", missing.display())), "{e}");
     }
 
     #[test]

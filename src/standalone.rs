@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek as _, Write};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{
     DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
@@ -2607,6 +2607,14 @@ impl StandaloneImageSource {
         self
     }
 
+    /// Whether a build that reads the OCI layout at `root` (`--oci-dir`)
+    /// would take `reference` for `platform` from there, as
+    /// [`ImageSource::resolve`] looks there first: anything but "not there"
+    /// counts, since the build would use the image or stop at it.
+    pub fn oci_layout_holds(root: &Path, reference: &str, platform: &Platform) -> bool {
+        !matches!(Self::resolve_in_oci(root, reference, platform), Err(Error::NotFound(_)))
+    }
+
     fn read_oci_blob(root: &Path, d: &Digest) -> Result<Vec<u8>, Error> {
         let bytes = match fs::read(root.join("blobs/sha256").join(d.hex())) {
             Ok(b) => b,
@@ -3364,7 +3372,28 @@ impl UnixHttpClient {
         content_type: &str,
         body: &[u8],
     ) -> io::Result<HttpResp> {
+        let mut out = Vec::new();
+        let status = self.request_to(method, path, content_type, body, None, &mut out)?;
+        Ok(HttpResp { status, body: out })
+    }
+
+    /// As [`UnixHttpClient::request`], with the answer's body written to
+    /// `out` as it comes, and reads and writes on the socket given up after
+    /// `timeout` when one is given. Returns the HTTP status.
+    fn request_to(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<std::time::Duration>,
+        out: &mut dyn Write,
+    ) -> io::Result<u16> {
         let mut s = UnixStream::connect(&self.socket)?;
+        if timeout.is_some() {
+            s.set_read_timeout(timeout)?;
+            s.set_write_timeout(timeout)?;
+        }
         write!(
             s,
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
@@ -3376,11 +3405,10 @@ impl UnixHttpClient {
         s.flush()?;
         let mut r = BufReader::new(s);
         let (status, headers) = read_http_headers(&mut r)?;
-        let mut out = Vec::new();
         if status != 204 && status != 304 {
-            read_http_body(&mut r, &headers, &mut out)?;
+            read_http_body(&mut r, &headers, out)?;
         }
-        Ok(HttpResp { status, body: out })
+        Ok(status)
     }
 
     /// Streams JSON lines from `POST <path>` (used for Kiri's `POST /kiri/build`).
@@ -3388,9 +3416,23 @@ impl UnixHttpClient {
         &self,
         path: &str,
         body: &Value,
+        on_line: impl FnMut(Value),
+    ) -> io::Result<u16> {
+        self.post_json_lines_watched(path, body, |_| {}, on_line)
+    }
+
+    /// As [`UnixHttpClient::post_json_lines`], with `on_connect` given the
+    /// connection before the request goes out on it, so that another thread
+    /// can close it with a copy (`try_clone`) while the answer comes.
+    pub fn post_json_lines_watched(
+        &self,
+        path: &str,
+        body: &Value,
+        on_connect: impl FnOnce(&UnixStream),
         mut on_line: impl FnMut(Value),
     ) -> io::Result<u16> {
         let mut s = UnixStream::connect(&self.socket)?;
+        on_connect(&s);
         let payload = body.to_string();
         write!(
             s,
@@ -3483,7 +3525,7 @@ impl UnixHttpClient {
         if !(200..300).contains(&resp.status) {
             return Err(Error::NotFound(reference.to_owned()));
         }
-        self.unpack_daemon_image_tar(reference, &resp.body)
+        self.unpack_daemon_image_tar(reference, resp.body.as_slice())
     }
 
     /// Exports `reference` from the daemon (pulling via `/images/create` first if missing).
@@ -3533,17 +3575,19 @@ impl UnixHttpClient {
                 String::from_utf8_lossy(&resp.body)
             ))));
         };
-        self.unpack_daemon_image_tar(reference, &tar_bytes)
+        self.unpack_daemon_image_tar(reference, tar_bytes.as_slice())
     }
 
+    /// Unpacks an image archive as the engine saves it (`docker save`),
+    /// read from `archive`, into a new folder in this client's work folder.
     fn unpack_daemon_image_tar(
         &self,
         reference: &str,
-        tar_bytes: &[u8],
+        archive: impl Read,
     ) -> Result<CachedDaemonImage, Error> {
         let unpack_dir = crate::private::dir(&self.temp_dir, "kiri-forge-base")?;
         let mut files: HashMap<String, PathBuf> = HashMap::new();
-        let mut archive = tar::Archive::new(tar_bytes);
+        let mut archive = tar::Archive::new(archive);
         let mut idx = 0u64;
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -4022,31 +4066,256 @@ impl UnixHttpClient {
     /// Opens an SSH agent forwarding session on Kiri's `/kiri/build/ssh` endpoint
     /// for `--ssh` socket specs (`default` or `id=/path/to/agent.sock`).
     pub fn open_ssh_session(&self, specs: &[(String, Vec<PathBuf>)]) -> Result<String, String> {
-        let sockets = resolve_ssh_specs(specs)?;
+        self.try_open_ssh_session(specs)?
+            .ok_or_else(|| "the engine did not open an ssh session (404)".to_owned())
+    }
 
-        let mut s = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
+    /// As [`UnixHttpClient::open_ssh_session`], but `None` when the engine
+    /// answers 404 there: it has no SSH sessions to offer, so it is not Kiri
+    /// 0.3.0 or newer, the first to offer them (plain Docker answers 404 to
+    /// every `/kiri/` path). Connecting and the engine's answer are each
+    /// given up after a while ([`SSH_SESSION_CONNECT_TIMEOUT`],
+    /// [`SSH_SESSION_ANSWER_TIMEOUT`]); the session itself then lasts as long
+    /// as the build. Every other failure is a sentence naming what failed.
+    pub fn try_open_ssh_session(&self, specs: &[(String, Vec<PathBuf>)]) -> Result<Option<String>, String> {
+        let sockets = resolve_ssh_specs(specs)?;
+        let engine = self.socket.display();
+        let unanswered = |e: io::Error| {
+            let e = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                format!("no answer within {} seconds", SSH_SESSION_ANSWER_TIMEOUT.as_secs())
+            } else {
+                e.to_string()
+            };
+            format!("the engine at {engine} did not answer the request to open an SSH agent session (POST /kiri/build/ssh): {e}")
+        };
+
+        let mut s = connect_within(&self.socket, SSH_SESSION_CONNECT_TIMEOUT)
+            .map_err(|e| format!("could not connect to the engine at {engine} to open an SSH agent session: {e}"))?;
+        s.set_read_timeout(Some(SSH_SESSION_ANSWER_TIMEOUT)).map_err(unanswered)?;
+        s.set_write_timeout(Some(SSH_SESSION_ANSWER_TIMEOUT)).map_err(unanswered)?;
         let body = json!({ "ids": sockets.keys().collect::<Vec<_>>() }).to_string();
         write!(
             s,
             "POST /kiri/build/ssh HTTP/1.1\r\nHost: kiri\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
-        .map_err(|e| e.to_string())?;
-        let mut r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
-        let (status, headers) = read_http_headers(&mut r).map_err(|e| e.to_string())?;
+        .map_err(unanswered)?;
+        let mut r = BufReader::new(s.try_clone().map_err(unanswered)?);
+        let (status, headers) = read_http_headers(&mut r).map_err(unanswered)?;
         let mut resp = Vec::new();
-        read_http_body(&mut r, &headers, &mut resp).map_err(|e| e.to_string())?;
+        read_http_body(&mut r, &headers, &mut resp).map_err(unanswered)?;
         let v: Value = serde_json::from_slice(&resp).unwrap_or_default();
         let token = match (status, v["session"].as_str()) {
             (200, Some(t)) => t.to_owned(),
-            _ => return Err(format!("the engine did not open an ssh session ({status})")),
+            (404, _) => return Ok(None),
+            _ => {
+                let said = v["message"].as_str().map(|m| format!(": {m}")).unwrap_or_default();
+                return Err(format!(
+                    "the engine at {engine} did not open an SSH agent session (POST /kiri/build/ssh answered HTTP {status}{said})"
+                ));
+            }
         };
+        // The session lasts as long as the build: no more timeouts. An
+        // engine that has already closed it (macOS then refuses the call)
+        // ends the session, as it would any other way.
+        let _ = s.set_read_timeout(None);
+        let _ = s.set_write_timeout(None);
         std::thread::Builder::new()
             .name("kiri-forge-ssh".into())
             .spawn(move || serve_ssh_session(r, s, &sockets))
-            .map_err(|e| e.to_string())?;
-        Ok(token)
+            .map_err(|e| format!("could not start serving the SSH agent session: {e}"))?;
+        Ok(Some(token))
     }
+
+    /// Brings the image the engine holds as `reference` into `store`
+    /// (`GET /images/{reference}/get`), and records it there under `names`.
+    /// The archive goes to a file in a folder of its own in this client's
+    /// work folder as it comes, so it is never in memory whole, and is
+    /// unpacked into files there; the unpack then reads each layer into
+    /// memory whole, one layer at a time (a compressed layer together with
+    /// its uncompressed copy), so the memory it takes grows with the largest
+    /// layer. The folder is removed once the layers are in `store`. Returns
+    /// the image's id, the digest of its config, which is the id the engine
+    /// gives it.
+    pub fn import_engine_image(
+        &self,
+        reference: &str,
+        store: &LocalStore,
+        names: &[String],
+    ) -> Result<Digest, Error> {
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = RemoveDir(crate::private::dir(&self.temp_dir, "kiri-forge-import")?);
+        let here = UnixHttpClient::new(self.socket.clone(), scratch.0.clone());
+        let (spool, mut file) = crate::private::file(&scratch.0, "kiri-forge-save")?;
+        let get_path = format!("/images/{}/get", url_encode(reference));
+        let status = self.request_to("GET", &get_path, "application/json", &[], None, &mut file)?;
+        if !(200..300).contains(&status) {
+            let mut said = String::new();
+            file.seek(io::SeekFrom::Start(0))?;
+            let _ = (&mut file).take(4096).read_to_string(&mut said);
+            let said = serde_json::from_str::<Value>(&said)
+                .ok()
+                .and_then(|v| v["message"].as_str().map(str::to_owned))
+                .unwrap_or(said);
+            return Err(Error::Io(io::Error::other(format!(
+                "{reference}: GET {get_path} answered HTTP {status}: {}",
+                said.trim()
+            ))));
+        }
+        file.seek(io::SeekFrom::Start(0))?;
+        let image = here.unpack_daemon_image_tar(reference, BufReader::new(file))?;
+        drop(spool);
+        let mut layers = Vec::with_capacity(image.resolved.layers.len());
+        for blob in &image.resolved.layers {
+            if let Some(id) = store.find_layer(&blob.diff_id)? {
+                layers.push(id);
+                continue;
+            }
+            let path = image
+                .layer_files
+                .get(blob.digest.as_str())
+                .ok_or_else(|| Error::Mismatch(format!("{reference}: missing layer {}", blob.digest)))?;
+            layers.push(store.import_layer(&blob.diff_id, &mut |out| {
+                io::copy(&mut File::open(path)?, out)?;
+                Ok(())
+            })?);
+        }
+        store.record_image(ImageRecord {
+            config: image.config,
+            layers,
+            names: names.to_vec(),
+        })
+    }
+
+    /// Removes the name `name` from the engine (`DELETE /images/{name}`,
+    /// never forced, `noprune`): the image goes only when no other name
+    /// holds it, and its parents stay. True when the engine removed it,
+    /// false when it did not have it (404), which leaves it as gone. Gives
+    /// up after [`ENGINE_REMOVE_TIMEOUT`]. The error is what failed, in
+    /// words.
+    pub fn remove_image_name(&self, name: &str) -> Result<bool, String> {
+        self.remove_image_name_within(name, ENGINE_REMOVE_TIMEOUT)
+    }
+
+    /// As [`UnixHttpClient::remove_image_name`], giving up after `timeout`.
+    pub fn remove_image_name_within(&self, name: &str, timeout: std::time::Duration) -> Result<bool, String> {
+        let mut said = Vec::new();
+        let path = format!("/images/{}?noprune=1", url_encode(name));
+        match self.request_to("DELETE", &path, "application/json", &[], Some(timeout), &mut said) {
+            Ok(status) if (200..300).contains(&status) => Ok(true),
+            Ok(404) => Ok(false),
+            Ok(status) => Err(engine_answer(status, &said)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Err(format!("the engine did not answer within {} seconds", timeout.as_secs()))
+            }
+            Err(e) => Err(format!("the engine could not be reached: {e}")),
+        }
+    }
+
+    /// The image the engine holds under `name` (`GET /images/{name}/json`):
+    /// its id, the digest of its config as an engine gives it
+    /// (`sha256:...`), and the platform the engine holds it for; None when
+    /// it holds no image of that name (404). Gives up after `timeout`. The
+    /// error is what failed, in words.
+    pub fn image_id(&self, name: &str, timeout: std::time::Duration) -> Result<Option<EngineImage>, String> {
+        let mut said = Vec::new();
+        let path = format!("/images/{}/json", url_encode(name));
+        match self.request_to("GET", &path, "application/json", &[], Some(timeout), &mut said) {
+            Ok(status) if (200..300).contains(&status) => serde_json::from_slice::<Value>(&said)
+                .ok()
+                .and_then(|v| {
+                    let word = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+                    v["Id"].as_str().map(|id| EngineImage { id: id.to_owned(), os: word("Os"), architecture: word("Architecture") })
+                })
+                .map(Some)
+                .ok_or_else(|| "the engine's answer gave no image ID".to_owned()),
+            Ok(404) => Ok(None),
+            Ok(status) => Err(engine_answer(status, &said)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Err(format!("the engine did not answer within {} seconds", timeout.as_secs()))
+            }
+            Err(e) => Err(format!("the engine could not be reached: {e}")),
+        }
+    }
+}
+
+/// An image an engine holds under a name: the id it gives it and the
+/// platform it holds it for. An engine holds one platform under a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineImage {
+    pub id: String,
+    /// Empty when the engine did not say.
+    pub os: String,
+    /// Empty when the engine did not say.
+    pub architecture: String,
+}
+
+impl EngineImage {
+    /// Whether the engine holds this image for `os`/`architecture`. An
+    /// engine that did not say counts as holding it for that platform, so
+    /// that its id is still compared.
+    pub fn is_for(&self, os: &str, architecture: &str) -> bool {
+        self.os.is_empty() || self.architecture.is_empty() || (self.os == os && self.architecture == architecture)
+    }
+}
+
+/// An engine's answer of HTTP `status` that is not what was asked for, in
+/// words, with the message it sent in `said`, if any.
+fn engine_answer(status: u16, said: &[u8]) -> String {
+    let said = serde_json::from_slice::<Value>(said)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| String::from_utf8_lossy(said).trim().to_owned());
+    if said.is_empty() {
+        format!("the engine answered HTTP {status}")
+    } else {
+        format!("the engine answered HTTP {status}: {said}")
+    }
+}
+
+/// How long opening an SSH agent session waits for the engine to take the
+/// connection.
+pub const SSH_SESSION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long opening an SSH agent session waits for the engine's answer.
+pub const SSH_SESSION_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long removing a name from the engine waits for its answer.
+pub const ENGINE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Connects to the Unix socket at `path`, giving up after `timeout`: a
+/// connect waits while the listener's queue is full.
+fn connect_within(path: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("kiri-forge-connect".into())
+        .spawn(move || {
+            let _ = tx.send(UnixStream::connect(p));
+        })?;
+    rx.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the connection was not taken within {} seconds", timeout.as_secs()),
+        ))
+    })
+}
+
+/// A name Forge gives an image in the engine while it takes the image out
+/// ([`UnixHttpClient::import_engine_image`]): random, with the architecture
+/// in it, so it never names an image of the user's. The caller removes it
+/// ([`UnixHttpClient::remove_image_name`]).
+pub fn engine_temp_name(architecture: &str) -> String {
+    let arch: String = architecture
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    format!("kiri-forge-export-{arch}-{}:tmp", crate::private::random_hex(8))
 }
 
 /// Resolves `--ssh` specs (`default` or `id=/path/to/agent.sock`) into validated
@@ -4790,5 +5059,109 @@ mod tests {
             .unwrap(),
         ));
         assert!(rec.unwrap().names.is_empty());
+    }
+
+    #[test]
+    fn import_engine_image_streams_the_save_and_remove_image_name_removes_only_that_name() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new("engine-import");
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+        let layer = minimal_tar("built.txt", b"from the engine");
+        let diff_id = Digest::of(&layer);
+        let config = serde_json::to_vec(&json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [diff_id.as_str()]},
+        }))
+        .unwrap();
+        let config_path = format!("blobs/sha256/{}", Digest::of(&config).hex());
+        let layer_path = format!("blobs/sha256/{}", diff_id.hex());
+        let manifest = serde_json::to_vec(&json!([{"Config": config_path, "RepoTags": [], "Layers": [layer_path]}])).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [("manifest.json", &manifest), (config_path.as_str(), &config), (layer_path.as_str(), &layer)] {
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, name, data.as_slice()).unwrap();
+        }
+        let archive = b.into_inner().unwrap();
+
+        let sock_path = PathBuf::from(format!("/tmp/kfg-imp-{}-{}.sock", std::process::id(), crate::private::random_hex(4)));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let (method, path) = (parts[0], parts[1]);
+                seen_srv.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body): (u16, &[u8]) = match (method, path) {
+                    ("GET", "/images/kiri-forge-export-arm64-x%3Atmp/get") => (200, &archive),
+                    ("GET", _) => (500, br#"{"message":"save failed"}"#),
+                    ("DELETE", p) if p.starts_with("/images/busy") => (409, br#"{"message":"image is in use by a container"}"#),
+                    ("DELETE", p) if p.starts_with("/images/gone") => (404, br#"{"message":"No such image"}"#),
+                    _ => (200, b"[]"),
+                };
+                let mut out = stream;
+                write!(out, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                out.write_all(body).unwrap();
+            }
+        });
+
+        let work = dir.0.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let client = UnixHttpClient::new(sock_path.clone(), work.clone());
+        let names = vec!["docker.io/library/app:1".to_owned()];
+        let id = client.import_engine_image("kiri-forge-export-arm64-x:tmp", &store, &names).unwrap();
+        assert_eq!(id, Digest::of(&config), "the id is the engine's: its config's digest");
+        let rec = store.recorded_image(&id).unwrap();
+        assert_eq!(rec.names, names);
+        assert_eq!(rec.config, config);
+        let mut got = Vec::new();
+        store.read_layer(&rec.layers[0], &mut got).unwrap();
+        assert_eq!(got, layer);
+        let platform = Platform { os: "linux".into(), architecture: "arm64".into(), variant: String::new() };
+        assert!(store.resolve_local_image("app:1", &platform).is_some(), "the tag names it in the store");
+        // Saved to a file in the work folder and unpacked there, then
+        // removed once the layers are in the store.
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "nothing is left in the work folder");
+        assert_eq!(seen.lock().unwrap().as_slice(), ["GET /images/kiri-forge-export-arm64-x%3Atmp/get"]);
+        // A save the engine refuses says what failed.
+        let e = client.import_engine_image("other:1", &store, &[]).unwrap_err().to_string();
+        assert_eq!(e, "other:1: GET /images/other%3A1/get answered HTTP 500: save failed");
+
+        // A temporary name is random and carries the architecture.
+        let a = engine_temp_name("arm64");
+        assert!(a.starts_with("kiri-forge-export-arm64-") && a.ends_with(":tmp"), "{a}");
+        assert!(engine_temp_name("arm/v7").starts_with("kiri-forge-export-arm-v7-"));
+        assert_ne!(engine_temp_name("arm64"), a);
+        // Removing it removes that one name, never forced; a name the
+        // engine does not have is already gone, and said to be so; a
+        // refusal is said in words.
+        seen.lock().unwrap().clear();
+        assert_eq!(client.remove_image_name(&a), Ok(true));
+        assert_eq!(seen.lock().unwrap().as_slice(), [format!("DELETE /images/{}?noprune=1", url_encode(&a))]);
+        assert_eq!(client.remove_image_name("gone:tmp"), Ok(false));
+        assert_eq!(
+            client.remove_image_name("busy:tmp"),
+            Err("the engine answered HTTP 409: image is in use by a container".to_owned())
+        );
+        let _ = fs::remove_file(&sock_path);
+        assert!(client.remove_image_name("any:tmp").unwrap_err().starts_with("the engine could not be reached: "));
     }
 }
