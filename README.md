@@ -656,6 +656,11 @@ Known issues in 0.1.4:
   a build `--cache-from` and `--cache-to` are not used, a base image from
   `--oci-dir` is refused, and a base image built by Forge must also be,
   unchanged, in the engine or in its registry (push it first).
+- **x86_64 Forge under Linux Rosetta.** Rosetta does not implement Linux
+  seccomp for the translated process, so the planner cannot enter its sealed
+  child and the build fails with a message saying so. Use the arm64 Linux
+  binary on an arm64 kernel and pass `--platform linux/amd64` when that is the
+  target; a foreign `RUN` still needs `binfmt_misc` as below.
 
 Where Forge does not yet do what BuildKit does:
 

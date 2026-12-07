@@ -224,6 +224,10 @@ fn misbehave(how: &str) -> ! {
     let _ = std::io::Read::read_exact(&mut std::io::stdin(), &mut b);
     match how {
         "__crash" => std::process::abort(),
+        "__stderr" => {
+            eprintln!("planner: seccomp unavailable under Rosetta");
+            std::process::exit(2);
+        }
         "__deep" => {
             #[allow(unconditional_recursion)]
             fn down(n: u64) -> u64 {
@@ -288,6 +292,13 @@ fn a_child_that_fails_fails_its_build_and_nothing_else() {
     }
 }
 
+fn a_childs_own_diagnostic_is_in_the_build_error() {
+    let p = Planner::with_limits(exe(), vec!["__stderr".into()], Vec::new(), 256 << 20, Duration::from_secs(2));
+    let e = p.check(b"FROM scratch\n", &opts(), &Images::new(LINUX)).unwrap_err();
+    assert!(e.contains("the planner stopped"), "{e}");
+    assert!(e.contains("seccomp unavailable under Rosetta"), "{e}");
+}
+
 fn a_cancelled_build_ends_its_child() {
     let p = Planner::with_limits(exe(), vec!["__spin".into()], Vec::new(), 256 << 20, Duration::from_secs(600));
     let o = opts();
@@ -342,19 +353,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some(SERVE_ARG) => kiri_forge::isolate::serve(),
-        Some(how @ ("__crash" | "__deep" | "__hog" | "__spin")) => misbehave(how),
+        Some(how @ ("__crash" | "__deep" | "__hog" | "__spin" | "__stderr")) => misbehave(how),
         Some("__confined") => confined(),
         Some("__engine_dies") => engine_that_dies(),
         _ => {}
     }
     let filter = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
         ("deep_inputs_plan_in_the_child_as_in_process", deep_inputs_plan_in_the_child_as_in_process),
         ("the_child_opens_connects_and_starts_nothing", the_child_opens_connects_and_starts_nothing),
         ("the_plan_is_the_same_as_in_process", the_plan_is_the_same_as_in_process),
         ("a_child_lives_only_for_its_build", a_child_lives_only_for_its_build),
         ("a_child_dies_with_its_engine", a_child_dies_with_its_engine),
         ("a_child_that_fails_fails_its_build_and_nothing_else", a_child_that_fails_fails_its_build_and_nothing_else),
+        ("a_childs_own_diagnostic_is_in_the_build_error", a_childs_own_diagnostic_is_in_the_build_error),
         ("a_cancelled_build_ends_its_child", a_cancelled_build_ends_its_child),
         ("the_reviews_dockerfiles_fail_alone", the_reviews_dockerfiles_fail_alone),
     ];

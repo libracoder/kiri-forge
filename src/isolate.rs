@@ -458,7 +458,7 @@ pub fn confine() -> io::Result<()> {
         drop_privileges()?;
         limit(libc::RLIMIT_NPROC as i32, 0)?;
         limit(libc::RLIMIT_NOFILE as i32, 8)?;
-        seccomp::install()?;
+        seccomp::install().map_err(seccomp_install_error)?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -510,6 +510,20 @@ fn sandbox() -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 const PROFILE: &str = "(version 1)(deny default)";
+
+/// `EINVAL` from a valid filter means the interface itself is missing or too
+/// old: most often an x86_64 binary translated by a user-mode emulator on an
+/// arm64 kernel. Keep the planner sealed rather than silently dropping seccomp;
+/// say what environment cannot run it.
+#[cfg(target_os = "linux")]
+fn seccomp_install_error(e: io::Error) -> io::Error {
+    if e.raw_os_error() == Some(libc::EINVAL) {
+        return io::Error::other(format!(
+            "the planner's seccomp filter is not available in this Linux environment ({e}); when the binary runs under a user-mode emulator such as Rosetta, use a native-architecture kiri-forge binary instead"
+        ));
+    }
+    e
+}
 
 /// A seccomp filter that refuses, with EPERM, what planning never needs:
 /// sockets, opening files, exec, and new processes or threads.
@@ -577,12 +591,48 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(t) = self.stderr.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Worker {
+    /// The child's own diagnostic, drained beside it so a full stderr pipe
+    /// never stalls it; capped because it is only a diagnostic.
+    fn stderr_detail(&mut self) -> String {
+        let bytes = self.stderr.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = String::new();
+        for c in text.trim().chars().take(MAX_CHILD_STDERR) {
+            out.push(if c.is_control() && c != '\n' && c != '\t' { '?' } else { c });
+        }
+        out
+    }
+}
+
+/// At most this many bytes of the planner's stderr are repeated in a build
+/// error (the reader drains and discards anything past it).
+const MAX_CHILD_STDERR: usize = 4 << 10;
+
+fn read_stderr(mut pipe: std::process::ChildStderr) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => return out,
+            Ok(n) => {
+                let room = MAX_CHILD_STDERR.saturating_sub(out.len());
+                out.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
     }
 }
 
@@ -628,11 +678,20 @@ impl Planner {
 
     fn start(&self) -> io::Result<Worker> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.args).env_clear().envs(self.env.iter().map(|(k, v)| (k, v))).env(PARENT_ENV, std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(&self.args).env_clear().envs(self.env.iter().map(|(k, v)| (k, v))).env(PARENT_ENV, std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
-        Ok(Worker { child, stdin, stdout })
+        let stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
+        let stderr = match std::thread::Builder::new().name("kiri-plan-stderr".into()).spawn(move || read_stderr(stderr)) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        Ok(Worker { child, stdin, stdout, stderr: Some(stderr) })
     }
 
     /// Plans `dockerfile` in a child, answering its image lookups from
@@ -663,10 +722,16 @@ impl Planner {
             (Err(_), None) => {
                 let _ = w.child.kill();
                 let status = w.child.wait().ok();
-                Err(match status.and_then(|s| exit_signal(&s)) {
+                let mut message = match status.and_then(|s| exit_signal(&s)) {
                     Some(sig) => format!("reading the Dockerfile failed: the planner stopped on signal {sig} (a crash or a limit passed)"),
                     None => "reading the Dockerfile failed: the planner stopped".into(),
-                })
+                };
+                let detail = w.stderr_detail();
+                if !detail.is_empty() {
+                    message.push_str(": ");
+                    message.push_str(&detail);
+                }
+                Err(message)
             }
         }
     }
@@ -804,5 +869,16 @@ mod tests {
         let mut out = Vec::new();
         write_frame(&mut out, b'x', b"abc").unwrap();
         assert_eq!(read_frame(&mut &out[..]).unwrap(), (b'x', b"abc".to_vec()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_einval_names_the_emulation_problem() {
+        let e = seccomp_install_error(io::Error::from_raw_os_error(libc::EINVAL));
+        let text = e.to_string();
+        assert!(text.contains("seccomp"), "{text}");
+        assert!(text.contains("native-architecture"), "{text}");
+        let other = seccomp_install_error(io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(other.raw_os_error(), Some(libc::EPERM));
     }
 }
