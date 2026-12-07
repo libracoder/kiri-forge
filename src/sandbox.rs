@@ -6,7 +6,7 @@
 //! (`kiri-forge __run-step`) that unshares mount, PID, UTS, IPC (and optionally
 //! user and network) namespaces before any threads exist, mounts an isolated
 //! root filesystem (`overlayfs` with automatic option negotiation and clean
-//! hardlink-tree fallback inside the mount namespace), populates `/proc`,
+//! materialized-tree fallback inside the mount namespace), populates `/proc`,
 //! minimal `/dev`, read-only `/sys`, `/etc/{resolv.conf,hosts,hostname}` and
 //! requested `RUN --mount` targets, calls `pivot_root` + `umount2(MNT_DETACH)`
 //! so the host filesystem is completely unreachable, masks sensitive `/proc`
@@ -2880,13 +2880,14 @@ mod linux {
         }
 
         // Clean fallback when the backing filesystem rejects `overlayfs` (e.g. nested
-        // overlayfs/tmpfs in CI): hardlink lower layers into `<merged>`, bind-mount
-        // `<merged>` onto itself (required by `pivot_root`), and snapshot `before`!
+        // overlayfs/tmpfs in CI): copy lower layers into `<merged>` so every
+        // writable inode is private to this step, bind-mount `<merged>` onto itself
+        // (required by `pivot_root`), and snapshot `before`!
         let _ = umount_detach(merged_dir);
         force_remove_all(merged_dir);
         fs::create_dir_all(merged_dir)?;
         for (_, dir) in root_unpacked {
-            apply_unpacked_tree_hardlink(dir, merged_dir)?;
+            apply_unpacked_tree_copy(dir, merged_dir)?;
         }
         let mut snap = BTreeMap::new();
         snapshot_dir(merged_dir, "", &mut snap)?;
@@ -4443,8 +4444,32 @@ mod linux {
 
     /// Applies one unpacked layer directory onto `dst` via hardlinks, honoring
     /// both native `(0,0)` char whiteouts + `*.overlay.opaque` xattrs AND
-    /// rootless `.wh.*` marker files.
+    /// rootless `.wh.*` marker files. For a tree the step only reads.
     fn apply_unpacked_tree_hardlink(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+        apply_unpacked_tree(src_dir, dst_dir, TreeFiles::Hardlink, &mut HashMap::new())
+    }
+
+    /// Applies one unpacked layer directory onto a mutable `dst`, copying every
+    /// regular file to an inode private to that tree. Sharing the cache's inode
+    /// through a hardlink is not copy-on-write: a write through it changes every
+    /// other tree, and even a lock-only open locks the same inode in parallel
+    /// sandboxes (`apt`'s `/var/lib/dpkg/lock-frontend`).
+    pub(super) fn apply_unpacked_tree_copy(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+        apply_unpacked_tree(src_dir, dst_dir, TreeFiles::Copy, &mut HashMap::new())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TreeFiles {
+        Hardlink,
+        Copy,
+    }
+
+    fn apply_unpacked_tree(
+        src_dir: &Path,
+        dst_dir: &Path,
+        files: TreeFiles,
+        copied_inodes: &mut HashMap<(u64, u64), PathBuf>,
+    ) -> io::Result<()> {
         if has_opaque_xattr(src_dir) || src_dir.join(".wh..wh..opq").exists() {
             clear_dir_contents(dst_dir);
         }
@@ -4492,7 +4517,7 @@ mod linux {
                     force_remove_all(&dst);
                 }
                 fs::create_dir_all(&dst)?;
-                apply_unpacked_tree_hardlink(&src, &dst)?;
+                apply_unpacked_tree(&src, &dst, files, copied_inodes)?;
                 lchown_best_effort(&dst, m.uid(), m.gid());
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777));
                 copy_user_xattrs(&src, &dst);
@@ -4505,15 +4530,13 @@ mod linux {
                     copy_user_xattrs(&src, &dst);
                     set_mtime_nofollow(&dst, m.mtime());
                 } else if ft.is_file() {
-                    if fs::hard_link(&src, &dst).is_err() {
-                        fs::copy(&src, &dst)?;
-                        lchown_best_effort(&dst, m.uid(), m.gid());
-                        let _ = fs::set_permissions(
-                            &dst,
-                            fs::Permissions::from_mode(m.mode() & 0o7777),
-                        );
-                        copy_user_xattrs(&src, &dst);
-                        set_mtime_nofollow(&dst, m.mtime());
+                    match files {
+                        TreeFiles::Hardlink => {
+                            if fs::hard_link(&src, &dst).is_err() {
+                                copy_file_independent(&src, &dst, &m, copied_inodes)?;
+                            }
+                        }
+                        TreeFiles::Copy => copy_file_independent(&src, &dst, &m, copied_inodes)?,
                     }
                 } else if ft.is_fifo()
                     && let Ok(c) = cstr_path(&dst)
@@ -4523,6 +4546,32 @@ mod linux {
                     set_mtime_nofollow(&dst, m.mtime());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Copies `src` to `dst` as a new inode, keeping hardlinks inside this one
+    /// layer linked in `dst` without linking either back to the layer cache.
+    fn copy_file_independent(
+        src: &Path,
+        dst: &Path,
+        m: &fs::Metadata,
+        copied_inodes: &mut HashMap<(u64, u64), PathBuf>,
+    ) -> io::Result<()> {
+        let key = (m.dev(), m.ino());
+        if m.nlink() > 1
+            && let Some(first) = copied_inodes.get(&key)
+        {
+            fs::hard_link(first, dst)?;
+            return Ok(());
+        }
+        fs::copy(src, dst)?;
+        lchown_best_effort(dst, m.uid(), m.gid());
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(m.mode() & 0o7777));
+        copy_user_xattrs(src, dst);
+        set_mtime_nofollow(dst, m.mtime());
+        if m.nlink() > 1 {
+            copied_inodes.insert(key, dst.to_path_buf());
         }
         Ok(())
     }
@@ -6399,6 +6448,44 @@ mod tests {
 
         let fallback = resolv_conf_for_network("", None, crate::ports::Network::Default);
         assert!(fallback.contains("1.1.1.1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_writable_tree_copy_does_not_share_cache_inodes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = ScratchDir::new("mutable-copy");
+        let layer = dir.0.join("layer");
+        let root_a = dir.0.join("root-a");
+        let root_b = dir.0.join("root-b");
+        fs::create_dir_all(layer.join("var/lib/dpkg")).unwrap();
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let lock = layer.join("var/lib/dpkg/lock-frontend");
+        fs::write(&lock, b"").unwrap();
+        fs::hard_link(&lock, layer.join("var/lib/dpkg/lock-alias")).unwrap();
+
+        super::linux::apply_unpacked_tree_copy(&layer, &root_a).unwrap();
+        super::linux::apply_unpacked_tree_copy(&layer, &root_b).unwrap();
+
+        let lock_a = root_a.join("var/lib/dpkg/lock-frontend");
+        let lock_b = root_b.join("var/lib/dpkg/lock-frontend");
+        let source_ino = fs::metadata(&lock).unwrap().ino();
+        let ino_a = fs::metadata(&lock_a).unwrap().ino();
+        let ino_b = fs::metadata(&lock_b).unwrap().ino();
+        assert_ne!(source_ino, ino_a, "mutable tree shares the layer cache inode");
+        assert_ne!(source_ino, ino_b, "mutable tree shares the layer cache inode");
+        assert_ne!(ino_a, ino_b, "parallel mutable trees share an inode");
+        assert_eq!(
+            ino_a,
+            fs::metadata(root_a.join("var/lib/dpkg/lock-alias")).unwrap().ino(),
+            "hardlinks inside one layer must stay linked in the copy"
+        );
+
+        fs::write(&lock_a, b"held by one step").unwrap();
+        assert_eq!(fs::read(&lock).unwrap(), b"");
+        assert_eq!(fs::read(&lock_b).unwrap(), b"");
     }
 
     #[cfg(target_os = "linux")]
