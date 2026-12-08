@@ -108,8 +108,11 @@ pub fn check(plan: &plan::Plan, opts: &Options, runs: &[crate::ports::Platform])
         let p = &stage.platform;
         if !runs.iter().any(|r| p.os == r.os && p.architecture == r.architecture) {
             let has_run = stage.steps.iter().any(|s| matches!(s.op, Some(Op::Run(_))));
-            if !opts.allow_foreign_no_run || has_run {
+            if !opts.allow_foreign_no_run {
                 return Some(format!("FROM --platform={}", crate::convert::platform::format(p)));
+            }
+            if has_run {
+                return Some(format!("RUN for {}", crate::convert::platform::format(p)));
             }
         }
         for step in &stage.steps {

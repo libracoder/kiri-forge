@@ -2766,7 +2766,7 @@ impl ImageSource for StandaloneImageSource {
         }
         if !self.always_pull
             && let Some(daemon) = &self.daemon
-            && let Ok(exported) = daemon.export_existing_base_image(reference)
+            && let Ok(exported) = daemon.export_existing_base_image(reference, platform)
         {
             let resolved = exported.resolved.clone();
             self.imported_images
@@ -3334,6 +3334,44 @@ pub struct HttpResp {
     pub body: Vec<u8>,
 }
 
+/// Docker Engine's JSON-encoded `platform` query value for image export.
+fn daemon_platform_query(platform: &Platform) -> String {
+    let mut v = serde_json::Map::new();
+    v.insert("os".into(), platform.os.clone().into());
+    v.insert("architecture".into(), platform.architecture.clone().into());
+    if !platform.variant.is_empty() {
+        v.insert("variant".into(), platform.variant.clone().into());
+    }
+    url_encode(&Value::Object(v).to_string())
+}
+
+/// A daemon export is useful only when the image config really is for the
+/// platform being built; engines before API 1.48 ignore the export query.
+fn check_daemon_export_platform(
+    reference: &str,
+    config: &Value,
+    platform: &Platform,
+) -> Result<(), Error> {
+    let got = crate::convert::platform::normalize(&crate::convert::platform::Platform::new(
+        config["os"].as_str().unwrap_or_default(),
+        config["architecture"].as_str().unwrap_or_default(),
+        config["variant"].as_str().unwrap_or_default(),
+    ));
+    let want = crate::convert::platform::normalize(&crate::convert::platform::Platform::new(
+        &platform.os,
+        &platform.architecture,
+        &platform.variant,
+    ));
+    if got != want {
+        return Err(Error::Mismatch(format!(
+            "{reference}: daemon exported {}, not requested {}",
+            crate::convert::platform::format(&got),
+            crate::convert::platform::format(&want)
+        )));
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for HttpResp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpResp")
@@ -3472,18 +3510,25 @@ impl UnixHttpClient {
     }
 
     /// Exports `reference` from the daemon only when already present locally (never triggers `/images/create`).
-    fn export_existing_base_image(&self, reference: &str) -> Result<CachedDaemonImage, Error> {
+    fn export_existing_base_image(
+        &self,
+        reference: &str,
+        platform: &Platform,
+    ) -> Result<CachedDaemonImage, Error> {
         let encoded = url_encode(reference);
         let inspect = self.request("GET", &format!("/images/{encoded}/json"), "application/json", &[])?;
         if !(200..300).contains(&inspect.status) {
             return Err(Error::NotFound(reference.to_owned()));
         }
-        let get_path = format!("/images/{encoded}/get");
+        let get_path = format!(
+            "/images/{encoded}/get?platform={}",
+            daemon_platform_query(platform)
+        );
         let resp = self.request("GET", &get_path, "application/json", &[])?;
         if !(200..300).contains(&resp.status) {
             return Err(Error::NotFound(reference.to_owned()));
         }
-        self.unpack_daemon_image_tar(reference, &resp.body)
+        self.unpack_daemon_image_tar(reference, &resp.body, platform)
     }
 
     /// Exports `reference` from the daemon (pulling via `/images/create` first if missing).
@@ -3493,7 +3538,10 @@ impl UnixHttpClient {
         platform: &Platform,
     ) -> Result<CachedDaemonImage, Error> {
         let encoded = url_encode(reference);
-        let mut get_path = format!("/images/{encoded}/get");
+        let get_path = format!(
+            "/images/{encoded}/get?platform={}",
+            daemon_platform_query(platform)
+        );
         let resp = self.request("GET", &get_path, "application/json", &[])?;
         let tar_bytes = if resp.status == 404 {
             let plat = if platform.variant.is_empty() {
@@ -3515,7 +3563,6 @@ impl UnixHttpClient {
                     String::from_utf8_lossy(&pull.body)
                 )));
             }
-            get_path = format!("/images/{encoded}/get");
             let r2 = self.request("GET", &get_path, "application/json", &[])?;
             if !(200..300).contains(&r2.status) {
                 return Err(Error::NotFound(format!(
@@ -3533,13 +3580,14 @@ impl UnixHttpClient {
                 String::from_utf8_lossy(&resp.body)
             ))));
         };
-        self.unpack_daemon_image_tar(reference, &tar_bytes)
+        self.unpack_daemon_image_tar(reference, &tar_bytes, platform)
     }
 
     fn unpack_daemon_image_tar(
         &self,
         reference: &str,
         tar_bytes: &[u8],
+        platform: &Platform,
     ) -> Result<CachedDaemonImage, Error> {
         let unpack_dir = crate::private::dir(&self.temp_dir, "kiri-forge-base")?;
         let mut files: HashMap<String, PathBuf> = HashMap::new();
@@ -3579,6 +3627,7 @@ impl UnixHttpClient {
         let config_digest = Digest::of(&config);
         let cfg_val: Value =
             serde_json::from_slice(&config).map_err(|e| Error::Refused(format!("config: {e}")))?;
+        check_daemon_export_platform(reference, &cfg_val, platform)?;
         let diff_ids: Vec<Digest> = cfg_val["rootfs"]["diff_ids"]
             .as_array()
             .into_iter()
@@ -4317,6 +4366,181 @@ mod tests {
         h.set_cksum();
         b.append_data(&mut h, path, data).unwrap();
         b.into_inner().unwrap()
+    }
+
+    fn docker_save_tar(os: &str, architecture: &str) -> Vec<u8> {
+        let layer = minimal_tar("base.txt", b"base\n");
+        let diff_id = Digest::of(&layer);
+        let config = serde_json::to_vec(&json!({
+            "os": os,
+            "architecture": architecture,
+            "config": {},
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [diff_id.as_str()],
+            }
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!([{
+            "Config": "config.json",
+            "RepoTags": ["daemonbase:1"],
+            "Layers": ["layer.tar"],
+        }]))
+        .unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, data) in [
+            ("config.json", config),
+            ("layer.tar", layer),
+            ("manifest.json", manifest),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            b.append_data(&mut h, path, data.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    fn read_mock_request(stream: &UnixStream) -> (String, String) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_owned();
+        let path = parts.next().unwrap_or_default().to_owned();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        (method, path)
+    }
+
+    fn write_mock_response(stream: &mut UnixStream, status: &str, body: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+    }
+
+    fn short_test_sock(tag: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "/tmp/kfg-{tag}-{}-{}.sock",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ))
+    }
+
+    fn percent_decode(s: &str) -> String {
+        let hex = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn daemon_base_export_asks_for_and_checks_the_requested_platform() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let dir = TempDir::new("daemon-platform-export");
+        let sock = short_test_sock("dp");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let image_tar = docker_save_tar("linux", "amd64");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (method, path) = read_mock_request(&stream);
+                tx.send((method, path.clone())).unwrap();
+                if path.starts_with("/images/daemonbase%3A1/json") {
+                    write_mock_response(&mut stream, "200 OK", b"{}");
+                } else if path.starts_with("/images/daemonbase%3A1/get") {
+                    write_mock_response(&mut stream, "200 OK", &image_tar);
+                } else {
+                    write_mock_response(&mut stream, "404 Not Found", b"");
+                }
+            }
+        });
+
+        let unpack_tmp = dir.0.join("tmp");
+        fs::create_dir_all(&unpack_tmp).unwrap();
+        let client = UnixHttpClient::new(sock, unpack_tmp);
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() };
+        let exported = client
+            .export_existing_base_image("daemonbase:1", &platform)
+            .unwrap();
+        let exported_cfg: Value = serde_json::from_slice(&exported.config).unwrap();
+        assert_eq!(exported_cfg["architecture"], "amd64");
+        assert_eq!(exported.resolved.layers.len(), 1);
+
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.0, "GET");
+        assert!(first.1.starts_with("/images/daemonbase%3A1/json"), "{first:?}");
+        assert_eq!(second.0, "GET");
+        let query = second
+            .1
+            .split_once("platform=")
+            .map(|(_, q)| q)
+            .unwrap_or_else(|| panic!("export path has no platform query: {}", second.1));
+        let platform_json: Value = serde_json::from_str(&percent_decode(query)).unwrap();
+        assert_eq!(platform_json, json!({"os": "linux", "architecture": "amd64"}));
+    }
+
+    #[test]
+    fn daemon_base_export_rejects_an_image_for_the_wrong_platform() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new("daemon-wrong-platform");
+        let sock = short_test_sock("dw");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let image_tar = docker_save_tar("linux", "arm64");
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, path) = read_mock_request(&stream);
+                if path.starts_with("/images/daemonbase%3A1/json") {
+                    write_mock_response(&mut stream, "200 OK", b"{}");
+                } else {
+                    write_mock_response(&mut stream, "200 OK", &image_tar);
+                }
+            }
+        });
+
+        let unpack_tmp = dir.0.join("tmp");
+        fs::create_dir_all(&unpack_tmp).unwrap();
+        let client = UnixHttpClient::new(sock, unpack_tmp);
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() };
+        let err = client
+            .export_existing_base_image("daemonbase:1", &platform)
+            .err()
+            .unwrap_or_else(|| panic!("wrong-platform export unexpectedly succeeded"));
+        let text = err.to_string();
+        assert!(text.contains("daemon exported linux/arm64"), "{text}");
+        assert!(text.contains("not requested linux/amd64"), "{text}");
     }
 
     #[test]
