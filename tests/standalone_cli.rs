@@ -54,6 +54,76 @@ fn unpack_tar_map(tar_bytes: &[u8]) -> HashMap<String, Vec<u8>> {
     out
 }
 
+fn docker_save_tar(os: &str, architecture: &str) -> Vec<u8> {
+    let mut layer = tar::Builder::new(Vec::new());
+    let payload = b"daemon base\n";
+    let mut h = tar::Header::new_ustar();
+    h.set_mode(0o644);
+    h.set_size(payload.len() as u64);
+    h.set_mtime(1_700_000_000);
+    h.set_cksum();
+    layer.append_data(&mut h, "base.txt", payload.as_slice()).unwrap();
+    let layer = layer.into_inner().unwrap();
+    let diff_id = Digest::of(&layer);
+    let config = serde_json::to_vec(&json!({
+        "os": os,
+        "architecture": architecture,
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [diff_id.as_str()]},
+    }))
+    .unwrap();
+    let manifest = serde_json::to_vec(&json!([{
+        "Config": "config.json",
+        "RepoTags": ["daemonbase:1"],
+        "Layers": ["layer.tar"],
+    }]))
+    .unwrap();
+    let mut out = tar::Builder::new(Vec::new());
+    for (path, data) in [("config.json", config), ("layer.tar", layer), ("manifest.json", manifest)] {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        out.append_data(&mut h, path, data.as_slice()).unwrap();
+    }
+    out.into_inner().unwrap()
+}
+
+fn read_engine_request(reader: &mut BufReader<std::os::unix::net::UnixStream>) -> (String, String, Vec<u8>) {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
+    let mut content_len = 0usize;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).unwrap();
+    }
+    (method, path, body)
+}
+
+fn write_engine_response(stream: &mut std::os::unix::net::UnixStream, status: &str, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+}
+
 #[test]
 fn cli_version_and_help_commands() {
     for flag in ["--version", "-V", "version"] {
@@ -997,28 +1067,17 @@ fn standalone_load_fails_when_no_engine_answers_and_loads_when_one_does() {
     let engine_sock = short_sock("engine");
     let listener = UnixListener::bind(&engine_sock).unwrap();
     let srv = std::thread::spawn(move || {
+        let (mut ping, _) = listener.accept().unwrap();
+        let mut ping_reader = BufReader::new(ping.try_clone().unwrap());
+        let (ping_method, ping_path, _) = read_engine_request(&mut ping_reader);
+        assert_eq!((ping_method.as_str(), ping_path.as_str()), ("GET", "/_ping"));
+        write_engine_response(&mut ping, "200 OK", b"OK");
+
         let (mut s, _) = listener.accept().unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
-        let mut first = String::new();
-        r.read_line(&mut first).unwrap();
-        let mut len = 0usize;
-        loop {
-            let mut h = String::new();
-            r.read_line(&mut h).unwrap();
-            if h == "\r\n" || h.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = h.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                len = v.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0u8; len];
-        r.read_exact(&mut body).unwrap();
-        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"stream\":\"Loaded\"}\n")
-            .unwrap();
-        (first, body)
+        let (method, path, body) = read_engine_request(&mut r);
+        write_engine_response(&mut s, "200 OK", b"{\"stream\":\"Loaded\"}\n");
+        (format!("{method} {path}"), body)
     });
     let out = build(Some(&format!("unix://{}", engine_sock.display())), None);
     let (first, body) = srv.join().unwrap();
@@ -1027,4 +1086,82 @@ fn standalone_load_fails_when_no_engine_answers_and_loads_when_one_does() {
     assert!(first.starts_with("POST /images/load"), "{first:?}");
     let manifest: Value = serde_json::from_slice(&unpack_tar_map(&body)["manifest.json"]).unwrap();
     assert_eq!(manifest[0]["RepoTags"], json!(["load-app:1"]));
+}
+
+#[test]
+fn standalone_load_resolves_a_daemon_base_image_for_the_requested_platform() {
+    let dir = TempDir::new("load-daemon-base");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("hello.txt"), b"hello\n").unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        "FROM docker.io/library/daemonbase:1\nCOPY hello.txt /hello.txt\n",
+    )
+    .unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let engine_sock = short_sock("daemon-base");
+    let listener = UnixListener::bind(&engine_sock).unwrap();
+    let image_tar = docker_save_tar("linux", "amd64");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (method, path, body) = read_engine_request(&mut reader);
+            tx.send((method.clone(), path.clone(), body)).unwrap();
+            if method == "GET" && path == "/_ping" {
+                write_engine_response(&mut stream, "200 OK", b"OK");
+            } else if method == "GET" && path.starts_with("/images/docker.io%2Flibrary%2Fdaemonbase%3A1/json") {
+                write_engine_response(&mut stream, "200 OK", b"{}");
+            } else if method == "GET" && path.starts_with("/images/docker.io%2Flibrary%2Fdaemonbase%3A1/get") {
+                write_engine_response(&mut stream, "200 OK", &image_tar);
+            } else if method == "POST" && path.starts_with("/images/load") {
+                write_engine_response(&mut stream, "200 OK", b"{\"stream\":\"Loaded\"}\n");
+            } else {
+                write_engine_response(&mut stream, "404 Not Found", b"");
+            }
+        }
+    });
+
+    let out = Command::new(bin())
+        .env("HOME", &home)
+        .env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .env("DOCKER_HOST", format!("unix://{}", engine_sock.display()))
+        .env_remove("KIRI_SOCKET")
+        .env_remove("DOCKER_CONFIG")
+        .env_remove("DOCKER_CONTEXT")
+        .args([
+            "build",
+            "--standalone",
+            "--platform",
+            "linux/amd64",
+            "-t",
+            "daemon-app:1",
+            "--load",
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let requests: Vec<(String, String, Vec<u8>)> = (0..4)
+        .map(|_| rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap())
+        .collect();
+    assert_eq!(requests[0].0, "GET");
+    assert_eq!(requests[0].1, "/_ping");
+    assert_eq!(requests[1].0, "GET");
+    assert!(requests[1].1.starts_with("/images/docker.io%2Flibrary%2Fdaemonbase%3A1/json"), "{:?}", requests[1]);
+    assert_eq!(requests[2].0, "GET");
+    assert!(requests[2].1.starts_with("/images/docker.io%2Flibrary%2Fdaemonbase%3A1/get?platform="), "{:?}", requests[2]);
+    assert!(requests[2].1.contains("%22amd64%22"), "platform query must name amd64: {:?}", requests[2]);
+    assert!(requests[2].1.contains("%22linux%22"), "platform query must name linux: {:?}", requests[2]);
+    assert_eq!(requests[3].0, "POST");
+    assert!(requests[3].1.starts_with("/images/load"), "{:?}", requests[3]);
+    let loaded = unpack_tar_map(&requests[3].2);
+    let manifest: Value = serde_json::from_slice(&loaded["manifest.json"]).unwrap();
+    assert_eq!(manifest[0]["RepoTags"], json!(["daemon-app:1"]));
+    let _ = fs::remove_file(&engine_sock);
 }

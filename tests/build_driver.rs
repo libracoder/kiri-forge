@@ -861,6 +861,28 @@ fn an_explicit_platform_the_runner_runs_stays_native() {
 }
 
 #[test]
+fn copy_only_cross_builds_stay_allowed_and_foreign_run_names_the_real_blocker() {
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    b.file("a.txt", b"A\n");
+    let opts = Options { platform: Some("linux/riscv64".into()), allow_foreign_no_run: true, ..b.opts() };
+
+    match b.build_with("FROM scratch\nCOPY a.txt /a.txt\n", &opts).0 {
+        Ok(Outcome::Built(built)) => {
+            assert_eq!(b.config(&built.id)["architecture"], "riscv64");
+        }
+        other => panic!("copy-only foreign-platform build: {other:?}"),
+    }
+
+    assert!(
+        matches!(
+            b.build_with("FROM scratch\nRUN true\n", &opts).0,
+            Ok(Outcome::Unsupported(r)) if r == "RUN for linux/riscv64"
+        ),
+        "a foreign RUN must name RUN, not an absent FROM --platform flag"
+    );
+}
+
+#[test]
 fn lint_warnings_come_out_in_buildkits_short_form() {
     let b = Bench::new(&[base("docker.io/library/base:1")]);
     let cache = StepCache::open(&b.dir.path().join("steps")).unwrap();

@@ -1460,15 +1460,34 @@ fn run_standalone_build(
         Arc::new(LazyCacheStore::new(Arc::clone(&store), pending_remote_layers))
     };
 
-    let daemon_client = if let Some(sock) = &load_into_socket {
-        Some(UnixHttpClient::new(sock.clone(), work.clone()))
-    } else if !cli.standalone {
-        discover_engine_socket_or_wake()
-            .map(|s| UnixHttpClient::new(s, work.clone()))
-            .filter(UnixHttpClient::ping)
+    let discovered_engine_socket = if load_into_socket.is_none() && (!cli.standalone || cli.load) {
+        discover_engine_socket_or_wake().filter(|s| {
+            UnixHttpClient::new(s.clone(), work.clone()).ping()
+        })
     } else {
         None
     };
+    let run_daemon_client = if let Some(sock) = &load_into_socket {
+        Some(UnixHttpClient::new(sock.clone(), work.clone()))
+    } else if !cli.standalone {
+        discovered_engine_socket
+            .as_ref()
+            .map(|s| UnixHttpClient::new(s.clone(), work.clone()))
+    } else {
+        None
+    };
+    // `--load` already names the engine whose store the result enters, so
+    // that store can answer base-image lookups too. RUN steps stay in the
+    // standalone sandbox unless engine mode or the non-Linux fallback runs them.
+    let image_daemon_client = run_daemon_client.clone().or_else(|| {
+        if cli.load {
+            discovered_engine_socket
+                .as_ref()
+                .map(|s| UnixHttpClient::new(s.clone(), work.clone()))
+        } else {
+            None
+        }
+    });
 
     let ssh_sockets = if cli.ssh.is_empty() {
         BTreeMap::new()
@@ -1485,12 +1504,12 @@ fn run_standalone_build(
     // RUN steps go to a container engine when one is in use, and always
     // without Linux namespaces. The engine is given no agent, so a step
     // asking for one is refused before anything runs.
-    let ssh_in_engine = !ssh_sockets.is_empty() && (daemon_client.is_some() || cfg!(not(target_os = "linux")));
+    let ssh_in_engine = !ssh_sockets.is_empty() && (run_daemon_client.is_some() || cfg!(not(target_os = "linux")));
 
-    let host = host_platform_for_standalone(daemon_client.is_some());
+    let host = host_platform_for_standalone(run_daemon_client.is_some());
     let images = StandaloneImageSource::with_registry(
         cli.oci_dir.clone(),
-        daemon_client.clone(),
+        image_daemon_client.clone(),
         reg_source,
     )
     .with_store(Arc::clone(&store))
@@ -1585,7 +1604,7 @@ fn run_standalone_build(
     let runner = StandaloneStepRunner::new(
         work.join("steps"),
         Arc::clone(&store),
-        daemon_client.clone(),
+        run_daemon_client.clone(),
         host.clone(),
     )
     .with_macos_engine_fallback(true)
@@ -2025,7 +2044,9 @@ fn run_standalone_build(
     // Load into `dockerd` when falling back from `/kiri/build` 404 or when `--load` was passed.
     let target_load_sock = load_into_socket.or_else(|| {
         if cli.load {
-            discover_engine_socket_or_wake()
+            discovered_engine_socket
+                .clone()
+                .or_else(discover_engine_socket_or_wake)
         } else {
             None
         }

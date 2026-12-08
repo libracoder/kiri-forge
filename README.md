@@ -361,6 +361,11 @@ the machine's own need an emulator: see
 | `-o type=oci,dest=app.tar` | An OCI image layout in a tar. |
 | `-o type=local,dest=out/` | The image's files, unpacked into a folder. |
 
+With `--load`, the destination engine's local image store is also a
+base-image source. Forge asks the engine for the requested build platform and
+checks what it returns; a standalone build without `--load` still resolves
+base images only through Forge's own store, `--oci-dir` and registries.
+
 ### Secrets and SSH
 
 ```sh
