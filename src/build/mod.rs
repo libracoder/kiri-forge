@@ -279,6 +279,19 @@ pub enum Outcome {
     Unsupported(String),
 }
 
+/// One built stage that is not part of the exported image's `FROM` chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStage {
+    /// The stage's `AS` name, or `stage-N` when unnamed.
+    pub name: String,
+    /// Uncompressed layer diff_ids of the stage, bottom first.
+    pub layer_diff_ids: Vec<Digest>,
+    /// How many of `layer_diff_ids`, from the bottom, the stage's `FROM`
+    /// gave it: its base image's layers or its parent stage's. The rest
+    /// are the layers its own steps made.
+    pub base_layers: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Built {
     /// The image id: the config's digest.
@@ -290,6 +303,8 @@ pub struct Built {
     pub layer_diff_ids: Vec<Digest>,
     /// All unique layer diff_ids across every built stage.
     pub all_layer_diff_ids: Vec<Digest>,
+    /// Built Dockerfile stages outside the exported image's `FROM` chain, in Dockerfile order.
+    pub unexported_stages: Vec<BuiltStage>,
 }
 
 /// One step with a progress line: taken from the cache or run, and how long.
@@ -498,20 +513,31 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
     };
     let (id, layer_diff_ids) = d.export(&plan, &built)?;
     let mut all_layer_diff_ids = layer_diff_ids.clone();
-    for st in d.stages.values() {
-        for l in &st.layers {
+    let mut unexported_stages = Vec::new();
+    for (idx, stage) in plan.stages.iter().enumerate() {
+        let Some(st) = d.stages.get(&idx) else {
+            continue;
+        };
+        let mut stage_diff_ids = Vec::with_capacity(st.layers.len());
+        let mut base_layers = 0;
+        for (i, l) in st.layers.iter().enumerate() {
             if d.ports.store.is_ephemeral_layer(l) {
                 continue;
             }
-            if let Ok(diff_id) = d.ports.store.diff_id(l)
-                && !all_layer_diff_ids.contains(&diff_id)
-            {
-                all_layer_diff_ids.push(diff_id);
+            if let Ok(diff_id) = d.ports.store.diff_id(l) {
+                if !all_layer_diff_ids.contains(&diff_id) {
+                    all_layer_diff_ids.push(diff_id.clone());
+                }
+                stage_diff_ids.push(diff_id);
+                base_layers += usize::from(i < st.base_layers);
             }
+        }
+        if stage.index.is_some() && !d.exported_stages.contains(&idx) {
+            unexported_stages.push(BuiltStage { name: stage.name.clone(), layer_diff_ids: stage_diff_ids, base_layers });
         }
     }
     let cache_traces = d.traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, layer_diff_ids, all_layer_diff_ids }))
+    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, layer_diff_ids, all_layer_diff_ids, unexported_stages }))
 }
 
 /// BuildKit's limit on a Dockerfile (dockerui readfile.go): a caller
@@ -755,6 +781,8 @@ struct StageResult {
     /// Per layer, its step's folder times ([`ports::FolderTime`]); a
     /// missing or empty one is a layer whose tar has every time.
     folder_times: Vec<Vec<ports::FolderTime>>,
+    /// How many of `layers`, from the bottom, the stage's `FROM` gave it.
+    base_layers: usize,
     key: CacheKey,
     /// The base image vertex of the chain, reported done; reported cached
     /// too once a step on it runs, as BuildKit reports it.
@@ -1141,18 +1169,23 @@ impl<'a> Driver<'a, '_> {
         let stage = plan.stages.get(i).ok_or_else(|| Stop::Failed(BuildError::msg(format!("internal error: no stage {i}"))))?;
         let mut st = match initial_st {
             Some(st) => st,
-            None => match &stage.base {
-                plan::Base::Scratch => StageResult {
-                    layers: Vec::new(),
-                    created: Vec::new(),
-                    folder_times: Vec::new(),
-                    key: stage_key(&StageBase::Scratch { platform: convert::platform::format(&stage.platform) }),
-                    from_vertex: None,
-                },
-                plan::Base::Stage(j) => self.built(*j)?,
-                plan::Base::Image(b) => self.base_image(b, &stage.platform)?,
-                plan::Base::Local(name) => self.local_context(plan, name, &stage.platform)?,
-            },
+            None => {
+                let mut st = match &stage.base {
+                    plan::Base::Scratch => StageResult {
+                        layers: Vec::new(),
+                        created: Vec::new(),
+                        folder_times: Vec::new(),
+                        base_layers: 0,
+                        key: stage_key(&StageBase::Scratch { platform: convert::platform::format(&stage.platform) }),
+                        from_vertex: None,
+                    },
+                    plan::Base::Stage(j) => self.built(*j)?,
+                    plan::Base::Image(b) => self.base_image(b, &stage.platform)?,
+                    plan::Base::Local(name) => self.local_context(plan, name, &stage.platform)?,
+                };
+                st.base_layers = st.layers.len();
+                st
+            }
         };
         // dockerfile2llb's IgnoreCache: all stages for --no-cache, else the
         // stages the filter names (strings.EqualFold).
@@ -1227,6 +1260,7 @@ impl<'a> Driver<'a, '_> {
             layers,
             created: vec![None; n],
             folder_times: Vec::new(),
+            base_layers: 0,
             key: stage_key(&StageBase::Image {
                 config_digest: image.config_digest.clone(),
                 platform: convert::platform::format_all(platform),
@@ -1241,7 +1275,7 @@ impl<'a> Driver<'a, '_> {
         if let Some(l) = &self.filtered_context {
             return Ok(l.clone());
         }
-        let st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), key: stage_key(&StageBase::Scratch { platform: "context".into() }), from_vertex: None };
+        let st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), base_layers: 0, key: stage_key(&StageBase::Scratch { platform: "context".into() }), from_vertex: None };
         let action = plan::CopyAction {
             from: plan::Source::Context,
             src: "/".into(),
@@ -1268,7 +1302,7 @@ impl<'a> Driver<'a, '_> {
     /// A folder given as a named context: its files, as BuildKit's local
     /// source sends them, copied to the root of an empty stage, one layer.
     fn local_context(&mut self, plan: &plan::Plan, name: &str, platform: &convert::platform::Platform) -> Result<StageResult, Stop> {
-        let mut st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), key: stage_key(&StageBase::Scratch { platform: convert::platform::format(platform) }), from_vertex: None };
+        let mut st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), base_layers: 0, key: stage_key(&StageBase::Scratch { platform: convert::platform::format(platform) }), from_vertex: None };
         // A URL's is its download, saved as BuildKit's HTTP source saves it.
         let (from, src, label) = match self.opts.named_contexts.get(name) {
             Some(NamedContext::Url(url)) => (plan::Source::Http { url: url.clone(), filename: "context".into(), checksum: String::new() }, "/context", files::redact(url)),
