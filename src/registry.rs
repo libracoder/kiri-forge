@@ -384,6 +384,9 @@ pub struct RegistryConfig {
     pub extra_roots: Vec<CertificateDer<'static>>,
     /// Per-registry custom root CA certificates keyed by canonical `host[:port]` or bare `host`.
     pub host_roots: BTreeMap<String, Vec<CertificateDer<'static>>>,
+    /// Source-registry host rewrites (`source_host -> (target_host, optional_repo_prefix)`)
+    /// applied when pulling base images (`--registry-map` / `KIRI_FORGE_REGISTRY_MAP`).
+    pub registry_maps: BTreeMap<String, (String, String)>,
 }
 
 impl RegistryConfig {
@@ -402,6 +405,11 @@ impl RegistryConfig {
             Ok("1" | "true" | "TRUE" | "yes")
         ) {
             cfg.strict_tls = true;
+        }
+        if let Ok(list) = std::env::var("KIRI_FORGE_REGISTRY_MAP")
+            && let Err(e) = cfg.add_registry_map_list(&list)
+        {
+            eprintln!("warning: ignoring invalid KIRI_FORGE_REGISTRY_MAP: {e}");
         }
         cfg.add_daemon_json(Path::new("/etc/docker/daemon.json"));
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
@@ -493,6 +501,79 @@ impl RegistryConfig {
         }
         let bare = host_without_port(&canon);
         bare != canon && self.host_roots.contains_key(bare)
+    }
+
+    /// Parses and adds comma-separated `<src>=<dst>` registry map entries.
+    pub fn add_registry_map_list(&mut self, list: &str) -> Result<(), Error> {
+        for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((src, dst)) = item
+                .split_once('=')
+                .filter(|(s, d)| !s.trim().is_empty() && !d.trim().is_empty())
+            else {
+                return Err(Error::Refused(format!(
+                    "invalid registry map entry {item:?} (expected <src>=<dst>)"
+                )));
+            };
+            self.add_registry_map(src, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Maps pulls from `src` registry host to `dst` (`host[:port][/repo-prefix]`).
+    pub fn add_registry_map(&mut self, src: &str, dst: &str) -> Result<(), Error> {
+        let strip_scheme = |s: &str| {
+            let lower = s.trim().to_ascii_lowercase();
+            lower
+                .strip_prefix("http://")
+                .or_else(|| lower.strip_prefix("https://"))
+                .unwrap_or(&lower)
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        let src_raw = strip_scheme(src);
+        let src_key = if is_docker_hub(&src_raw) {
+            DOCKER_HUB.to_owned()
+        } else {
+            canonical_host(&src_raw).ok_or_else(|| {
+                Error::Refused(format!("invalid source registry in --registry-map: {src:?}"))
+            })?
+        };
+        let dst_raw = strip_scheme(dst);
+        let (dst_host_raw, dst_prefix) = match dst_raw.split_once('/') {
+            Some((h, p)) => (h, p.trim_matches('/').to_owned()),
+            None => (dst_raw.as_str(), String::new()),
+        };
+        let dst_host = if is_docker_hub(dst_host_raw) {
+            DOCKER_HUB.to_owned()
+        } else {
+            canonical_host(dst_host_raw).ok_or_else(|| {
+                Error::Refused(format!("invalid target registry in --registry-map: {dst:?}"))
+            })?
+        };
+        self.registry_maps.insert(src_key, (dst_host, dst_prefix));
+        Ok(())
+    }
+
+    /// Rewrites `rref` through any configured `--registry-map` entry.
+    pub fn map_ref(&self, rref: &RegistryRef) -> RegistryRef {
+        let Some((dst_host, dst_prefix)) = self
+            .registry_maps
+            .get(&rref.registry)
+            .or_else(|| self.registry_maps.get(rref.api_host()))
+        else {
+            return rref.clone();
+        };
+        let repository = if dst_prefix.is_empty() {
+            rref.repository.clone()
+        } else {
+            format!("{dst_prefix}/{}", rref.repository)
+        };
+        RegistryRef {
+            registry: dst_host.clone(),
+            repository,
+            tag: rref.tag.clone(),
+            digest: rref.digest.clone(),
+        }
     }
 
     /// Whether `host` may be contacted over unverified HTTPS or plain HTTP.
@@ -3496,7 +3577,8 @@ impl RegistryClient {
         platform: &Platform,
         cache_dir: Option<&Path>,
     ) -> Result<(ResolvedImage, Vec<u8>), Error> {
-        let rref = RegistryRef::parse(reference)?;
+        let parsed = RegistryRef::parse(reference)?;
+        let rref = self.config.map_ref(&parsed);
         let (top_bytes, top_ct) =
             self.fetch_manifest_bytes(&rref, rref.manifest_ref(), cache_dir)?;
         let root_digest = Digest::of(&top_bytes);
@@ -4789,7 +4871,7 @@ impl RegistrySource {
             && Digest::parse(&image.reference).is_err()
             && let Ok(r) = RegistryRef::parse(&image.reference)
         {
-            return Ok(r);
+            return Ok(self.client.config().map_ref(&r));
         }
         if let Some(r) = self
             .origins_by_digest
@@ -4938,7 +5020,7 @@ impl ImageSource for RegistrySource {
             return Ok(res.clone());
         }
 
-        let rref = RegistryRef::parse(reference)?;
+        let rref = self.client.config().map_ref(&RegistryRef::parse(reference)?);
         let (resolved, config_bytes, from_tag_cache) = if !self.always_pull
             && let (Some(dir), Some(store)) = (self.cache_dir.as_ref(), self.store.as_ref())
             && let Some((res, cfg)) =

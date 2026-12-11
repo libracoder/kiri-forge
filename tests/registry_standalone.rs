@@ -2368,3 +2368,83 @@ fn cli_metadata_file_reports_pushed_manifest_and_config_digests() {
     assert_eq!(multi_meta["containerimage.digest"], expected_index_digest);
     assert_eq!(multi_meta["image.name"], multi_ref);
 }
+
+#[test]
+fn cli_registry_map_rewrites_base_pulls_to_mirror_host_and_prefix() {
+    let dir = TempDir::new("reg-map");
+    let mirror = MockRegistry::start(None);
+    mirror.seed_multiarch_base("base/app", "v1");
+    mirror.seed_multiarch_base("mirror/library/alpine", "3.21");
+
+    let state = dir.path().join("state");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+
+    // 1. Direct host mapping: `FROM registry.internal.test/base/app:v1` pulls from `mirror.addr`.
+    fs::write(
+        ctx.join("Dockerfile"),
+        "FROM registry.internal.test/base/app:v1\nENV MAPPED=1\n",
+    )
+    .unwrap();
+    let out1 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--no-cache",
+            "--registry-map",
+            &format!("registry.internal.test={}", mirror.addr),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "host-level --registry-map failed:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Docker Hub + prefix mapping: `FROM alpine:3.21` pulls from `<mirror>/mirror/library/alpine:3.21`.
+    fs::write(
+        ctx.join("Dockerfile"),
+        "FROM alpine:3.21\nENV HUB_MAPPED=1\n",
+    )
+    .unwrap();
+    let out2 = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--no-cache",
+            "--registry-map",
+            &format!("docker.io={}/mirror", mirror.addr),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "prefix --registry-map for docker.io failed:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Invalid KIRI_FORGE_REGISTRY_MAP must fail loudly instead of being silently ignored.
+    let bad_env = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env("KIRI_FORGE_REGISTRY_MAP", "not-a-mapping")
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args(["build", "--standalone", "--no-cache", ctx.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_env.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_env.stderr).contains("invalid KIRI_FORGE_REGISTRY_MAP"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_env.stderr)
+    );
+}

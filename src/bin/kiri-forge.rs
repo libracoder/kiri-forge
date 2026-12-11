@@ -93,6 +93,7 @@ Options:
       --insecure-registry list   Allow plain HTTP / self-signed TLS for specified registry host
       --registry-ca host=path    Trust PEM CA certificate(s) for specified registry host
       --strict-tls               Require verified HTTPS for private and internal registries unless explicitly listed in --insecure-registry
+      --registry-map src=dst     Rewrite base image pulls from source registry host to target mirror host[/prefix]
       --oci-dir string           Local OCI image layout directory for base images and/or output
       --standalone               Build in-process without delegating to /kiri/build
       --network string           Networking mode for RUN instructions (default, none, host)
@@ -396,6 +397,7 @@ struct BuildCli {
     insecure_registries: Vec<String>,
     registry_cas: Vec<(String, PathBuf)>,
     strict_tls: bool,
+    registry_maps: Vec<(String, String)>,
     output_insecure: bool,
     build_args: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
@@ -455,6 +457,7 @@ fn takes_value(flag: &str) -> bool {
             | "--oci-dir"
             | "--insecure-registry"
             | "--registry-ca"
+            | "--registry-map"
     )
 }
 
@@ -473,6 +476,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         insecure_registries: Vec::new(),
         registry_cas: Vec::new(),
         strict_tls: false,
+        registry_maps: Vec::new(),
         output_insecure: false,
         build_args: BTreeMap::new(),
         labels: BTreeMap::new(),
@@ -609,6 +613,20 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                     .push((host.trim().to_owned(), PathBuf::from(path.trim())));
             }
             "--strict-tls" => cli.strict_tls = true,
+            "--registry-map" => {
+                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some((src, dst)) = entry
+                        .split_once('=')
+                        .filter(|(s, d)| !s.trim().is_empty() && !d.trim().is_empty())
+                    else {
+                        return Err(format!(
+                            "invalid --registry-map {entry:?} (expected <src>=<dst>)"
+                        ));
+                    };
+                    cli.registry_maps
+                        .push((src.trim().to_owned(), dst.trim().to_owned()));
+                }
+            }
             "--network" => match value.as_str() {
                 "" | "default" => cli.network = Network::Default,
                 "none" => cli.network = Network::None,
@@ -1006,6 +1024,9 @@ fn kiri_ssh_flags_warning(cli: &BuildCli) -> Option<String> {
     if !cli.insecure_registries.is_empty() {
         flags.push(if cli.push { "--insecure-registry (for base images; the push still uses it)" } else { "--insecure-registry" });
     }
+    if !cli.registry_maps.is_empty() {
+        flags.push("--registry-map");
+    }
     if cli.progress == Progress::Tty {
         flags.push("--progress tty");
     }
@@ -1051,6 +1072,11 @@ fn build_route(standalone: bool, forge_only: bool, ssh: bool, linux: bool) -> Ro
     }
 }
 
+/// Whether `KIRI_FORGE_REGISTRY_MAP` is set in the environment.
+fn registry_map_from_env() -> bool {
+    std::env::var("KIRI_FORGE_REGISTRY_MAP").is_ok_and(|v| !v.trim().is_empty())
+}
+
 /// Whether `KIRI_FORGE_STRICT_TLS` is enabled in the environment.
 fn strict_tls_from_env() -> bool {
     matches!(
@@ -1061,14 +1087,16 @@ fn strict_tls_from_env() -> bool {
 
 /// Whether a build asks for something only Forge's store does: `--push`,
 /// `--output` other than the engine, `--oci-dir`, `--registry-ca`,
-/// `--strict-tls` (or `KIRI_FORGE_STRICT_TLS`), cache flags, several
-/// platforms.
-fn forge_only_with_env(cli: &BuildCli, strict_tls_env: bool) -> bool {
+/// `--strict-tls` (or `KIRI_FORGE_STRICT_TLS`), `--registry-map` (or
+/// `KIRI_FORGE_REGISTRY_MAP`), cache flags, several platforms.
+fn forge_only_with_env(cli: &BuildCli, strict_tls_env: bool, registry_map_env: bool) -> bool {
     cli.push
         || cli.oci_dir.is_some()
         || !cli.registry_cas.is_empty()
         || cli.strict_tls
         || strict_tls_env
+        || !cli.registry_maps.is_empty()
+        || registry_map_env
         || !matches!(cli.output, OutputSpec::Engine)
         || !cli.cache_from.is_empty()
         || !cli.cache_to.is_empty()
@@ -1076,7 +1104,7 @@ fn forge_only_with_env(cli: &BuildCli, strict_tls_env: bool) -> bool {
 }
 
 fn forge_only(cli: &BuildCli) -> bool {
-    forge_only_with_env(cli, strict_tls_from_env())
+    forge_only_with_env(cli, strict_tls_from_env(), registry_map_from_env())
 }
 
 /// The route for `cli` on a system that is Linux when `linux` is set, and,
@@ -2178,12 +2206,24 @@ fn run_standalone_build(
     if cli.strict_tls {
         reg_cfg.strict_tls = true;
     }
+    if let Ok(list) = std::env::var("KIRI_FORGE_REGISTRY_MAP")
+        && let Err(e) = reg_cfg.add_registry_map_list(&list)
+    {
+        eprintln!("ERROR: invalid KIRI_FORGE_REGISTRY_MAP: {e}");
+        return Err(1);
+    }
     for h in &cli.insecure_registries {
         reg_cfg.add_insecure_host(h);
     }
     for (host, ca_path) in &cli.registry_cas {
         if let Err(e) = reg_cfg.add_host_ca_pem_file(host, ca_path) {
             eprintln!("ERROR: failed to load --registry-ca for {host}: {e}");
+            return Err(1);
+        }
+    }
+    for (src, dst) in &cli.registry_maps {
+        if let Err(e) = reg_cfg.add_registry_map(src, dst) {
+            eprintln!("ERROR: invalid --registry-map {src}={dst}: {e}");
             return Err(1);
         }
     }
@@ -4301,8 +4341,8 @@ mod tests {
     #[test]
     fn registry_ca_and_strict_tls_select_standalone_mode() {
         let plain = parse_build_cli(&[".".into()]).unwrap().unwrap();
-        assert!(!forge_only_with_env(&plain, false));
-        assert!(forge_only_with_env(&plain, true));
+        assert!(!forge_only_with_env(&plain, false, false));
+        assert!(forge_only_with_env(&plain, true, false));
 
         let with_ca = parse_build_cli(&[
             "--registry-ca".into(),
@@ -4311,11 +4351,34 @@ mod tests {
         ])
         .unwrap()
         .unwrap();
-        assert!(forge_only_with_env(&with_ca, false));
+        assert!(forge_only_with_env(&with_ca, false, false));
 
         let with_strict = parse_build_cli(&["--strict-tls".into(), ".".into()])
             .unwrap()
             .unwrap();
-        assert!(forge_only_with_env(&with_strict, false));
+        assert!(forge_only_with_env(&with_strict, false, false));
+    }
+
+    #[test]
+    fn registry_map_selects_standalone_mode_and_splits_on_comma() {
+        let plain = parse_build_cli(&[".".into()]).unwrap().unwrap();
+        assert!(!forge_only_with_env(&plain, false, false));
+        assert!(forge_only_with_env(&plain, false, true));
+
+        let mapped = parse_build_cli(&[
+            "--registry-map".into(),
+            "docker.io=mirror.local:5000/hub,ghcr.io=mirror.local:5000/ghcr".into(),
+            ".".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(forge_only_with_env(&mapped, false, false));
+        assert_eq!(
+            mapped.registry_maps,
+            vec![
+                ("docker.io".into(), "mirror.local:5000/hub".into()),
+                ("ghcr.io".into(), "mirror.local:5000/ghcr".into()),
+            ]
+        );
     }
 }
