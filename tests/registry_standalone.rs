@@ -922,10 +922,7 @@ COPY app/server.sh ./server.sh
 
         let mut merged = HashMap::new();
         for (l_desc, want_diff) in layers.iter().zip(diff_ids) {
-            assert_eq!(
-                l_desc["mediaType"],
-                "application/vnd.oci.image.layer.v1.tar+gzip"
-            );
+            assert!(matches!(l_desc["mediaType"].as_str(), Some("application/vnd.oci.image.layer.v1.tar+gzip" | "application/vnd.oci.image.layer.v1.tar+zstd")));
             let c_dig = l_desc["digest"].as_str().unwrap();
             let c_size = l_desc["size"].as_u64().unwrap();
             let c_blob = st
@@ -936,9 +933,14 @@ COPY app/server.sh ./server.sh
             assert_eq!(Digest::of(c_blob).as_str(), c_dig);
 
             let mut tar_bytes = Vec::new();
-            MultiGzDecoder::new(c_blob.as_slice())
-                .read_to_end(&mut tar_bytes)
-                .unwrap();
+            if l_desc["mediaType"] == "application/vnd.oci.image.layer.v1.tar+zstd" {
+                let mut remaining = c_blob.as_slice();
+                while !remaining.is_empty() {
+                    ruzstd::decoding::StreamingDecoder::new(&mut remaining).unwrap().read_to_end(&mut tar_bytes).unwrap();
+                }
+            } else {
+                MultiGzDecoder::new(c_blob.as_slice()).read_to_end(&mut tar_bytes).unwrap();
+            }
             assert_eq!(Digest::of(&tar_bytes).as_str(), want_diff);
             merged.extend(unpack_tar_files(&tar_bytes));
         }
@@ -1248,6 +1250,21 @@ fn rejects_corrupted_blob_digest_bad_diff_id_and_gzip_trailing_garbage() {
         );
         assert!(store.find_layer(&good_diff).unwrap().is_none());
     }
+    // Push-only builds defer validation until the destination HEAD misses.
+    for case in ["bad-digest", "bad-diffid", "polyglot"] {
+        let ctx = dir.path().join(format!("push-{case}"));
+        fs::create_dir_all(&ctx).unwrap();
+        fs::write(ctx.join("Dockerfile"), format!("FROM {}/evil/{case}:latest\n", registry.addr)).unwrap();
+        let state = dir.path().join(format!("push-state-{case}"));
+        let target = format!("{}/rejected/{case}:latest", registry.addr);
+        let output = Command::new(bin()).env("KIRI_FORGE_STATE", &state)
+            .args(["build", "--standalone", "--platform", "linux/amd64", "--push", "-t", &target])
+            .arg(&ctx).output().unwrap();
+        assert!(!output.status.success(), "corrupt {case} accepted by deferred push");
+        assert!(!registry.state.lock().unwrap().manifests.contains_key(&(format!("rejected/{case}"), "latest".into())));
+        assert_eq!(fs::read_dir(state.join("store/layers")).unwrap().count(), 0);
+    }
+
 }
 
 #[allow(dead_code)]
@@ -2367,4 +2384,128 @@ fn cli_metadata_file_reports_pushed_manifest_and_config_digests() {
     let multi_meta: Value = serde_json::from_slice(&fs::read(&multi_meta_path).unwrap()).unwrap();
     assert_eq!(multi_meta["containerimage.digest"], expected_index_digest);
     assert_eq!(multi_meta["image.name"], multi_ref);
+}
+
+#[test]
+fn push_preserves_original_base_descriptors() {
+    let dir = TempDir::new("original-base-push");
+    let registry = MockRegistry::start(None);
+    registry.seed_multiarch_base("base/runtime", "v1");
+    let client = RegistryClient::new(RegistryConfig::default());
+    let platform = Platform { os: "linux".into(), architecture: host_arch().into(), variant: String::new() };
+    let (base, _) = client.resolve_image(&format!("{}/base/runtime:v1", registry.addr), &platform, None).unwrap();
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("Dockerfile"), format!("FROM {}/base/runtime:v1\nENV TEST original\n", registry.addr)).unwrap();
+    let target = format!("{}/out/image:v1", registry.addr);
+    let output = Command::new(bin()).env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .args(["build", "--standalone", "--push", "-t", &target, ctx.to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut st = registry.state.lock().unwrap();
+    let manifest: Value = serde_json::from_slice(&st.manifests[&("out/image".into(), "v1".into())].1).unwrap();
+    for (actual, expected) in manifest["layers"].as_array().unwrap().iter().zip(&base.layers) {
+        assert_eq!(actual["digest"], expected.digest.as_str());
+        assert_eq!(actual["size"], expected.size);
+        assert_eq!(actual["mediaType"], expected.media_type);
+        assert_eq!(st.blobs[&("out/image".into(), expected.digest.to_string())], st.blobs[&("base/runtime".into(), expected.digest.to_string())]);
+    }
+    let image_id = Digest::parse(manifest["config"]["digest"].as_str().unwrap()).unwrap();
+    st.blob_gets.clear();
+    drop(st);
+    // Original representations survive closing and reopening the local store.
+    let loaded = Command::new(bin()).env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .args(["build", "--standalone", "-o"]).arg(format!("type=local,dest={}", dir.path().join("out").display()))
+        .arg(&ctx).output().unwrap();
+    assert!(loaded.status.success(), "{}", String::from_utf8_lossy(&loaded.stderr));
+    let kept = fs::read_dir(dir.path().join("state/store/compressed")).unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".original"))
+        .count();
+    assert_eq!(kept, base.layers.len(), "a local build keeps the base blobs as served");
+    registry.state.lock().unwrap().blob_gets.clear();
+    let store = LocalStore::open(&dir.path().join("state/store")).unwrap();
+    client.push_image(&store, &image_id, &format!("{}/reopened/image:v1", registry.addr)).unwrap();
+    let st = registry.state.lock().unwrap();
+    let reopened: Value = serde_json::from_slice(&st.manifests[&("reopened/image".into(), "v1".into())].1).unwrap();
+    assert_eq!(manifest["layers"], reopened["layers"]);
+    assert!(st.blob_gets.is_empty(), "original blobs should be reused from disk");
+    drop(st);
+    // Removing the layers removes the kept blobs and their records with them.
+    let diff_ids: Vec<Digest> = base.layers.iter().map(|l| l.diff_id.clone()).collect();
+    store.remove_layers(&diff_ids).unwrap();
+    let left: Vec<String> = fs::read_dir(dir.path().join("state/store/compressed")).unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| diff_ids.iter().any(|d| n.starts_with(d.hex())))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+#[test]
+fn fresh_cached_push_never_fetches_or_unpacks_layers() {
+    let dir = TempDir::new("metadata-only-push");
+    let registry = MockRegistry::start(None);
+    registry.seed_multiarch_base("app/image", "base");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("input"), "cached contents").unwrap();
+    fs::write(ctx.join("Dockerfile"), format!("FROM {}/app/image:base\nCOPY input /input\n", registry.addr)).unwrap();
+    let target = format!("{}/app/image:built", registry.addr);
+    let cache = format!("type=registry,ref={}/app/image:cache", registry.addr);
+    for pass in 0..7 {
+        registry.state.lock().unwrap().blob_gets.clear();
+        let state = dir.path().join(format!("state-{pass}"));
+        let mut expected_gets = Vec::new();
+        if pass == 2 || pass == 3 {
+            let mut st = registry.state.lock().unwrap();
+            let manifest: Value = serde_json::from_slice(&st.manifests[&("app/image".into(), "built".into())].1).unwrap();
+            for (i, layer) in manifest["layers"].as_array().unwrap().iter().enumerate() {
+                let digest = layer["digest"].as_str().unwrap().to_owned();
+                if pass == 2 || i == 1 {
+                    st.blobs.remove(&("cold/image".into(), digest.clone()));
+                    expected_gets.push(digest);
+                }
+            }
+        }
+        let cold_target = format!("{}/cold/image:built", registry.addr);
+        let target = if pass == 2 || pass == 3 { &cold_target } else { &target };
+        let mut cmd = Command::new(bin());
+        cmd.env("KIRI_FORGE_STATE", &state).args(["build", "--standalone", "--push", "-t", target]);
+        if pass == 0 { cmd.args(["--cache-to", &cache]); } else { cmd.args(["--cache-from", &cache]); }
+        if pass == 1 { cmd.args(["--cache-to", &cache]); }
+        let local = dir.path().join("local-output");
+        if pass == 5 { fs::write(ctx.join("input"), "changed contents").unwrap(); }
+        // A push that has a step to run fetches what that step reads.
+        if pass == 6 { fs::write(ctx.join("input"), "changed again").unwrap(); }
+        if pass == 4 || pass == 5 { cmd.args(["-o", &format!("type=local,dest={}", local.display())]); }
+        let output = cmd.arg(&ctx).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        if pass == 1 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("CACHED"));
+            let st = registry.state.lock().unwrap();
+            let manifest: Value = serde_json::from_slice(&st.manifests[&("app/image".into(), "built".into())].1).unwrap();
+            for layer in manifest["layers"].as_array().unwrap() {
+                assert!(!st.blob_gets.iter().any(|(_, d)| d == layer["digest"].as_str().unwrap()), "layer downloaded on fully cached push: {:?}", st.blob_gets);
+            }
+            assert_eq!(fs::read_dir(state.join("store/layers")).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(state.join("store/unpacked")).unwrap().count(), 0);
+        }
+        if pass == 2 || pass == 3 {
+            let st = registry.state.lock().unwrap();
+            let manifest: Value = serde_json::from_slice(&st.manifests[&("cold/image".into(), "built".into())].1).unwrap();
+            let mut got = st.blob_gets.iter().filter(|(_, d)| manifest["layers"].as_array().unwrap().iter().any(|l| l["digest"] == *d)).map(|(_, d)| d.clone()).collect::<Vec<_>>();
+            got.sort();
+            expected_gets.sort();
+            assert_eq!(got, expected_gets, "fetch only destination misses");
+            assert_eq!(fs::read_dir(state.join("store/layers")).unwrap().count(), 0, "uploads need compressed bytes only");
+            assert_eq!(fs::read_dir(state.join("store/unpacked")).unwrap().count(), 0);
+        }
+        if pass == 6 {
+            assert!(fs::read_dir(state.join("store/layers")).unwrap().count() >= 3, "the COPY that ran read the layers under it");
+        }
+        if pass == 4 || pass == 5 {
+            let expected = if pass == 4 { "cached contents" } else { "changed contents" };
+            assert_eq!(fs::read(local.join("input")).unwrap(), expected.as_bytes());
+            assert_eq!(fs::read(local.join("etc/base.conf")).unwrap(), b"standalone=true\n");
+            assert!(fs::read_dir(state.join("store/layers")).unwrap().count() >= 3);
+        }
+    }
 }

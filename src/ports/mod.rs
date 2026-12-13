@@ -632,7 +632,7 @@ pub struct ImageRecord {
 ///   archive is written on the build's path, and the digest is made by one read of the files,
 ///   streamed into the hash.
 ///   The tar is made later, when something asks for it.
-/// - A layer exists for `find_layer`, and for the core's cache, only after
+/// - A local layer exists for `find_layer` only after
 ///   its data is durable: one syncfs of the folder's own file system, the
 ///   rename, an fsync of the store folder, then the record written as temp
 ///   file, fsync, rename, fsync of its folder. After a crash, a layer without its record is not a
@@ -641,13 +641,28 @@ pub struct ImageRecord {
 ///   caller flushes the store's layers before `StepCache::flush` (the step
 ///   cache's deferred mode; every hit is checked against the store and a
 ///   torn record is an empty cache).
+/// - `lookup_layer` may also return registry-backed handles. Their descriptors
+///   are retained until push or local access; reads must verify the blob and
+///   diff_id before making a layer available to the filesystem.
 /// - `record_image` is always durable before it returns (temp file, fsync,
 ///   rename, fsync of its folder), and only names layers whose data is
-///   already durable in the store and whose diff_ids are the config's
+///   already durable in the store or backed by registry descriptors, with diff_ids matching the config's
 ///   `rootfs.diff_ids`.
 pub trait LayerStore: Send + Sync {
     /// The layer with this diff_id, if the store still has it whole.
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error>;
+
+    /// Finds a local layer or a registry descriptor usable without reading bytes.
+    /// Remote handles must be materialized and verified before filesystem access.
+    fn lookup_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+        self.find_layer(diff_id)
+    }
+
+    /// Called before a step reads `layers`, so that ones still in a registry
+    /// can be fetched together.
+    fn prepare_layers(&self, _layers: &[LayerId]) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// The diff_id of a layer this store gave out. May wait for a digest
     /// still being computed.

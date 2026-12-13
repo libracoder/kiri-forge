@@ -481,7 +481,7 @@ impl StepCache {
         // hash the layer), and other stages look up and record meanwhile.
         let layer = match &entry.layer {
             None => None,
-            Some(d) => match store.find_layer(d)? {
+            Some(d) => match store.lookup_layer(d)? {
                 Some(id) => Some(id),
                 None => {
                     let mut book = self.lock();
@@ -560,7 +560,7 @@ impl StepCache {
         {
             let kept = match &old.layer {
                 None => true,
-                Some(d) => store.find_layer(d)?.is_some(),
+                Some(d) => store.lookup_layer(d)?.is_some(),
             };
             if kept {
                 // This build's own layer is no entry's: retired, so a prune
@@ -619,7 +619,7 @@ impl StepCache {
         for (k, layer) in existing {
             let valid = match layer {
                 None => true,
-                Some(ref d) => store.find_layer(d)?.is_some(),
+                Some(ref d) => store.lookup_layer(d)?.is_some(),
             };
             if valid {
                 keep_existing.insert(k);

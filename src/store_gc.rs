@@ -382,6 +382,8 @@ fn compute_du_inner(paths: &StatePaths, cache: &StepCache) -> Result<DiskUsage, 
             let sz = tree_bytes(&p);
             let active = name
                 .strip_suffix(".tgz")
+                .or_else(|| name.strip_suffix(".original.json"))
+                .or_else(|| name.strip_suffix(".original").and_then(|s| s.split_once('.').map(|(d, _)| d)))
                 .or_else(|| name.strip_suffix(".json"))
                 .and_then(|h| Digest::parse(&format!("sha256:{h}")).ok())
                 .is_some_and(|d| step_referenced_layers.contains(&d) || image_referenced_layers.contains(&d));
@@ -904,6 +906,8 @@ fn remove_unreferenced_layers(
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_kept = name
                 .strip_suffix(".tgz")
+                .or_else(|| name.strip_suffix(".original.json"))
+                .or_else(|| name.strip_suffix(".original").and_then(|s| s.split_once('.').map(|(d, _)| d)))
                 .or_else(|| name.strip_suffix(".json"))
                 .and_then(|hex| Digest::parse(&format!("sha256:{hex}")).ok())
                 .is_some_and(|d| keep.contains(&d));

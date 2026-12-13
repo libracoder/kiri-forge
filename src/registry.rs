@@ -2622,6 +2622,25 @@ pub struct PushedImage {
     pub skipped_blobs: usize,
 }
 
+/// A descriptor can be pushed without local bytes if the registry already has it.
+#[derive(Debug)]
+pub(crate) struct PushLayer {
+    pub blob: LayerBlob,
+    pub path: Option<PathBuf>,
+}
+
+pub(crate) fn prepare_push_layer(store: &LocalStore, diff_id: &Digest) -> Result<PushLayer, Error> {
+    if let Some(blob) = store.original_layer(diff_id) {
+        return Ok(PushLayer { blob, path: None });
+    }
+    let layer = store.lookup_layer(diff_id)?
+        .ok_or_else(|| Error::NotFound(format!("layer {diff_id}")))?;
+    let tar = store.layer_file(&layer)
+        .ok_or_else(|| Error::NotFound(format!("layer {diff_id}")))?;
+    let (digest, size, path) = ensure_compressed_layer(store, diff_id, &tar)?;
+    Ok(PushLayer { blob: LayerBlob { digest, size, diff_id: diff_id.clone(), media_type: OCI_LAYER_GZIP.into() }, path: Some(path) })
+}
+
 /// Pure-Rust HTTPS/HTTP OCI Distribution Spec & Docker Registry v2 client.
 #[derive(Clone)]
 pub struct RegistryClient {
@@ -3688,6 +3707,17 @@ impl RegistryClient {
         layer: &LayerBlob,
         out: &mut dyn Write,
     ) -> Result<(), Error> {
+        self.download_layer_keeping(rref, layer, &mut io::sink(), out)
+    }
+
+    /// [`Self::download_layer_to`], also writing the compressed blob to `keep`.
+    fn download_layer_keeping(
+        &self,
+        rref: &RegistryRef,
+        layer: &LayerBlob,
+        keep: &mut dyn Write,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
         let base = self.base_url(rref.api_host());
         let url = format!("{base}/v2/{}/blobs/{}", rref.repository, layer.digest);
         let mut resp = self.authed_call(rref, "pull", &base, |auth| {
@@ -3712,6 +3742,7 @@ impl RegistryClient {
             MAX_LAYER_UNPACK_BYTES
         };
         let reader = Metered(resp.body_mut().with_config().limit(max_read).reader());
+        let reader = crate::cache_export::Tee { from: reader, keep };
         stream_verify_and_decompress_layer(reader, layer, out)
     }
 
@@ -3727,9 +3758,12 @@ impl RegistryClient {
             if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Ok(false);
             }
-            match store.import_layer(&layer.diff_id, &mut |out| {
-                self.download_layer_to(rref, layer, out)
-            }) {
+            store.register_remote_layer(layer.diff_id.clone(), crate::cache_export::PendingRemoteLayer {
+                reference: rref.to_string(), digest: layer.digest.clone(),
+                media_type: layer.media_type.clone(), size: layer.size,
+                backend: Arc::new(self.clone()),
+            });
+            match store.materialize_layer(&layer.diff_id) {
                 Ok(_) => return Ok(true),
                 Err(e @ Error::Io(_)) if attempt + 1 < MAX_LAYER_ATTEMPTS => {
                     let _ = e;
@@ -3750,6 +3784,13 @@ impl RegistryClient {
         rref: &RegistryRef,
         layers: &[LayerBlob],
     ) -> Result<(), Error> {
+        for layer in layers {
+            store.register_remote_layer(layer.diff_id.clone(), crate::cache_export::PendingRemoteLayer {
+                reference: rref.to_string(), digest: layer.digest.clone(),
+                media_type: layer.media_type.clone(), size: layer.size,
+                backend: Arc::new(self.clone()),
+            });
+        }
         let mut missing: Vec<LayerBlob> = Vec::new();
         let mut seen = BTreeSet::new();
         for l in layers {
@@ -3831,7 +3872,7 @@ impl RegistryClient {
     fn collect_image_push_plan(
         store: &LocalStore,
         image_id: &Digest,
-        unique_layers: &mut Vec<(Digest, PathBuf)>,
+        unique_layers: &mut Vec<Digest>,
         seen_diffs: &mut BTreeSet<Digest>,
     ) -> Result<(ImageRecord, Vec<Digest>), Error> {
         let rec = store
@@ -3840,12 +3881,9 @@ impl RegistryClient {
         let mut ordered_layers = Vec::with_capacity(rec.layers.len());
         for l in &rec.layers {
             let diff_id = store.diff_id(l)?;
-            let tar_path = store
-                .layer_file(l)
-                .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
             ordered_layers.push(diff_id.clone());
             if seen_diffs.insert(diff_id.clone()) {
-                unique_layers.push((diff_id, tar_path));
+                unique_layers.push(diff_id);
             }
         }
         Ok((rec, ordered_layers))
@@ -3853,9 +3891,9 @@ impl RegistryClient {
 
     fn compress_unique_layers(
         store: &LocalStore,
-        unique_layers: &[(Digest, PathBuf)],
-    ) -> Result<HashMap<Digest, (Digest, u64, PathBuf)>, Error> {
-        let compressed_map: Mutex<HashMap<Digest, (Digest, u64, PathBuf)>> =
+        unique_layers: &[Digest],
+    ) -> Result<HashMap<Digest, PushLayer>, Error> {
+        let compressed_map: Mutex<HashMap<Digest, PushLayer>> =
             Mutex::new(HashMap::with_capacity(unique_layers.len()));
         let comp_err: Mutex<Option<Error>> = Mutex::new(None);
         let comp_idx = AtomicUsize::new(0);
@@ -3870,10 +3908,10 @@ impl RegistryClient {
                                 return;
                             }
                             let i = comp_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some((diff_id, tar_path)) = unique_layers.get(i) else {
+                            let Some(diff_id) = unique_layers.get(i) else {
                                 return;
                             };
-                            match ensure_compressed_layer(store, diff_id, tar_path) {
+                            match prepare_push_layer(store, diff_id) {
                                 Ok(info) => {
                                     compressed_map
                                         .lock()
@@ -3906,13 +3944,14 @@ impl RegistryClient {
         target: &RegistryRef,
         base: &str,
         plan: &ImageManifestPlan<'_>,
-        compressed_map: &HashMap<Digest, (Digest, u64, PathBuf)>,
+        compressed_map: &HashMap<Digest, PushLayer>,
         pushed_digests: &mut BTreeSet<Digest>,
     ) -> Result<(Vec<u8>, Digest, Digest, usize, usize), Error> {
         let ImageManifestPlan {
             image_id,
             rec,
             ordered_layers,
+            store,
             annotations: manifest_annotations,
         } = *plan;
         let config_digest = Digest::of(&rec.config);
@@ -3924,6 +3963,7 @@ impl RegistryClient {
 
         enum BlobPayload<'a> {
             File(&'a Path),
+            Original(&'a LayerBlob),
             Bytes(&'a [u8]),
         }
         struct BlobUploadTask<'a> {
@@ -3934,14 +3974,16 @@ impl RegistryClient {
 
         let mut tasks: Vec<BlobUploadTask<'_>> = Vec::new();
         for diff_id in ordered_layers {
-            let (c_digest, c_size, tgz_path) = compressed_map
-                .get(diff_id)
+            let prepared = compressed_map.get(diff_id)
                 .ok_or_else(|| Error::NotFound(format!("compressed layer for {diff_id}")))?;
-            if pushed_digests.insert(c_digest.clone()) {
+            if pushed_digests.insert(prepared.blob.digest.clone()) {
                 tasks.push(BlobUploadTask {
-                    digest: c_digest.clone(),
-                    size: *c_size,
-                    payload: BlobPayload::File(tgz_path.as_path()),
+                    digest: prepared.blob.digest.clone(),
+                    size: prepared.blob.size,
+                    payload: match &prepared.path {
+                        Some(path) => BlobPayload::File(path),
+                        None => BlobPayload::Original(&prepared.blob),
+                    },
                 });
             }
         }
@@ -3985,6 +4027,10 @@ impl RegistryClient {
                                                 p,
                                             )?;
                                         }
+                                        BlobPayload::Original(layer) => {
+                                            let path = store.original_blob(layer)?;
+                                            self.upload_blob_file(target, base, &task.digest, task.size, &path)?;
+                                        }
                                         BlobPayload::Bytes(b) => {
                                             self.upload_blob_bytes(target, base, &task.digest, b)?;
                                         }
@@ -4014,11 +4060,11 @@ impl RegistryClient {
 
         let mut layer_descriptors = Vec::with_capacity(ordered_layers.len());
         for diff_id in ordered_layers {
-            let (c_digest, c_size, _) = &compressed_map[diff_id];
+            let layer = &compressed_map[diff_id].blob;
             layer_descriptors.push(json!({
-                "mediaType": OCI_LAYER_GZIP,
-                "digest": c_digest.as_str(),
-                "size": c_size,
+                "mediaType": layer.media_type,
+                "digest": layer.digest.as_str(),
+                "size": layer.size,
             }));
         }
         let mut manifest_json = json!({
@@ -4121,6 +4167,7 @@ impl RegistryClient {
                 &target,
                 &base,
                 &ImageManifestPlan {
+                    store,
                     image_id,
                     rec: &rec,
                     ordered_layers: &ordered_layers,
@@ -4395,6 +4442,7 @@ impl RegistryClient {
 }
 
 struct ImageManifestPlan<'a> {
+    store: &'a LocalStore,
     image_id: &'a Digest,
     rec: &'a ImageRecord,
     ordered_layers: &'a [Digest],
@@ -4444,7 +4492,7 @@ impl RegistryImageBackend for RegistryClient {
             ));
         }
 
-        let mut unique_layers: Vec<(Digest, PathBuf)> = Vec::new();
+        let mut unique_layers: Vec<Digest> = Vec::new();
         let mut seen_diffs = BTreeSet::new();
         let mut plans = Vec::with_capacity(image_ids.len());
         for id in image_ids {
@@ -4472,6 +4520,7 @@ impl RegistryImageBackend for RegistryClient {
                         &target,
                         &base,
                         &ImageManifestPlan {
+                    store,
                             image_id,
                             rec,
                             ordered_layers,
@@ -4504,6 +4553,7 @@ impl RegistryImageBackend for RegistryClient {
                             &target,
                             &base,
                             &ImageManifestPlan {
+                    store,
                                 image_id,
                                 rec,
                                 ordered_layers,
@@ -4640,6 +4690,17 @@ impl RegistryCacheBackend for RegistryClient {
             diff_id: diff_id.clone(),
         };
         self.download_layer_to(&rref, &layer, out)
+    }
+
+    fn fetch_layer_keeping(
+        &self,
+        reference: &str,
+        layer: &LayerBlob,
+        keep: &mut dyn Write,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let rref = RegistryRef::parse(reference)?;
+        self.download_layer_keeping(&rref, layer, keep, out)
     }
 
     fn has_blob(&self, reference: &str, digest: &Digest) -> Result<bool, Error> {
@@ -4965,6 +5026,15 @@ impl ImageSource for RegistrySource {
             origins.insert(resolved.root_digest.clone(), rref.clone());
             for l in &resolved.layers {
                 origins.insert(l.digest.clone(), rref.clone());
+            }
+        }
+        if let Some(store) = &self.store {
+            for layer in &resolved.layers {
+                store.register_remote_layer(layer.diff_id.clone(), crate::cache_export::PendingRemoteLayer {
+                    reference: reference.to_owned(), digest: layer.digest.clone(),
+                    media_type: layer.media_type.clone(), size: layer.size,
+                    backend: Arc::new(self.client.clone()),
+                });
             }
         }
         self.configs_by_digest

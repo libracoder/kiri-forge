@@ -22,7 +22,7 @@ use std::os::unix::fs::{
 };
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
@@ -146,6 +146,10 @@ pub struct LocalStore {
     dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
     tmp_n: Arc<AtomicU64>,
+    lazy_layers: AtomicBool,
+    keep_originals: AtomicBool,
+    remote_layers: Mutex<HashMap<Digest, crate::cache_export::PendingRemoteLayer>>,
+    remote_locks: Mutex<HashMap<Digest, Arc<Mutex<()>>>>,
     _active_build_lock: Option<File>,
     #[cfg(target_os = "linux")]
     ephemeral: Mutex<HashMap<Digest, Arc<EphemeralLayer>>>,
@@ -362,12 +366,131 @@ impl LocalStore {
             dirty: Arc::new(AtomicBool::new(false)),
             images: Mutex::new(HashMap::new()),
             tmp_n: Arc::new(AtomicU64::new(0)),
+            lazy_layers: AtomicBool::new(false),
+            keep_originals: AtomicBool::new(false),
+            remote_layers: Mutex::new(HashMap::new()),
+            remote_locks: Mutex::new(HashMap::new()),
             _active_build_lock: active_build_lock,
             #[cfg(target_os = "linux")]
             ephemeral: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             pipelined: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Allows push builds to carry registry descriptors until local bytes are needed.
+    pub fn set_lazy_layers(&self, enabled: bool) {
+        self.lazy_layers.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Keeps each downloaded layer blob as the registry served it, so a later
+    /// upload sends the same bytes without fetching them again.
+    pub fn set_keep_originals(&self, enabled: bool) {
+        self.keep_originals.store(enabled, Ordering::Relaxed);
+    }
+
+    fn is_lazy(&self) -> bool {
+        self.lazy_layers.load(Ordering::Relaxed)
+    }
+
+    /// Retains the registry representation independently of the uncompressed tar.
+    pub(crate) fn register_remote_layer(&self, diff_id: Digest, remote: crate::cache_export::PendingRemoteLayer) {
+        self.remote_layers.lock().unwrap_or_else(|e| e.into_inner()).insert(diff_id, remote);
+    }
+
+    pub(crate) fn original_layer(&self, diff_id: &Digest) -> Option<LayerBlob> {
+        if let Some(remote) = self.remote_layers.lock().unwrap_or_else(|e| e.into_inner()).get(diff_id) {
+            return Some(LayerBlob { digest: remote.digest.clone(), diff_id: diff_id.clone(),
+                size: remote.size, media_type: remote.media_type.clone() });
+        }
+        let bytes = fs::read(self.original_meta_path(diff_id)).ok()?;
+        let v: Value = serde_json::from_slice(&bytes).ok()?;
+        Some(LayerBlob { digest: Digest::parse(v["digest"].as_str()?).ok()?, diff_id: diff_id.clone(),
+            size: v["size"].as_u64()?, media_type: v["mediaType"].as_str()?.to_owned() })
+    }
+
+    fn original_meta_path(&self, diff_id: &Digest) -> PathBuf {
+        self.root.join("compressed").join(format!("{}.original.json", diff_id.hex()))
+    }
+
+    /// One fetch at a time for each blob.
+    fn blob_lock(&self, digest: &Digest) -> Arc<Mutex<()>> {
+        self.remote_locks.lock().unwrap_or_else(|e| e.into_inner())
+            .entry(digest.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    /// Where the blob as the registry served it is kept.
+    fn original_path(&self, layer: &LayerBlob) -> Result<PathBuf, Error> {
+        let dir = self.root.join("compressed");
+        create_private_dir(&dir)?;
+        Ok(dir.join(format!("{}.{}.original", layer.diff_id.hex(), layer.digest.hex())))
+    }
+
+    fn remote_layer(&self, layer: &LayerBlob) -> Result<crate::cache_export::PendingRemoteLayer, Error> {
+        self.remote_layers.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&layer.diff_id).cloned()
+            .ok_or_else(|| Error::NotFound(format!("original blob {}", layer.digest)))
+    }
+
+    /// Puts a verified blob in place, with the record a later process reads.
+    fn keep_original(&self, layer: &LayerBlob, fetched: &Path, path: &Path) -> Result<(), Error> {
+        fs::rename(fetched, path)?;
+        write_atomic(&self.original_meta_path(&layer.diff_id), &serde_json::to_vec(&json!({
+            "digest": layer.digest.as_str(), "size": layer.size, "mediaType": layer.media_type,
+        })).map_err(|e| Error::Refused(e.to_string()))?)?;
+        Ok(())
+    }
+
+    /// The exact original blob, verified (framing, digest, size and diff ID),
+    /// without adding its tar to the store. For an upload the destination lacks.
+    pub(crate) fn original_blob(&self, layer: &LayerBlob) -> Result<PathBuf, Error> {
+        let lock = self.blob_lock(&layer.digest);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.original_path(layer)?;
+        let verify = |path: &Path| {
+            crate::registry::stream_verify_and_decompress_layer(File::open(path)?, layer, &mut io::sink())
+        };
+        if path.is_file() {
+            verify(&path)?;
+            return Ok(path);
+        }
+        let remote = self.remote_layer(layer)?;
+        let (tmp, mut file) = crate::private::file(&self.root.join("compressed"), "original")?;
+        remote.backend.fetch_blob(&remote.reference, &layer.digest, &mut file)?;
+        file.sync_all()?;
+        verify(tmp.path())?;
+        self.keep_original(layer, tmp.path(), &path)?;
+        Ok(path)
+    }
+
+    /// Adds a registry-backed layer's tar to the store. A layer not fetched yet
+    /// is unpacked and verified as it downloads.
+    pub(crate) fn materialize_layer(&self, diff_id: &Digest) -> Result<(), Error> {
+        if self.find_layer(diff_id)?.is_some() { return Ok(()); }
+        let Some(layer) = self.original_layer(diff_id) else { return Ok(()); };
+        let lock = self.blob_lock(&layer.digest);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.find_layer(diff_id)?.is_some() { return Ok(()); }
+        let path = self.original_path(&layer)?;
+        if path.is_file() {
+            self.import_layer(diff_id, &mut |out| {
+                crate::registry::stream_verify_and_decompress_layer(File::open(&path)?, &layer, out)
+            })?;
+            return Ok(());
+        }
+        let remote = self.remote_layer(&layer)?;
+        if !self.keep_originals.load(Ordering::Relaxed) {
+            self.import_layer(diff_id, &mut |out| {
+                remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut io::sink(), out)
+            })?;
+            return Ok(());
+        }
+        let (tmp, mut file) = crate::private::file(&self.root.join("compressed"), "original")?;
+        self.import_layer(diff_id, &mut |out| {
+            remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut file, out)
+        })?;
+        file.sync_all()?;
+        self.keep_original(&layer, tmp.path(), &path)
     }
 
     /// Root directory of this [`LocalStore`] on disk.
@@ -507,6 +630,17 @@ impl LocalStore {
             }
             let _ = fs::remove_file(comp_dir.join(format!("{hex}.tgz")));
             let _ = fs::remove_file(comp_dir.join(format!("{hex}.json")));
+            let _ = fs::remove_file(self.original_meta_path(d));
+            self.remote_layers.lock().unwrap_or_else(|e| e.into_inner()).remove(d);
+        }
+        // The kept registry blobs are named `<diff_id>.<digest>.original`.
+        for e in fs::read_dir(&comp_dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if let Some((hex, _)) = name.to_str().and_then(|n| n.strip_suffix(".original")?.split_once('.'))
+                && digests.iter().any(|d| d.hex() == hex)
+            {
+                let _ = fs::remove_file(e.path());
+            }
         }
         if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -833,6 +967,7 @@ impl LocalStore {
                 return Self::wait_pipelined(&pipe);
             }
         }
+        if self.original_layer(&d).is_some() { return Ok(d); }
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         if index.contains(&d) {
             return Ok(d);
@@ -969,7 +1104,11 @@ impl LocalStore {
         runs: &[Run],
     ) -> Result<(NewLayer, Bodies), Error> {
         let prev_file = match previous {
-            Some((l, _)) => Some(File::open(self.layer_path(&self.id_digest(l)?))?),
+            Some((l, _)) => {
+                let d = self.id_digest(l)?;
+                self.materialize_layer(&d)?;
+                Some(File::open(self.layer_path(&d))?)
+            },
             None => None,
         };
         let mut out_bodies = Bodies::default();
@@ -994,6 +1133,7 @@ impl LocalStore {
         };
         for l in lower {
             let d = self.id_digest(l)?;
+            self.materialize_layer(&d)?;
             let f = File::open(self.layer_path(&d))?;
             let mut archive = tar::Archive::new(f);
             for e in archive.entries()? {
@@ -1024,6 +1164,42 @@ impl LocalStore {
 }
 
 impl LayerStore for LocalStore {
+    fn lookup_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+        if self.is_lazy() && self.original_layer(diff_id).is_some() {
+            return Ok(Some(LayerId(diff_id.to_string())));
+        }
+        self.find_layer(diff_id)
+    }
+
+    fn prepare_layers(&self, layers: &[LayerId]) -> Result<(), Error> {
+        if !self.is_lazy() {
+            return Ok(());
+        }
+        let missing: Vec<Digest> = layers
+            .iter()
+            .filter_map(|l| Digest::parse(&l.0).ok())
+            .filter(|d| self.original_layer(d).is_some())
+            .collect();
+        let next = AtomicUsize::new(0);
+        let failed: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..crate::registry::PARALLEL_LAYERS.min(missing.len()) {
+                s.spawn(|| {
+                    while let Some(d) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(e) = self.materialize_layer(d) {
+                            failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
         let mut has = self
             .index
@@ -1158,11 +1334,13 @@ impl LayerStore for LocalStore {
             return self.ensure_ephemeral_tar(&eph).ok().map(|(p, _)| p);
         }
         let d = self.id_digest(layer).ok()?;
+        self.materialize_layer(&d).ok()?;
         let p = self.layer_path(&d);
         p.is_file().then_some(p)
     }
 
     fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
+        self.materialize_layer(&self.id_digest(layer)?)?;
         #[cfg(target_os = "linux")]
         let (path, expect_digest) = {
             if let Ok(parsed) = Digest::parse(&layer.0)

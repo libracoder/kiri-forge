@@ -31,11 +31,25 @@ use crate::ports::{
     CopyLayer, Digest, Error, FolderTime, ImageRecord, LayerBlob, LayerId, LayerStore, NewLayer,
     Platform, PreviousLayer, RootView, StepLayerMode, WritableFolder,
 };
-use crate::registry::{PARALLEL_LAYERS, ensure_compressed_layer, stream_verify_and_decompress_layer};
+use crate::registry::{PARALLEL_LAYERS, stream_verify_and_decompress_layer};
 use crate::splice::{Bodies, Run};
-use crate::standalone::{LocalStore, create_private_dir, write_atomic};
+use crate::standalone::{LocalStore, write_atomic};
 
 pub const MAX_CACHE_METADATA_BYTES: u64 = 16 << 20;
+
+/// Copies every byte read from `from` into `keep`.
+pub(crate) struct Tee<'a, R> {
+    pub from: R,
+    pub keep: &'a mut dyn Write,
+}
+
+impl<R: Read> Read for Tee<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(buf)?;
+        self.keep.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -364,6 +378,21 @@ pub trait RegistryCacheBackend: Send + Sync {
             diff_id: diff_id.clone(),
         };
         stream_verify_and_decompress_layer(f, &layer, out)
+    }
+
+    /// Like [`Self::fetch_layer_decompressed`], and also writes the blob's bytes,
+    /// as the registry served them, to `keep`.
+    fn fetch_layer_keeping(
+        &self,
+        reference: &str,
+        layer: &LayerBlob,
+        keep: &mut dyn Write,
+        out: &mut dyn Write,
+    ) -> Result<(), Error> {
+        let (_spool, mut f) = crate::private::file(&std::env::temp_dir(), "kf-cache-spool")?;
+        self.fetch_blob(reference, &layer.digest, &mut f)?;
+        f.seek(SeekFrom::Start(0))?;
+        stream_verify_and_decompress_layer(Tee { from: f, keep }, layer, out)
     }
 
     /// Checks whether a blob with `digest` already exists in `reference`'s repository.
@@ -889,182 +918,143 @@ pub fn export_cache_to_registry(
 ) -> Result<ExportStats, Error> {
     let (selected, needed_diff_ids) = collect_export_plan(mode, data);
 
-    let spool_dir = store.root().join("tmp");
-    create_private_dir(&spool_dir)?;
-    let temp_files: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let diff_vec: Vec<Digest> = needed_diff_ids.into_iter().collect();
+    let layer_entries: Mutex<Vec<(Digest, crate::registry::PushLayer)>> =
+        Mutex::new(Vec::with_capacity(diff_vec.len()));
 
-    let result = (|| -> Result<ExportStats, Error> {
-        let diff_vec: Vec<Digest> = needed_diff_ids.into_iter().collect();
-        let layer_entries: Mutex<Vec<(Digest, Digest, u64, PathBuf)>> =
-            Mutex::new(Vec::with_capacity(diff_vec.len()));
+    if !diff_vec.is_empty() {
+        let next_comp = AtomicUsize::new(0);
+        let failed_comp = AtomicBool::new(false);
+        let comp_err: Mutex<Option<Error>> = Mutex::new(None);
+        let workers = PARALLEL_LAYERS.min(diff_vec.len());
 
-        if !diff_vec.is_empty() {
-            let next_comp = AtomicUsize::new(0);
-            let failed_comp = AtomicBool::new(false);
-            let comp_err: Mutex<Option<Error>> = Mutex::new(None);
-            let workers = PARALLEL_LAYERS.min(diff_vec.len());
-
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            if failed_comp.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let idx = next_comp.fetch_add(1, Ordering::Relaxed);
-                            let Some(diff_id) = diff_vec.get(idx) else {
-                                return;
-                            };
-                            let res = (|| -> Result<(Digest, u64, PathBuf), Error> {
-                                if let Some(lid) = store.find_layer(diff_id)?
-                                    && let Some(tar_path) = store.layer_file(&lid)
-                                {
-                                    return ensure_compressed_layer(store, diff_id, &tar_path);
-                                }
-                                let tmp_blob = spool_dir.join(format!(
-                                    "reg-cache-{}-{}.tar.gz",
-                                    std::process::id(),
-                                    crate::private::random_hex(6)
-                                ));
-                                temp_files
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if failed_comp.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next_comp.fetch_add(1, Ordering::Relaxed);
+                        let Some(diff_id) = diff_vec.get(idx) else {
+                            return;
+                        };
+                        match crate::registry::prepare_push_layer(store, diff_id) {
+                            Ok(prepared) => {
+                                layer_entries
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
-                                    .push(tmp_blob.clone());
-                                let f = File::create(&tmp_blob)?;
-                                let mut hw = HashingGzWriter::new(f);
-                                store.read_layer_by_digest(diff_id, &mut hw)?;
-                                let (blob_digest, size) = hw.finish()?;
-                                Ok((blob_digest, size, tmp_blob))
-                            })();
-                            match res {
-                                Ok((blob_digest, size, path)) => {
-                                    layer_entries
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .push((diff_id.clone(), blob_digest, size, path));
-                                }
-                                Err(e) => {
-                                    failed_comp.store(true, Ordering::Relaxed);
-                                    comp_err
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .get_or_insert(e);
-                                    return;
-                                }
+                                    .push((diff_id.clone(), prepared));
                             }
-                        }
-                    });
-                }
-            });
-            if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(e);
-            }
-        }
-
-        let entries = layer_entries
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut layer_metas: BTreeMap<Digest, BlobMeta> = BTreeMap::new();
-        let mut unique_uploads: Vec<(Digest, u64, PathBuf)> = Vec::new();
-        let mut seen_digests = BTreeSet::new();
-        for (diff_id, blob_digest, size, path) in entries {
-            if seen_digests.insert(blob_digest.clone()) {
-                unique_uploads.push((blob_digest.clone(), size, path));
-            }
-            layer_metas.insert(
-                diff_id.clone(),
-                BlobMeta {
-                    diff_id,
-                    digest: blob_digest,
-                    size,
-                    media_type: OCI_LAYER_GZIP.to_owned(),
-                    temp_path: None,
-                },
-            );
-        }
-
-        let exported_blobs = AtomicUsize::new(0);
-        let reused_blobs = AtomicUsize::new(0);
-        if !unique_uploads.is_empty() {
-            let next_up = AtomicUsize::new(0);
-            let failed_up = AtomicBool::new(false);
-            let up_err: Mutex<Option<Error>> = Mutex::new(None);
-            let workers = PARALLEL_LAYERS.min(unique_uploads.len());
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            if failed_up.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let idx = next_up.fetch_add(1, Ordering::Relaxed);
-                            let Some((digest, size, path)) = unique_uploads.get(idx) else {
-                                return;
-                            };
-                            let res = (|| -> Result<(), Error> {
-                                if backend.has_blob(reference, digest)? {
-                                    reused_blobs.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    backend.push_blob_file(
-                                        reference,
-                                        digest,
-                                        *size,
-                                        OCI_LAYER_GZIP,
-                                        path,
-                                    )?;
-                                    exported_blobs.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = res {
-                                failed_up.store(true, Ordering::Relaxed);
-                                up_err
+                            Err(e) => {
+                                failed_comp.store(true, Ordering::Relaxed);
+                                comp_err
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .get_or_insert(e);
                                 return;
                             }
                         }
-                    });
-                }
-            });
-            if let Some(e) = up_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(e);
+                    }
+                });
             }
+        });
+        if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
         }
-        let mut exported_blobs = exported_blobs.load(Ordering::Relaxed);
-        let mut reused_blobs = reused_blobs.load(Ordering::Relaxed);
-
-        let (config_bytes, manifest_bytes, manifest_digest) =
-            build_cache_manifest_payload(&selected, &layer_metas)?;
-        let config_digest = Digest::of(&config_bytes);
-        if !backend.has_blob(reference, &config_digest)? {
-            let mut cursor = io::Cursor::new(&config_bytes);
-            backend.push_blob(
-                reference,
-                &config_digest,
-                config_bytes.len() as u64,
-                CACHE_CONFIG_MEDIA_TYPE,
-                &mut cursor,
-            )?;
-            exported_blobs += 1;
-        } else {
-            reused_blobs += 1;
-        }
-        backend.push_manifest(reference, OCI_MANIFEST, &manifest_bytes)?;
-
-        Ok(ExportStats {
-            exported_records: selected.len(),
-            exported_blobs,
-            reused_blobs,
-            manifest_digest: Some(manifest_digest),
-        })
-    })();
-
-    for p in temp_files.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        let _ = fs::remove_file(p);
     }
-    result
+
+    let entries = layer_entries
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut layer_metas: BTreeMap<Digest, BlobMeta> = BTreeMap::new();
+    let mut unique_uploads = Vec::new();
+    let mut seen_digests = BTreeSet::new();
+    for (diff_id, prepared) in entries {
+        layer_metas.insert(diff_id.clone(), BlobMeta {
+            diff_id, digest: prepared.blob.digest.clone(), size: prepared.blob.size,
+            media_type: prepared.blob.media_type.clone(), temp_path: None,
+        });
+        if seen_digests.insert(prepared.blob.digest.clone()) {
+            unique_uploads.push(prepared);
+        }
+    }
+
+    let exported_blobs = AtomicUsize::new(0);
+    let reused_blobs = AtomicUsize::new(0);
+    if !unique_uploads.is_empty() {
+        let next_up = AtomicUsize::new(0);
+        let failed_up = AtomicBool::new(false);
+        let up_err: Mutex<Option<Error>> = Mutex::new(None);
+        let workers = PARALLEL_LAYERS.min(unique_uploads.len());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if failed_up.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next_up.fetch_add(1, Ordering::Relaxed);
+                        let Some(prepared) = unique_uploads.get(idx) else {
+                            return;
+                        };
+                        let res = (|| -> Result<(), Error> {
+                            let blob = &prepared.blob;
+                            if backend.has_blob(reference, &blob.digest)? {
+                                reused_blobs.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                let path = match &prepared.path {
+                                    Some(path) => path.clone(),
+                                    None => store.original_blob(blob)?,
+                                };
+                                backend.push_blob_file(reference, &blob.digest, blob.size, &blob.media_type, &path)?;
+                                exported_blobs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            failed_up.store(true, Ordering::Relaxed);
+                            up_err
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_or_insert(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = up_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+    }
+    let mut exported_blobs = exported_blobs.load(Ordering::Relaxed);
+    let mut reused_blobs = reused_blobs.load(Ordering::Relaxed);
+
+    let (config_bytes, manifest_bytes, manifest_digest) =
+        build_cache_manifest_payload(&selected, &layer_metas)?;
+    let config_digest = Digest::of(&config_bytes);
+    if !backend.has_blob(reference, &config_digest)? {
+        let mut cursor = io::Cursor::new(&config_bytes);
+        backend.push_blob(
+            reference,
+            &config_digest,
+            config_bytes.len() as u64,
+            CACHE_CONFIG_MEDIA_TYPE,
+            &mut cursor,
+        )?;
+        exported_blobs += 1;
+    } else {
+        reused_blobs += 1;
+    }
+    backend.push_manifest(reference, OCI_MANIFEST, &manifest_bytes)?;
+
+    Ok(ExportStats {
+        exported_records: selected.len(),
+        exported_blobs,
+        reused_blobs,
+        manifest_digest: Some(manifest_digest),
+    })
 }
 
 fn fetch_registry_cache_manifests(
@@ -1218,84 +1208,38 @@ pub fn import_cache_metadata_from_registry(
 }
 
 /// [`LayerStore`] wrapper around [`LocalStore`] that lazily downloads, verifies,
-/// and unpacks matched `--cache-from type=registry` layers only when a step
-/// cache hit actually asks for them via [`LayerStore::find_layer`].
+/// and unpacks matched `--cache-from type=registry` layers on local access.
+/// Push builds may use [`LayerStore::lookup_layer`] without fetching bytes.
+#[derive(Debug)]
 pub struct LazyCacheStore {
     inner: Arc<LocalStore>,
-    remote: Mutex<HashMap<Digest, PendingRemoteLayer>>,
-    inflight: Mutex<HashMap<Digest, Arc<Mutex<()>>>>,
-}
-
-impl fmt::Debug for LazyCacheStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pending = self
-            .remote
-            .lock()
-            .map_or(0, |m| m.len());
-        f.debug_struct("LazyCacheStore")
-            .field("inner", &self.inner)
-            .field("pending_layers", &pending)
-            .finish()
-    }
 }
 
 impl LazyCacheStore {
     pub fn new(inner: Arc<LocalStore>, remote: HashMap<Digest, PendingRemoteLayer>) -> Self {
-        LazyCacheStore {
-            inner,
-            remote: Mutex::new(remote),
-            inflight: Mutex::new(HashMap::new()),
+        for (diff_id, layer) in remote {
+            inner.register_remote_layer(diff_id, layer);
         }
+        LazyCacheStore { inner }
     }
 }
 
 impl LayerStore for LazyCacheStore {
+    fn lookup_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
+        match self.inner.lookup_layer(diff_id)? {
+            Some(id) => Ok(Some(id)),
+            // Not lazy: a cached layer is fetched as it is found.
+            None => self.find_layer(diff_id),
+        }
+    }
+
+    fn prepare_layers(&self, layers: &[LayerId]) -> Result<(), Error> {
+        self.inner.prepare_layers(layers)
+    }
+
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
-        if let Some(found) = self.inner.find_layer(diff_id)? {
-            return Ok(Some(found));
-        }
-        let pending = self
-            .remote
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(diff_id)
-            .cloned();
-        let Some(remote_layer) = pending else {
-            return Ok(None);
-        };
-
-        let layer_lock = {
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                map.entry(diff_id.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
-        let _guard = layer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = self.inner.find_layer(diff_id)? {
-            self.remote
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(diff_id);
-            return Ok(Some(found));
-        }
-
-        let imported = self.inner.import_layer(diff_id, &mut |out| {
-            remote_layer.backend.fetch_layer_decompressed(
-                &remote_layer.reference,
-                &remote_layer.digest,
-                diff_id,
-                &remote_layer.media_type,
-                remote_layer.size,
-                out,
-            )
-        })?;
-        let _ = self.inner.flush();
-        self.remote
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(diff_id);
-        Ok(Some(imported))
+        self.inner.materialize_layer(diff_id)?;
+        self.inner.find_layer(diff_id)
     }
 
     fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {

@@ -1222,7 +1222,7 @@ impl<'a> Driver<'a, '_> {
         let mut again = true;
         let mut i = 0;
         while let Some(blob) = image.layers.get(i) {
-            let layer = match self.ports.store.find_layer(&blob.diff_id)? {
+            let layer = match self.ports.store.lookup_layer(&blob.diff_id)? {
                 Some(id) => id,
                 None => {
                     fetched = true;
@@ -1533,6 +1533,7 @@ impl<'a> Driver<'a, '_> {
             }
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        self.ports.store.prepare_layers(&st.layers)?;
         let made = match op {
             plan::Op::Run(r) => self.run(plan, v, r, st).map(|l| (l.id, l.folder_times)),
             plan::Op::Mkdir(m) => (|| {
@@ -1590,7 +1591,7 @@ impl<'a> Driver<'a, '_> {
         self.record_trace(key, kept.clone(), in_target_chain);
         // A result recorded first by another build is the one used.
         let kept_layer = match &kept.layer {
-            Some(d) if kept != entry => self.ports.store.find_layer(d)?,
+            Some(d) if kept != entry => self.ports.store.lookup_layer(d)?,
             _ => None,
         };
         st.folder_times.resize(st.layers.len(), Vec::new());
@@ -2225,6 +2226,7 @@ impl<'a> Driver<'a, '_> {
 
     fn view(&self, st: &StageResult) -> Result<RootView, Error> {
         let times: Vec<&[ports::FolderTime]> = st.folder_times.iter().map(Vec::as_slice).collect();
+        self.ports.store.prepare_layers(&st.layers)?;
         self.ports.store.root_view(&st.layers, &times, &self.work())
     }
 

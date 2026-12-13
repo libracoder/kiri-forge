@@ -2166,6 +2166,16 @@ fn run_standalone_build(
             return Err(1);
         }
     };
+    // A push alone needs no layer's bytes; a local output reads them all, so
+    // those are pulled up front, together.
+    let local_output = cli.load
+        || cli.oci_dir.is_some()
+        || matches!(cli.output, OutputSpec::OciTar(_) | OutputSpec::DockerTar(_) | OutputSpec::LocalDir(_));
+    store.set_lazy_layers(cli.push && !local_output);
+    // Only an upload needs a base blob again, byte for byte.
+    store.set_keep_originals(
+        cli.push || cli.cache_to.iter().any(|c| matches!(c, CacheExportSpec::Registry { .. })),
+    );
     let cache = match StepCache::open(&state_paths.steps) {
         Ok(c) => c,
         Err(e) => {
