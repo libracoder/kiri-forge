@@ -480,6 +480,13 @@ mod linux {
     const RESULT_FD_ENV: &str = "KIRI_SANDBOX_RESULT_FD";
     const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     const DEFAULT_SHM_BYTES: u64 = 64 << 20;
+    const ROOTLESS_SINGLE_UID_NOTE: &str = concat!(
+        "kiri-forge: note: the rootless single-uid sandbox mapped only uid/gid 0 ",
+        "and denied setgroups; if the failed step drops privileges internally ",
+        "(for example apt's `_apt` user), that is a likely cause. Install the uidmap ",
+        "package and allocate /etc/subuid + /etc/subgid ranges for the build user, ",
+        "or run the build as root on the host.\n"
+    );
     const PREBUILT_TAR: &str = ".prebuilt.tar";
     const PREBUILT_DIFF_ID: &str = ".prebuilt.diff_id";
     const STAGED_UPPER_META: &str = ".staged_upper.json";
@@ -1323,6 +1330,16 @@ mod linux {
         }
     }
 
+    pub(super) fn emit_rootless_single_uid_note(
+        reply: &Value,
+        exit_code: i32,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) {
+        if exit_code != 0 && reply["rootless_single_uid"].as_bool().unwrap_or(false) {
+            output(Stream::Stderr, ROOTLESS_SINGLE_UID_NOTE.as_bytes());
+        }
+    }
+
     /// Execution context for running one step inside the Linux container sandbox.
     #[derive(Debug, Clone, Copy)]
     pub struct SandboxStepEnv<'a> {
@@ -1740,6 +1757,7 @@ mod linux {
         let exit_code = reply["exit_code"].as_i64().unwrap_or(1) as i32;
         let failure = reply["failure"].as_str().map(str::to_owned);
         if exit_code != 0 || failure.is_some() {
+            emit_rootless_single_uid_note(&reply, exit_code, output);
             return Ok(StepOutcome {
                 exit_code: if exit_code == 0 { 1 } else { exit_code },
                 changes: None,
@@ -1937,7 +1955,10 @@ mod linux {
             }
             let full_subuids = mode_byte == b'f';
             match run_in_unshared_namespace(spec, true, full_subuids, false) {
-                Ok(reply) => {
+                Ok(mut reply) => {
+                    if !full_subuids {
+                        reply["rootless_single_uid"] = Value::Bool(true);
+                    }
                     send_result_json(res_fd, &reply);
                     // SAFETY: immediate child exit.
                     unsafe { libc::_exit(0) };
@@ -6323,6 +6344,34 @@ mod tests {
         assert!(!should_stage_upper_outside_userns(true, true, true));
         assert!(!should_stage_upper_outside_userns(true, true, false));
         assert!(!should_stage_upper_outside_userns(false, false, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rootless_single_uid_failure_emits_the_subid_note() {
+        let reply = serde_json::json!({"rootless_single_uid": true});
+        let mut seen = Vec::new();
+        super::linux::emit_rootless_single_uid_note(&reply, 100, &mut |stream, bytes| {
+            seen.push((stream, bytes.to_vec()));
+        });
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, crate::ports::Stream::Stderr);
+        let text = String::from_utf8_lossy(&seen[0].1);
+        assert!(text.contains("rootless single-uid sandbox"), "{text}");
+        assert!(text.contains("apt's `_apt` user"), "{text}");
+        assert!(text.contains("/etc/subuid"), "{text}");
+
+        for (reply, code) in [
+            (serde_json::json!({"rootless_single_uid": true}), 0),
+            (serde_json::json!({"rootless_single_uid": false}), 100),
+            (serde_json::json!({}), 100),
+        ] {
+            let mut suppressed = Vec::new();
+            super::linux::emit_rootless_single_uid_note(&reply, code, &mut |stream, bytes| {
+                suppressed.push((stream, bytes.to_vec()));
+            });
+            assert!(suppressed.is_empty());
+        }
     }
 
     #[test]
