@@ -2629,8 +2629,43 @@ pub(crate) struct PushLayer {
     pub path: Option<PathBuf>,
 }
 
+/// A failed registry call as an [`Error`], with the remedy named when the
+/// failure is one a flag fixes: a registry that speaks plain HTTP where
+/// Forge wanted TLS (rustls reads the HTTP answer as a corrupt record), or a
+/// certificate from a CA the system does not trust.
+fn net_error(e: impl std::fmt::Display) -> Error {
+    let text = e.to_string();
+    Error::Io(io::Error::other(match tls_remedy(&text) {
+        Some(remedy) => format!("{text} ({remedy})"),
+        None => text,
+    }))
+}
+
+fn tls_remedy(text: &str) -> Option<&'static str> {
+    if text.contains("InvalidContentType") {
+        Some("the registry answered in plain HTTP, not TLS: if it serves only HTTP, name it with --insecure-registry <host:port>")
+    } else if text.contains("UnknownIssuer") {
+        Some("its certificate is not signed by a trusted CA: pass --registry-ca <host:port>=<ca.pem>")
+    } else {
+        None
+    }
+}
+
+/// The OCI name for a layer media type that Docker's schema 2 names its own
+/// way. Pushed base blobs keep their bytes and digest, but they go into an OCI
+/// manifest, and a strict registry refuses an OCI manifest listing Docker
+/// layer types; BuildKit renames them the same way.
+pub(crate) fn oci_layer_media_type(media_type: &str) -> &str {
+    match media_type {
+        "application/vnd.docker.image.rootfs.diff.tar.gzip" => OCI_LAYER_GZIP,
+        "application/vnd.docker.image.rootfs.diff.tar" => "application/vnd.oci.image.layer.v1.tar",
+        other => other,
+    }
+}
+
 pub(crate) fn prepare_push_layer(store: &LocalStore, diff_id: &Digest) -> Result<PushLayer, Error> {
-    if let Some(blob) = store.original_layer(diff_id) {
+    if let Some(mut blob) = store.original_layer(diff_id) {
+        blob.media_type = oci_layer_media_type(&blob.media_type).to_owned();
         return Ok(PushLayer { blob, path: None });
     }
     let layer = store.lookup_layer(diff_id)?
@@ -3104,7 +3139,7 @@ impl RegistryClient {
                 query.push(("account", c.username.as_str()));
             }
             self.send_following(false, realm, api_host, basic_hdr.as_deref(), &[], &query)
-                .map_err(|e| Error::Io(io::Error::other(e.to_string())))
+                .map_err(net_error)
         };
 
         let mut resp = if let Some(c) = creds.filter(|c| !c.identity_token.is_empty()) {
@@ -3131,7 +3166,7 @@ impl RegistryClient {
                     Some(body_bytes.len() as u64),
                     RewindBody::Bytes(&body_bytes),
                 )
-                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+                .map_err(net_error)?;
             if matches!(post_resp.status().as_u16(), 400 | 401 | 403 | 404 | 405)
                 && let Some(basic_hdr) = c.basic_or_token_header()
             {
@@ -3150,7 +3185,7 @@ impl RegistryClient {
             .with_config()
             .limit(1 << 20)
             .read_to_vec()
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+            .map_err(net_error)?;
         if status == 401 || status == 403 {
             return Err(Error::Refused(format!(
                 "token exchange at {realm} denied (HTTP {status})"
@@ -3251,7 +3286,7 @@ impl RegistryClient {
                 .clone()
                 .or_else(|| self.cached_auth_for(rref, actions, creds.as_ref()));
             let resp =
-                call(auth.as_deref()).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+                call(auth.as_deref()).map_err(net_error)?;
             let final_u = response_final_url(&resp);
             let from_registry = final_u
                 .as_deref()
@@ -3404,7 +3439,7 @@ impl RegistryClient {
             .with_config()
             .limit(MAX_METADATA_BYTES)
             .read_to_vec()
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+            .map_err(net_error)?;
 
         if status == 404 {
             return Ok(None);
@@ -3483,7 +3518,7 @@ impl RegistryClient {
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+            .map_err(net_error)?;
 
         if let Some(sz) = expected_size.filter(|&s| s > 0)
             && bytes.len() as u64 != sz
@@ -4380,7 +4415,7 @@ impl RegistryClient {
                 .verified_agent
                 .get(&current)
                 .call()
-                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+                .map_err(net_error)?;
             let status = resp.status().as_u16();
             if is_redirect_status(status)
                 && let Some(loc) = resp
@@ -5153,6 +5188,37 @@ impl ImageSource for RegistrySource {
 
 #[cfg(test)]
 mod tests {
+
+    /// `--strict-tls` against a plain-HTTP registry failed with only
+    /// "received corrupt message of type InvalidContentType".
+    #[test]
+    fn a_tls_failure_names_the_flag_that_fixes_it() {
+        let plain = super::net_error("io: received corrupt message of type InvalidContentType").to_string();
+        assert!(plain.contains("--insecure-registry"), "{plain}");
+        let ca = super::net_error("io: invalid peer certificate: UnknownIssuer").to_string();
+        assert!(ca.contains("--registry-ca"), "{ca}");
+        let other = super::net_error("io: connection refused").to_string();
+        assert!(!other.contains("--"), "{other}");
+    }
+
+    #[test]
+    fn docker_layer_types_get_their_oci_names_in_an_oci_manifest() {
+        assert_eq!(
+            super::oci_layer_media_type("application/vnd.docker.image.rootfs.diff.tar.gzip"),
+            "application/vnd.oci.image.layer.v1.tar+gzip"
+        );
+        assert_eq!(
+            super::oci_layer_media_type("application/vnd.docker.image.rootfs.diff.tar"),
+            "application/vnd.oci.image.layer.v1.tar"
+        );
+        for kept in [
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+        ] {
+            assert_eq!(super::oci_layer_media_type(kept), kept);
+        }
+    }
     use super::*;
 
     #[test]

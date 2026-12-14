@@ -15,6 +15,7 @@ cargo test                                         # unit and integration tests
 cargo test --test step_cache --features fault-inject
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
+python3 scripts/check-regressions.py               # tests/regressions.tsv names real tests
 ```
 
 - **Do not run `cargo fmt`.** Match the formatting of the lines around your
@@ -25,6 +26,11 @@ cargo clippy --all-targets --no-default-features -- -D warnings
   BuildKit v0.33.1. Any change to what is written to a layer needs a test that
   checks the resulting bytes, and every bug fix needs a test that fails
   without the fix and passes with it.
+- **Name the test in `tests/regressions.tsv`.** One line per test that guards
+  a real bug: `<file>.rs::<test_fn>`, a tab, the issue or pull request
+  (`#N`), a tab, and one line saying what broke. The table says why a test
+  exists, so nobody deletes it as redundant; CI fails if a row names a test
+  that is gone or ignored.
 - **Test registries.** Tests that pull base images must use
   `public.ecr.aws/docker/library` rather than Docker Hub, whose anonymous rate
   limit is shared across a network.

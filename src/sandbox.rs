@@ -4454,6 +4454,11 @@ mod linux {
     /// through a hardlink is not copy-on-write: a write through it changes every
     /// other tree, and even a lock-only open locks the same inode in parallel
     /// sandboxes (`apt`'s `/var/lib/dpkg/lock-frontend`).
+    ///
+    /// Hardlinks inside the layer are not kept linked either: `overlayfs`
+    /// copies up only the path written, so a step writing or chmod-ing one
+    /// name of a hardlinked pair leaves the other as it was, and the image a
+    /// build gives must not depend on whether `overlayfs` could be mounted.
     pub(super) fn apply_unpacked_tree_copy(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
         apply_unpacked_tree(src_dir, dst_dir, TreeFiles::Copy, &mut HashMap::new())
     }
@@ -4536,7 +4541,8 @@ mod linux {
                                 copy_file_independent(&src, &dst, &m, copied_inodes)?;
                             }
                         }
-                        TreeFiles::Copy => copy_file_independent(&src, &dst, &m, copied_inodes)?,
+                        // A fresh map for each file: no name shares an inode.
+                        TreeFiles::Copy => copy_file_independent(&src, &dst, &m, &mut HashMap::new())?,
                     }
                 } else if ft.is_fifo()
                     && let Ok(c) = cstr_path(&dst)
@@ -6477,15 +6483,41 @@ mod tests {
         assert_ne!(source_ino, ino_a, "mutable tree shares the layer cache inode");
         assert_ne!(source_ino, ino_b, "mutable tree shares the layer cache inode");
         assert_ne!(ino_a, ino_b, "parallel mutable trees share an inode");
-        assert_eq!(
-            ino_a,
-            fs::metadata(root_a.join("var/lib/dpkg/lock-alias")).unwrap().ino(),
-            "hardlinks inside one layer must stay linked in the copy"
-        );
 
         fs::write(&lock_a, b"held by one step").unwrap();
         assert_eq!(fs::read(&lock).unwrap(), b"");
         assert_eq!(fs::read(&lock_b).unwrap(), b"");
+    }
+
+    /// Writing or chmod-ing one name of a hardlinked pair in the fallback
+    /// tree changed the other name too, so the same Dockerfile gave a
+    /// different image (contents, and a setuid bit lost) than with
+    /// `overlayfs`, whose copy-up breaks the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_writable_tree_copy_breaks_hardlinks_like_overlay_copy_up() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = ScratchDir::new("mutable-copy-links");
+        let layer = dir.0.join("layer");
+        let root = dir.0.join("root");
+        fs::create_dir_all(&layer).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(layer.join("f1"), b"one").unwrap();
+        fs::set_permissions(layer.join("f1"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::hard_link(layer.join("f1"), layer.join("f2")).unwrap();
+
+        super::linux::apply_unpacked_tree_copy(&layer, &root).unwrap();
+        assert_ne!(
+            fs::metadata(root.join("f1")).unwrap().ino(),
+            fs::metadata(root.join("f2")).unwrap().ino(),
+            "the two names share an inode in the writable tree"
+        );
+        fs::write(root.join("f2"), b"two").unwrap();
+        fs::set_permissions(root.join("f2"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read(root.join("f1")).unwrap(), b"one");
+        assert_eq!(fs::metadata(root.join("f1")).unwrap().mode() & 0o7777, 0o4755);
+        assert_eq!(fs::read(layer.join("f1")).unwrap(), b"one", "the layer cache changed");
     }
 
     #[cfg(target_os = "linux")]

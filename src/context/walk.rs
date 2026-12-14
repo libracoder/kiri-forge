@@ -77,7 +77,7 @@ pub struct Entry {
     pub ctime_ns: i64,
     /// `st_mode` as is (type bits included).
     pub raw_mode: u32,
-    /// Extended attributes, sorted by name, without `com.apple.*`.
+    /// Extended attributes, sorted by name, without `com.apple.*` or `security.selinux`.
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -727,9 +727,12 @@ fn plain_entry(rel: &[u8], md: &libc::stat) -> Entry {
     e
 }
 
-/// `loadXattr`: macOS's own attributes stay behind.
+/// `loadXattr`: macOS's own attributes stay behind, and so does the host's
+/// SELinux label: it says how this machine's policy sees the file, is never
+/// put in a layer, and would make the same context key differently on a
+/// host that labels files (Fedora, RHEL) than on one that does not.
 fn skip_xattr(name: &[u8]) -> bool {
-    name.starts_with(b"com.apple.")
+    name.starts_with(b"com.apple.") || name == b"security.selinux"
 }
 
 /// The xattrs of the entry itself (a symlink's own, not its target's). A
@@ -1241,6 +1244,8 @@ mod tests {
         ];
         assert_eq!(got, vec![want]);
         assert!(skip_xattr(b"com.apple.quarantine"));
+        assert!(skip_xattr(b"security.selinux"));
+        assert!(!skip_xattr(b"security.capability"));
     }
 
     #[test]

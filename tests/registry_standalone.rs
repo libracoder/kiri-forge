@@ -2439,6 +2439,50 @@ fn push_preserves_original_base_descriptors() {
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
+/// A base served as Docker schema 2 (old tags such as alpine:3.12) has
+/// `application/vnd.docker.image.rootfs.diff.tar.gzip` layers. Pushed as they
+/// are, they landed in an OCI manifest under their Docker type, which strict
+/// registries refuse. The bytes and digest must stay, the type become OCI's.
+#[test]
+fn a_docker_schema2_base_is_pushed_with_oci_layer_types() {
+    let dir = TempDir::new("docker-type-base-push");
+    let registry = MockRegistry::start(None);
+    let tar = make_tar(&[("etc/old-base", b"schema2\n")]);
+    let gz = gzip_bytes(&tar);
+    let (diff, dig) = (Digest::of(&tar), Digest::of(&gz));
+    registry.put_raw_blob("old/base", dig.as_str(), gz.clone());
+    let cfg = serde_json::to_vec(&json!({
+        "architecture": host_arch(), "os": "linux",
+        "config": { "Env": ["PATH=/usr/bin:/bin"] },
+        "rootfs": { "type": "layers", "diff_ids": [diff.as_str()] }
+    })).unwrap();
+    let cfg_dig = Digest::of(&cfg);
+    registry.put_raw_blob("old/base", cfg_dig.as_str(), cfg.clone());
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": { "mediaType": "application/vnd.docker.container.image.v1+json", "digest": cfg_dig.as_str(), "size": cfg.len() },
+        "layers": [{ "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": dig.as_str(), "size": gz.len() }]
+    })).unwrap();
+    registry.put_manifest("old/base", "v1", "application/vnd.docker.distribution.manifest.v2+json", manifest);
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("Dockerfile"), format!("FROM {}/old/base:v1\nENV TEST docker-types\n", registry.addr)).unwrap();
+    let target = format!("{}/out/old:v1", registry.addr);
+    let output = Command::new(bin()).env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .args(["build", "--standalone", "--push", "-t", &target, ctx.to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let st = registry.state.lock().unwrap();
+    let pushed: Value = serde_json::from_slice(&st.manifests[&("out/old".into(), "v1".into())].1).unwrap();
+    assert_eq!(pushed["mediaType"], "application/vnd.oci.image.manifest.v1+json");
+    let layer = &pushed["layers"][0];
+    assert_eq!(layer["mediaType"], "application/vnd.oci.image.layer.v1.tar+gzip", "{pushed}");
+    assert_eq!(layer["digest"], dig.as_str(), "the base blob must go out byte for byte");
+    assert_eq!(layer["size"], gz.len());
+    assert_eq!(st.blobs[&("out/old".into(), dig.to_string())], gz);
+}
+
 #[test]
 fn fresh_cached_push_never_fetches_or_unpacks_layers() {
     let dir = TempDir::new("metadata-only-push");

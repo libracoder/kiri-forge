@@ -42,6 +42,8 @@ jobs:
               shellcheck -S warning "$f"
             fi
           done
+      - name: Regression table names real tests
+        run: python3 scripts/check-regressions.py
       - name: Dependency licences match deny.toml
         run: |
           cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/meta.json"

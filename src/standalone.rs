@@ -5039,11 +5039,10 @@ mod tests {
         assert_eq!(got.as_deref(), Some(live_orb.as_path()));
 
         // Even with no currentContext set, live fallback scan skips dead stale_kiri and finds live_orb
-        // when no system /var/run/docker.sock is listening.
+        // when no engine outside the test's home is listening (a host running
+        // Kiri for Linux has /run/kiri/docker.sock first in the list).
         fs::write(cfg_dir.join("config.json"), r#"{}"#).unwrap();
-        if !socket_is_alive(Path::new("/var/run/docker.sock"))
-            && !socket_is_alive(Path::new("/run/docker.sock"))
-        {
+        if !engine_socket_candidates(None).iter().any(|p| socket_is_alive(p)) {
             let fallback = discover_engine_socket_in(None, None, None, Some(&cfg_dir), Some(&home));
             assert_eq!(fallback.as_deref(), Some(live_orb.as_path()));
         }
