@@ -99,66 +99,78 @@ impl<W: std::io::Write> RewriteTimes<W> {
         Ok(self.out)
     }
 
-    fn step(&mut self) -> std::io::Result<bool> {
-        if self.body > 0 {
-            let n = (self.body as usize).min(self.buf.len());
-            if n == 0 {
-                return Ok(false);
+    /// Handles the units that are whole in the buffer from `at`: writes
+    /// them out and returns where the next unit starts. None when the unit
+    /// at `at` is not all there yet.
+    fn consume(&mut self, mut at: usize) -> std::io::Result<Option<usize>> {
+        let start = at;
+        loop {
+            if self.body > 0 {
+                let n = (self.body as usize).min(self.buf.len() - at);
+                if n == 0 {
+                    break;
+                }
+                self.out.write_all(&self.buf[at..at + n])?;
+                at += n;
+                self.body -= n as u64;
+                continue;
             }
-            self.out.write_all(&self.buf[..n])?;
-            self.buf.drain(..n);
-            self.body -= n as u64;
-            return Ok(true);
-        }
-        if let Some((hdr, size)) = self.pax {
-            let padded = size.div_ceil(512) * 512;
-            if self.buf.len() < padded {
-                return Ok(false);
+            if let Some((hdr, size)) = self.pax {
+                let padded = size.div_ceil(512) * 512;
+                if self.buf.len() - at < padded {
+                    break;
+                }
+                let body = rewrite_pax(&self.buf[at..at + size], self.epoch);
+                at += padded;
+                let mut hdr = hdr;
+                set_octal(&mut hdr[124..136], body.len() as u64);
+                checksum(&mut hdr);
+                self.out.write_all(&hdr)?;
+                self.out.write_all(&body)?;
+                self.out
+                    .write_all(&vec![0u8; body.len().div_ceil(512) * 512 - body.len()])?;
+                self.pax = None;
+                continue;
             }
-            let body: Vec<u8> = self.buf.drain(..padded).take(size).collect();
-            let body = rewrite_pax(&body, self.epoch);
-            let mut hdr = hdr;
-            set_octal(&mut hdr[124..136], body.len() as u64);
-            checksum(&mut hdr);
+            if self.buf.len() - at < 512 {
+                break;
+            }
+            let mut hdr = [0u8; 512];
+            hdr.copy_from_slice(&self.buf[at..at + 512]);
+            at += 512;
+            if hdr.iter().all(|b| *b == 0) {
+                self.out.write_all(&hdr)?;
+                continue;
+            }
+            let size = read_number(&hdr[124..136]);
+            if matches!(hdr[156], b'x' | b'g') {
+                self.pax = Some((hdr, size as usize));
+                continue;
+            }
+            let mtime = read_number(&hdr[136..148]) as i64;
+            if mtime > self.epoch {
+                set_octal(&mut hdr[136..148], self.epoch.max(0) as u64);
+                checksum(&mut hdr);
+            }
             self.out.write_all(&hdr)?;
-            self.out.write_all(&body)?;
-            self.out.write_all(&vec![0u8; body.len().div_ceil(512) * 512 - body.len()])?;
-            self.pax = None;
-            return Ok(true);
+            // links, folders and devices have no body
+            if !matches!(hdr[156], b'1' | b'2' | b'3' | b'4' | b'5' | b'6') {
+                self.body = size.div_ceil(512) * 512;
+            }
         }
-        if self.buf.len() < 512 {
-            return Ok(false);
-        }
-        let mut hdr = [0u8; 512];
-        hdr.copy_from_slice(&self.buf[..512]);
-        self.buf.drain(..512);
-        if hdr.iter().all(|b| *b == 0) {
-            self.out.write_all(&hdr)?;
-            return Ok(true);
-        }
-        let size = read_number(&hdr[124..136]);
-        if matches!(hdr[156], b'x' | b'g') {
-            self.pax = Some((hdr, size as usize));
-            return Ok(true);
-        }
-        let mtime = read_number(&hdr[136..148]) as i64;
-        if mtime > self.epoch {
-            set_octal(&mut hdr[136..148], self.epoch.max(0) as u64);
-            checksum(&mut hdr);
-        }
-        self.out.write_all(&hdr)?;
-        // links, folders and devices have no body
-        if !matches!(hdr[156], b'1' | b'2' | b'3' | b'4' | b'5' | b'6') {
-            self.body = size.div_ceil(512) * 512;
-        }
-        Ok(true)
+        Ok(if at == start { None } else { Some(at) })
     }
 }
 
 impl<W: std::io::Write> std::io::Write for RewriteTimes<W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.buf.extend_from_slice(b);
-        while self.step()? {}
+        let mut at = 0;
+        while let Some(next) = self.consume(at)? {
+            at = next;
+        }
+        // Once a write: what is left from `at` waits for the next chunk.
+        self.buf.drain(..at);
         Ok(b.len())
     }
 
@@ -235,6 +247,38 @@ mod tests {
         let body = b"30 mtime=1700000000.123456789\n19 atime=900000000\n12 path=abc\n";
         let out = rewrite_pax(body, 1_000_000_000);
         assert_eq!(out, b"20 mtime=1000000000\n19 atime=900000000\n12 path=abc\n");
+    }
+
+    /// A/B: 100 MB of tar through `RewriteTimes` in 32 KiB chunks. Each
+    /// 512-byte header used to be drained from the front of the buffer.
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_rewrite_times_100_mb() {
+        use std::io::Write as _;
+        let mut h = [0u8; 512];
+        h[..1].copy_from_slice(b"f");
+        set_octal(&mut h[100..108], 0o644);
+        set_octal(&mut h[124..136], 0);
+        set_octal(&mut h[136..148], 2_000_000_000);
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        checksum(&mut h);
+        let mut tar = Vec::with_capacity(100 << 20);
+        while tar.len() < (100 << 20) {
+            tar.extend_from_slice(&h);
+        }
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let mut w = RewriteTimes::new(std::io::sink(), 1_000_000_000);
+            for chunk in tar.chunks(32 << 10) {
+                w.write_all(chunk).unwrap();
+            }
+            w.finish().unwrap();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        eprintln!("bench RewriteTimes 100 MB in 32 KiB chunks: {:?}", times[1]);
     }
 
     #[test]

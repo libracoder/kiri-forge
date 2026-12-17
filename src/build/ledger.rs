@@ -398,28 +398,42 @@ impl Ledger {
         }
         let stage_w = self.stage_width();
         let shown: Vec<&Row> = self.rows.iter().filter(|r| self.shown(r, now)).collect();
-        let mut body = Vec::new();
+        // Each shown row renders once: the fold below used to render them
+        // all again for every row it folded.
+        let rendered: Vec<Vec<String>> = shown
+            .iter()
+            .map(|r| {
+                let mut lines = Vec::new();
+                self.row_lines(r, now, width, stage_w, spin, &mut lines);
+                lines
+            })
+            .collect();
+        let foldable: Vec<usize> = shown
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r.state, State::Cached | State::Done))
+            .map(|(i, _)| i)
+            .collect();
+        let mut body_lines: usize = rendered.iter().map(Vec::len).sum();
         let mut folded = 0usize;
-        loop {
-            body.clear();
-            let mut skipped = 0usize;
-            for r in &shown {
-                if skipped < folded && matches!(r.state, State::Cached | State::Done) {
-                    skipped += 1;
-                    continue;
-                }
-                self.row_lines(r, now, width, stage_w, spin, &mut body);
-            }
-            let can_fold = shown.iter().filter(|r| matches!(r.state, State::Cached | State::Done)).count();
-            if out.len() + body.len() + usize::from(folded > 0) < height.max(8) || folded >= can_fold {
-                break;
-            }
+        while folded < foldable.len()
+            && out.len() + body_lines + usize::from(folded > 0) >= height.max(8)
+        {
+            body_lines -= rendered[foldable[folded]].len();
             folded += 1;
         }
         if folded > 0 {
             out.push(format!("  {} {}", self.green("✓"), self.dim(&format!("{folded} earlier steps done"))));
         }
-        out.append(&mut body);
+        let mut skipped = foldable[..folded].iter();
+        let mut next = skipped.next();
+        for (i, lines) in rendered.into_iter().enumerate() {
+            if next == Some(&i) {
+                next = skipped.next();
+                continue;
+            }
+            out.extend(lines);
+        }
         out
     }
 
@@ -786,6 +800,28 @@ mod tests {
         }
         assert!(!text(&plain.finished(Instant::now(), 80, true)).contains('\u{1b}'));
         assert!(text(&coloured.finished(Instant::now(), 80, true)).contains("\u{1b}[32m"));
+    }
+
+    /// A/B: a frame of 1000 rows in 24 lines. The fold loop used to render
+    /// every shown row again for each row folded (about 500k row renders).
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_lines_of_a_thousand_rows() {
+        let mut l = Ledger::new("app", "linux/arm64", false);
+        for v in 1..=1000 {
+            let name = format!("[{v}/1000] RUN echo {v}");
+            l.event(&Event::Start { vertex: v, name: &name });
+            l.event(&Event::Done { vertex: v, seconds: 0.1 });
+        }
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let lines = l.lines(Instant::now(), 120, 24);
+            times.push(t.elapsed());
+            std::hint::black_box(lines);
+        }
+        times.sort();
+        eprintln!("bench Ledger::lines (1000 rows, 24 lines): {:?}", times[1]);
     }
 
     #[test]

@@ -2516,6 +2516,7 @@ fn run_standalone_build(
             multi_platform,
             allow_foreign_no_run: true,
             export_cache: has_cache_to,
+            collect_traces: has_cache_to,
             mount_kinds: {
                 let mut kinds = engine.mount_kinds.clone();
                 if ssh_in_engine {
