@@ -9,9 +9,9 @@
 //! most of a first build. So the key's read keeps the bytes of each file of
 //! at most [`FILE_MAX`], by their sha256, within [`TOTAL_MAX`] for the whole
 //! process; the writer ([`crate::splice::Splicer`]) takes a body from here
-//! when its sha256 is the one the key was made of, checks it against that
-//! sha256 as it does any body not read from the file, and opens the file
-//! only when the bytes are not held.
+//! when its sha256 is the one the key was made of (the bytes are under that
+//! sha256, as bytes read ahead are), and opens the file only when the bytes
+//! are not held.
 //!
 //! A store of held bytes ([`Held`]) belongs to one build's context view and
 //! goes with it; the writer, which is given only paths and sha256s through
@@ -93,11 +93,50 @@ impl Drop for Held {
 
 /// The bytes whose sha256 is `sha`, if a live build holds them.
 pub fn find(sha: &[u8; 32]) -> Option<Arc<[u8]>> {
-    let live: Vec<Arc<Held>> = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    live.iter().find_map(|h| h.get(sha))
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.iter().find_map(|w| w.upgrade().and_then(|h| h.get(sha)))
 }
 
 /// The bytes held by every live build, for tests.
 pub fn held_bytes() -> usize {
     USED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+impl Held {
+    /// Fills this store with `n` bodies of `len` bytes for the indexes
+    /// `first..first + n`, each different, past the process-wide cap
+    /// [`offer`](Held::offer) keeps (a benchmark is not about it), and
+    /// gives their sha256s.
+    pub fn fill_for_bench(&self, first: usize, n: usize, len: usize) -> Vec<[u8; 32]> {
+        use sha2::{Digest as _, Sha256};
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        (first..first + n)
+            .map(|i| {
+                let mut body = vec![0x5a; len];
+                body[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let sha: [u8; 32] = Sha256::digest(&body).into();
+                map.insert(sha, body.into());
+                sha
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn find_gives_a_held_body_by_its_sha256_while_its_build_lives() {
+        let body = b"the bytes of a held body, kept from the read that made its key".to_vec();
+        let sha: [u8; 32] = Sha256::digest(&body).into();
+        let h = Held::new();
+        h.offer(sha, body.clone());
+        assert_eq!(find(&sha).as_deref(), Some(&body[..]));
+        assert!(find(&[0xab; 32]).is_none(), "no body under another sha256");
+        drop(h);
+        assert!(find(&sha).is_none(), "a store that is gone holds nothing");
+    }
 }

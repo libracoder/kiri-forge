@@ -116,6 +116,40 @@ fn a_walk_from_the_last_one_is_a_whole_walk() {
     }
 }
 
+/// A/B benchmark: one folder of many files, one name added, warm walk
+/// timed. Run with `--ignored --exact bench_one_added_file --nocapture`.
+#[test]
+#[ignore = "benchmark"]
+fn bench_one_added_file() {
+    use std::time::Instant;
+    const N: usize = 50_000;
+    let dir = TempDir::new("warm-bench");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    for i in 0..N {
+        fs::write(ctx.join(format!("f{i:05}.txt")), b"x").unwrap();
+    }
+    // Older than a tick, so nothing is read again just for being recent.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let opt = FilterOpt::default();
+    let (root, base, _) = walk(&ctx, &opt, None);
+    let mut times = Vec::new();
+    for r in 0..3 {
+        let name = format!("added-{r}.txt");
+        write(&ctx.join(&name), b"new\n");
+        let shot = base.clone();
+        let start = Instant::now();
+        let (w, c) = walk_warm(&root, &opt, Some(shot), None, now_ns()).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        assert!(c.from.is_some());
+        assert!(c.added.iter().any(|p| p == name.as_bytes()), "{c:?}");
+        times.push(ms);
+        std::hint::black_box(w);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("bench one added file in {N}: median {:.1} ms (runs {times:?})", times[1]);
+}
+
 #[test]
 fn under_patterns_edits_new_names_and_removals_are_what_a_whole_walk_gives() {
     let dir = TempDir::new("warm-walk-ignore");
@@ -159,4 +193,40 @@ fn under_patterns_edits_new_names_and_removals_are_what_a_whole_walk_gives() {
     assert_eq!(*w4.entries, *whole.entries);
     assert!(c.removed.contains(&b"node_modules".to_vec()), "{c:?}");
     assert!(!w4.entries.iter().any(|e| e.path.starts_with(b"node_modules")));
+}
+
+/// A/B benchmark of the sub-walk merge in `warm` (not a correctness test):
+/// a large record, then a new folder whose names sort before almost all of
+/// it, so every new path goes into the middle of the sorted vectors.
+/// Run with `--ignored --nocapture` and compare the medians of the two
+/// versions.
+#[test]
+#[ignore = "benchmark, not a check: run with --ignored --nocapture"]
+fn bench_warm_subwalk_merge() {
+    let dir = TempDir::new("warm-walk-bench");
+    let ctx = dir.path().join("ctx");
+    for d in 0..200 {
+        for f in 0..100 {
+            write(&ctx.join(format!("d{d:03}/f{f:03}.txt")), b"x\n");
+        }
+    }
+    // Older than a tick: the warm walk trusts them instead of reading every
+    // one again, so the runs measure the merge, not the re-reads.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let opt = FilterOpt::default();
+    let (_, mut w, _) = walk(&ctx, &opt, None);
+    let mut times = Vec::new();
+    for run in 0..3 {
+        for f in 0..4000 {
+            write(&ctx.join(format!("aaa/r{run}/f{f:04}.txt")), b"y\n");
+        }
+        let t = std::time::Instant::now();
+        let (_, now, c) = walk(&ctx, &opt, Some(w));
+        times.push(t.elapsed());
+        assert!(c.from.is_some());
+        assert!(c.added.len() >= 4000, "{}", c.added.len());
+        w = now;
+    }
+    times.sort();
+    eprintln!("bench_warm_subwalk_merge: median {:?}, all {times:?}", times[1]);
 }

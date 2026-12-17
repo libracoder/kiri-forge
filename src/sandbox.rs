@@ -4013,6 +4013,18 @@ mod linux {
         let mut archive = tar::Archive::new(file);
         let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
         let mut has_wh_markers = false;
+        // Tar entries are parents-before-children, so consecutive entries
+        // almost always share a parent: memoize the last confined parent
+        // instead of re-walking it from the root component by component.
+        let mut last_parent: (PathBuf, PathBuf) = (PathBuf::new(), dest.to_path_buf());
+        let mut confined_parent = |rel: &Path| -> io::Result<PathBuf> {
+            if last_parent.0.as_path() == rel {
+                return Ok(last_parent.1.clone());
+            }
+            let p = ensure_confined_dir(dest, rel)?;
+            last_parent = (rel.to_path_buf(), p.clone());
+            Ok(p)
+        };
 
         for entry_res in archive.entries()? {
             let mut entry = entry_res?;
@@ -4044,8 +4056,7 @@ mod linux {
                         "invalid whiteout entry",
                     ));
                 }
-                let parent =
-                    ensure_confined_dir(dest, clean_rel.parent().unwrap_or(Path::new("")))?;
+                let parent = confined_parent(clean_rel.parent().unwrap_or(Path::new("")))?;
                 if wh_rest == b".wh..opq" {
                     let set_trusted = !in_userns
                         && set_xattr_nofollow(&parent, c"trusted.overlay.opaque", b"y").is_ok();
@@ -4077,8 +4088,7 @@ mod linux {
             let gid = entry.header().gid().unwrap_or(0) as u32;
             let mtime = entry.header().mtime().unwrap_or(0) as i64;
 
-            let parent_dir =
-                ensure_confined_dir(dest, clean_rel.parent().unwrap_or(Path::new("")))?;
+            let parent_dir = confined_parent(clean_rel.parent().unwrap_or(Path::new("")))?;
             let leaf_name = clean_rel.file_name().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing tar entry leaf")
             })?;
@@ -4126,8 +4136,7 @@ mod linux {
                         "hardlink points at root",
                     ));
                 };
-                let src_parent =
-                    ensure_confined_dir(dest, link_rel.parent().unwrap_or(Path::new("")))?;
+                let src_parent = confined_parent(link_rel.parent().unwrap_or(Path::new("")))?;
                 let src_path = src_parent.join(link_rel.file_name().unwrap_or_default());
                 if !same_inode(&src_path, &target) {
                     force_remove_all(&target);
@@ -4725,7 +4734,7 @@ mod linux {
             removed.push(path.clone());
         }
 
-        let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
+        let mut items: Vec<OverlayItem> = Vec::new();
         let mut tar_inodes: HashMap<(u64, u64), String> = HashMap::new();
         walk_overlay_upper_inner(
             upper,
@@ -4737,7 +4746,7 @@ mod linux {
         )?;
         for r in &removed {
             check_layer_rel_path(r)?;
-            items.insert(sort_key(r), OverlayItem::Whiteout(r.clone()));
+            items.push(OverlayItem::Whiteout(r.clone()));
             // Also mark in `upper` so `adopt_upper_dir` preserves the whiteout!
             let target = upper.join(r);
             if let Ok(c) = cstr_path(&target) {
@@ -4753,6 +4762,12 @@ mod linux {
                 }
             }
         }
+
+        // The walk is already in tar order; only the whiteouts appended above
+        // need placing. A stable sort is enough: a whiteout names a path that
+        // was removed, so it is absent from `upper` and no two entries share a
+        // path.
+        items.sort_by(|a, b| cmp_paths(a.path(), b.path()));
 
         write_items_to_hashed_tar(&items, tar_out)
     }
@@ -4871,6 +4886,18 @@ mod linux {
     }
 
     impl OverlayItem {
+        fn path(&self) -> &str {
+            match self {
+                OverlayItem::Dir { path, .. }
+                | OverlayItem::File { path, .. }
+                | OverlayItem::Hardlink { path, .. }
+                | OverlayItem::Symlink { path, .. }
+                | OverlayItem::Fifo { path, .. }
+                | OverlayItem::Device { path, .. }
+                | OverlayItem::Whiteout(path) => path,
+            }
+        }
+
         fn write_to(&self, out: &mut dyn Write, head: &mut Vec<u8>) -> Result<(), Error> {
             fn pax_xattrs(xs: &[(String, Vec<u8>)]) -> Vec<(String, &[u8])> {
                 xs.iter()
@@ -5108,14 +5135,29 @@ mod linux {
         Ok(())
     }
 
-    fn sort_key(p: &str) -> Vec<Vec<u8>> {
-        p.split('/').map(|s| s.as_bytes().to_vec()).collect()
+    /// Orders layer paths like the old `BTreeMap<Vec<Vec<u8>>>` key did
+    /// (component-wise byte order) without allocating per component.
+    fn cmp_paths(a: &str, b: &str) -> std::cmp::Ordering {
+        let (mut ai, mut bi) = (a.split('/'), b.split('/'));
+        loop {
+            match (ai.next(), bi.next()) {
+                (Some(x), Some(y)) => match x.as_bytes().cmp(y.as_bytes()) {
+                    std::cmp::Ordering::Equal => {}
+                    o => return o,
+                },
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+            }
+        }
     }
 
     /// Streams `upper_dir` (`Removals::Overlay`) directly as an uncompressed OCI
     /// layer tar into `out`.
     pub fn write_overlay_upper_tar(upper_dir: &Path, out: &mut dyn Write) -> Result<(), Error> {
-        let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
+        // read_dir is sorted and the walk is depth-first, so push order is
+        // already the tar order: no per-entry sort key, no BTreeMap.
+        let mut items: Vec<OverlayItem> = Vec::new();
         let mut inodes: HashMap<(u64, u64), String> = HashMap::new();
         walk_overlay_upper_inner(
             upper_dir,
@@ -5126,7 +5168,7 @@ mod linux {
             &mut items,
         )?;
         let mut head = Vec::with_capacity(3 * layertar::BLOCK);
-        for item in items.values() {
+        for item in &items {
             item.write_to(out, &mut head)?;
         }
         out.write_all(&layertar::END)?;
@@ -5138,16 +5180,13 @@ mod linux {
         tar_out: &Path,
         xattr_ns: OverlayXattrNs,
     ) -> Result<Digest, Error> {
-        let mut items: BTreeMap<Vec<Vec<u8>>, OverlayItem> = BTreeMap::new();
+        let mut items: Vec<OverlayItem> = Vec::new();
         let mut inodes: HashMap<(u64, u64), String> = HashMap::new();
         walk_overlay_upper_inner(upper_dir, "", true, xattr_ns, &mut inodes, &mut items)?;
         write_items_to_hashed_tar(&items, tar_out)
     }
 
-    fn write_items_to_hashed_tar(
-        items: &BTreeMap<Vec<Vec<u8>>, OverlayItem>,
-        tar_out: &Path,
-    ) -> Result<Digest, Error> {
+    fn write_items_to_hashed_tar(items: &[OverlayItem], tar_out: &Path) -> Result<Digest, Error> {
         struct HashWrite<W> {
             w: W,
             h: Sha256,
@@ -5169,7 +5208,7 @@ mod linux {
             h: Sha256::new(),
         };
         let mut head = Vec::with_capacity(3 * layertar::BLOCK);
-        for item in items.values() {
+        for item in items {
             item.write_to(&mut hw, &mut head)?;
         }
         hw.write_all(&layertar::END)?;
@@ -5184,7 +5223,7 @@ mod linux {
         overlay_whiteouts: bool,
         xattr_ns: OverlayXattrNs,
         seen_inodes: &mut HashMap<(u64, u64), String>,
-        items: &mut BTreeMap<Vec<Vec<u8>>, OverlayItem>,
+        items: &mut Vec<OverlayItem>,
     ) -> Result<(), Error> {
         let cur = if rel.is_empty() {
             root.to_path_buf()
@@ -5218,7 +5257,7 @@ mod linux {
                     || has_whiteout_xattr(&full, xattr_ns))
             {
                 check_layer_rel_path(&path)?;
-                items.insert(sort_key(&path), OverlayItem::Whiteout(path));
+                items.push(OverlayItem::Whiteout(path));
                 continue;
             }
 
@@ -5235,18 +5274,15 @@ mod linux {
             let (uid, gid, mtime) = (u64::from(m.uid()), u64::from(m.gid()), m.mtime());
 
             if ft.is_dir() {
-                items.insert(
-                    sort_key(&path),
-                    OverlayItem::Dir {
-                        path: path.clone(),
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        opaque: overlay_whiteouts && opaque,
-                        xattrs,
-                    },
-                );
+                items.push(OverlayItem::Dir {
+                    path: path.clone(),
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    opaque: overlay_whiteouts && opaque,
+                    xattrs,
+                });
                 walk_overlay_upper_inner(
                     root,
                     &path,
@@ -5257,77 +5293,62 @@ mod linux {
                 )?;
             } else if ft.is_symlink() {
                 let target = fs::read_link(&full)?.into_os_string().into_vec();
-                items.insert(
-                    sort_key(&path),
-                    OverlayItem::Symlink {
-                        path,
-                        target,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        xattrs,
-                    },
-                );
+                items.push(OverlayItem::Symlink {
+                    path,
+                    target,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    xattrs,
+                });
             } else if ft.is_file() {
                 if m.nlink() > 1 {
                     let key = (m.dev(), m.ino());
                     if let Some(first_target) = seen_inodes.get(&key).cloned() {
-                        items.insert(
-                            sort_key(&path),
-                            OverlayItem::Hardlink {
-                                path,
-                                target: first_target,
-                                mode,
-                                uid,
-                                gid,
-                                mtime,
-                                xattrs,
-                            },
-                        );
+                        items.push(OverlayItem::Hardlink {
+                            path,
+                            target: first_target,
+                            mode,
+                            uid,
+                            gid,
+                            mtime,
+                            xattrs,
+                        });
                         continue;
                     }
                     seen_inodes.insert(key, path.clone());
                 }
-                items.insert(
-                    sort_key(&path),
-                    OverlayItem::File {
-                        path,
-                        host: full,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        xattrs,
-                    },
-                );
+                items.push(OverlayItem::File {
+                    path,
+                    host: full,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    xattrs,
+                });
             } else if ft.is_fifo() {
-                items.insert(
-                    sort_key(&path),
-                    OverlayItem::Fifo {
-                        path,
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        xattrs,
-                    },
-                );
+                items.push(OverlayItem::Fifo {
+                    path,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    xattrs,
+                });
             } else if ft.is_char_device() || ft.is_block_device() {
-                items.insert(
-                    sort_key(&path),
-                    OverlayItem::Device {
-                        path,
-                        block: ft.is_block_device(),
-                        major: libc::major(m.rdev()),
-                        minor: libc::minor(m.rdev()),
-                        mode,
-                        uid,
-                        gid,
-                        mtime,
-                        xattrs,
-                    },
-                );
+                items.push(OverlayItem::Device {
+                    path,
+                    block: ft.is_block_device(),
+                    major: libc::major(m.rdev()),
+                    minor: libc::minor(m.rdev()),
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    xattrs,
+                });
             }
         }
         Ok(())
@@ -6838,5 +6859,235 @@ mod tests {
         assert!(!super::linux::OverlayXattrNs::Trusted.is_opaque("user.overlay.opaque"));
         assert!(super::linux::OverlayXattrNs::User.is_opaque("user.overlay.opaque"));
         assert!(!super::linux::OverlayXattrNs::User.is_opaque("trusted.overlay.opaque"));
+    }
+
+    // ---- Microbenchmarks (ignored by default, run with `--ignored`) ----
+
+    #[cfg(target_os = "linux")]
+    use crate::testalloc::ALLOCS;
+
+    #[cfg(target_os = "linux")]
+    fn median3_usize(mut v: [usize; 3]) -> usize {
+        v.sort_unstable();
+        v[1]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn median3(mut v: [f64; 3]) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[1]
+    }
+
+    /// Process CPU time in ms: robust to other agents' builds stealing wall time.
+    #[cfg(target_os = "linux")]
+    fn cpu_ms() -> f64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid timespec pointer; CLOCK_PROCESS_CPUTIME_ID exists on Linux.
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_tar_dir(b: &mut tar::Builder<&mut File>, name: &str) {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_mode(0o755);
+        h.set_size(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, format!("{name}/"), std::io::empty())
+            .unwrap();
+    }
+
+    /// Pins atime/mtime so tar digests are comparable between runs.
+    #[cfg(target_os = "linux")]
+    fn set_fixed_times(p: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let ts = [
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 0,
+            },
+        ];
+        // SAFETY: valid CString path and a two-element timespec array.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat {}", p.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_tar_file(b: &mut tar::Builder<&mut File>, name: &str, body: &[u8]) {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_mode(0o644);
+        h.set_size(body.len() as u64);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, body).unwrap();
+    }
+
+    /// Microbenchmark A/B for the overlay-upper walk: 100k files in 1k
+    /// directories, timing the streaming and the hashed tar writers. The
+    /// digest of the hashed tar must be identical before/after a change.
+    #[cfg(target_os = "linux")]
+    #[ignore = "microbenchmark, run explicitly with --ignored"]
+    #[test]
+    fn bench_overlay_upper_tar_100k_files_1k_dirs() {
+        use std::time::Instant;
+
+        let dir = ScratchDir::new("bench-upper");
+        let upper = dir.0.join("upper");
+        for d in 0..1000 {
+            let sub = upper.join(format!("dir{d:04}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..100 {
+                let p = sub.join(format!("file{f:04}"));
+                fs::write(&p, b"").unwrap();
+                set_fixed_times(&p);
+            }
+            // After the files exist: creating them bumps the directory mtime.
+            set_fixed_times(&sub);
+        }
+        // Keep the tar writes off disk so writeback does not pollute timings.
+        let tar_out = std::path::PathBuf::from(format!(
+            "/dev/shm/kf-bench-upper-{}.tar",
+            std::process::id()
+        ));
+
+        // Warm-up (untimed): page cache + directory dentries.
+        super::linux::write_overlay_upper_tar(&upper, &mut std::io::sink()).unwrap();
+        super::linux::build_tar_from_overlay_upper(
+            &upper,
+            &tar_out,
+            super::linux::OverlayXattrNs::Any,
+        )
+        .unwrap();
+
+        let mut stream_ms = [0f64; 3];
+        let mut stream_cpu = [0f64; 3];
+        let mut stream_allocs = [0usize; 3];
+        let mut hashed_ms = [0f64; 3];
+        let mut hashed_cpu = [0f64; 3];
+        let mut hashed_allocs = [0usize; 3];
+        let mut digest = String::new();
+        for i in 0..3 {
+            use std::sync::atomic::Ordering;
+
+            ALLOCS.store(0, Ordering::Relaxed);
+            let t = Instant::now();
+            let c = cpu_ms();
+            super::linux::write_overlay_upper_tar(&upper, &mut std::io::sink()).unwrap();
+            stream_cpu[i] = cpu_ms() - c;
+            stream_ms[i] = t.elapsed().as_secs_f64() * 1e3;
+            stream_allocs[i] = ALLOCS.load(Ordering::Relaxed);
+
+            ALLOCS.store(0, Ordering::Relaxed);
+            let t = Instant::now();
+            let c = cpu_ms();
+            let d = super::linux::build_tar_from_overlay_upper(
+                &upper,
+                &tar_out,
+                super::linux::OverlayXattrNs::Any,
+            )
+            .unwrap();
+            hashed_cpu[i] = cpu_ms() - c;
+            hashed_ms[i] = t.elapsed().as_secs_f64() * 1e3;
+            hashed_allocs[i] = ALLOCS.load(Ordering::Relaxed);
+            digest = d.hex().to_owned();
+        }
+        println!(
+            "BENCH overlay 100k files/1k dirs: write_overlay_upper_tar wall {:.1} ms {:?} cpu {:.1} ms {:?} allocs {} {:?}; \
+             build_tar_from_overlay_upper wall {:.1} ms {:?} cpu {:.1} ms {:?} allocs {} {:?}; digest {digest}",
+            median3(stream_ms),
+            stream_ms,
+            median3(stream_cpu),
+            stream_cpu,
+            median3_usize(stream_allocs),
+            stream_allocs,
+            median3(hashed_ms),
+            hashed_ms,
+            median3(hashed_cpu),
+            hashed_cpu,
+            median3_usize(hashed_allocs),
+            hashed_allocs
+        );
+        let _ = fs::remove_file(&tar_out);
+    }
+
+    /// Microbenchmark A/B for layer unpacking: a tar with 50k nested entries
+    /// (1k directories, 49k files), timing `unpack_tar_into_dir`.
+    #[cfg(target_os = "linux")]
+    #[ignore = "microbenchmark, run explicitly with --ignored"]
+    #[test]
+    fn bench_unpack_tar_50k_nested_entries() {
+        use std::time::Instant;
+
+        let dir = ScratchDir::new("bench-unpack");
+        let tar_path = dir.0.join("layer.tar");
+        let body = [0u8; 64];
+        {
+            let mut f = File::create(&tar_path).unwrap();
+            let mut b = tar::Builder::new(&mut f);
+            append_tar_dir(&mut b, "root");
+            for top in 0..100 {
+                let top_rel = format!("root/top{top:03}");
+                append_tar_dir(&mut b, &top_rel);
+                for sub in 0..10 {
+                    let sub_rel = format!("{top_rel}/sub{sub:02}");
+                    append_tar_dir(&mut b, &sub_rel);
+                    for file in 0..49 {
+                        append_tar_file(&mut b, &format!("{sub_rel}/file{file:03}"), &body);
+                    }
+                }
+            }
+            b.finish().unwrap();
+        }
+
+        let mut ms = [0f64; 3];
+        let mut cpu = [0f64; 3];
+        let mut allocs = [0usize; 3];
+        // Warm-up (untimed): page cache for the tar.
+        {
+            let dest = dir.0.join("dest-warm");
+            fs::create_dir_all(&dest).unwrap();
+            super::linux::unpack_tar_into_dir(&tar_path, &dest, true).unwrap();
+        }
+        for (i, slot) in ms.iter_mut().enumerate() {
+            use std::sync::atomic::Ordering;
+
+            let dest = dir.0.join(format!("dest{i}"));
+            fs::create_dir_all(&dest).unwrap();
+            ALLOCS.store(0, Ordering::Relaxed);
+            let t = Instant::now();
+            let c = cpu_ms();
+            super::linux::unpack_tar_into_dir(&tar_path, &dest, true).unwrap();
+            cpu[i] = cpu_ms() - c;
+            *slot = t.elapsed().as_secs_f64() * 1e3;
+            allocs[i] = ALLOCS.load(Ordering::Relaxed);
+            assert_eq!(fs::read_dir(dest.join("root")).unwrap().count(), 100);
+            assert_eq!(
+                fs::read(dest.join("root/top000/sub00/file000"))
+                    .unwrap()
+                    .len(),
+                64
+            );
+        }
+        println!(
+            "BENCH unpack 50k nested entries: unpack_tar_into_dir wall {:.1} ms {:?} cpu {:.1} ms {:?} allocs {} {:?}",
+            median3(ms),
+            ms,
+            median3(cpu),
+            cpu,
+            median3_usize(allocs),
+            allocs
+        );
     }
 }

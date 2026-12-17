@@ -263,14 +263,40 @@ fn verify(root: &super::Root, opt: &FilterOpt, p: &mut Walked, plain: bool, take
             let Ok(names) = root.read_dir_live(&path) else { return Ok(None) };
             if &names != old_names {
                 let join = |n: &[u8]| if path.is_empty() { n.to_vec() } else { [&path[..], b"/", n].concat() };
-                for (n, d) in old_names {
-                    match names.iter().find(|(m, _)| m == n) {
-                        Some((_, e)) if e != d => return Ok(None),
-                        Some(_) => {}
-                        None => gone.push(join(n)),
+                // Both lists are sorted by name: one merge finds what left
+                // and what came, instead of a scan of one per name of the other.
+                let mut new: Vec<(Vec<u8>, bool)> = Vec::new();
+                let (mut i, mut j) = (0, 0);
+                while i < old_names.len() || j < names.len() {
+                    match (old_names.get(i), names.get(j)) {
+                        (Some((n, d)), Some((m, e))) => match n.cmp(m) {
+                            std::cmp::Ordering::Less => {
+                                gone.push(join(n));
+                                i += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                new.push((m.clone(), *e));
+                                j += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                if e != d {
+                                    return Ok(None);
+                                }
+                                i += 1;
+                                j += 1;
+                            }
+                        },
+                        (Some((n, _)), None) => {
+                            gone.push(join(n));
+                            i += 1;
+                        }
+                        (None, Some((m, e))) => {
+                            new.push((m.clone(), *e));
+                            j += 1;
+                        }
+                        (None, None) => break,
                     }
                 }
-                let new: Vec<(Vec<u8>, bool)> = names.iter().filter(|(n, _)| !old_names.iter().any(|(m, _)| m == n)).cloned().collect();
                 if !new.is_empty() {
                     fresh.push((path.clone(), new));
                 }
@@ -341,26 +367,43 @@ fn verify(root: &super::Root, opt: &FilterOpt, p: &mut Walked, plain: bool, take
             return Ok(None);
         }
         // What the sub-walk looked at, the folders above the new names
-        // again among it, in walk order.
+        // again among it, in walk order. Each vector is merged as a whole:
+        // both sides are already in walk order, so a stable sort joins them
+        // and the duplicates go (a sub-walk's record of a path wins over
+        // the old one, field by field, as settling a record does).
         let sub = root.shot().unwrap_or_default();
-        for v in sub.visits.iter().cloned() {
-            match shot.visits.binary_search_by(|x| walk_cmp(&x.path, &v.path)) {
-                Ok(i) => shot.visits[i] = v,
-                Err(i) => shot.visits.insert(i, v),
+        let mut visits = std::mem::take(&mut shot.visits);
+        visits.extend(sub.visits.iter().cloned());
+        visits.sort_by(|a, b| walk_cmp(&a.path, &b.path));
+        visits.dedup_by(|later, earlier| {
+            if earlier.path != later.path {
+                return false;
             }
-        }
-        for d in sub.dirs.iter().cloned() {
-            match shot.dirs.binary_search_by(|x| walk_cmp(&x.0, &d.0)) {
-                Ok(i) => shot.dirs[i] = d,
-                Err(i) => shot.dirs.insert(i, d),
+            earlier.st = later.st.or(earlier.st.take());
+            earlier.link = later.link.take().or(earlier.link.take());
+            earlier.xattrs = later.xattrs.take().or(earlier.xattrs.take());
+            true
+        });
+        shot.visits = visits;
+        let mut dirs = std::mem::take(&mut shot.dirs);
+        dirs.extend(sub.dirs.iter().cloned());
+        dirs.sort_by(|a, b| walk_cmp(&a.0, &b.0));
+        dirs.dedup_by(|later, earlier| {
+            if earlier.0 != later.0 {
+                return false;
             }
-        }
-        for e in got {
-            if let Err(i) = entries.binary_search_by(|x| walk_cmp(&x.path, &e.path)) {
+            earlier.1 = std::mem::take(&mut later.1);
+            true
+        });
+        shot.dirs = dirs;
+        for e in &got {
+            if entries.binary_search_by(|x| walk_cmp(&x.path, &e.path)).is_err() {
                 ch.added.push(e.path.clone());
-                entries.insert(i, e);
             }
         }
+        entries.extend(got);
+        entries.sort_by(|a, b| walk_cmp(&a.path, &b.path));
+        entries.dedup_by(|later, earlier| earlier.path == later.path);
     }
     ch.added.sort_by(|a, b| walk_cmp(a, b));
     p.id = new_id();

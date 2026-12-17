@@ -41,6 +41,8 @@ pub mod rpc;
 #[cfg(feature = "bundled")]
 pub mod sandbox;
 pub mod splice;
+#[cfg(test)]
+mod testalloc;
 #[cfg(feature = "bundled")]
 pub mod standalone;
 #[cfg(feature = "bundled")]
