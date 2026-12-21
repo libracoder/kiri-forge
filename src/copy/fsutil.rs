@@ -1177,13 +1177,9 @@ mod sent_tests {
         for i in 0..N {
             let p = src.join(format!("m/f{i:03}"));
             std::fs::write(&p, format!("{i}\n")).unwrap();
-            let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
             for k in 0..K {
-                let n = std::ffi::CString::new(format!("user.bench{k}")).unwrap();
-                let v = [b'v'; 4];
-                // SAFETY: both strings are NUL-terminated and v is a valid buffer.
-                let r = unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
-                assert_eq!(r, 0, "setxattr: {}", std::io::Error::last_os_error());
+                // The portable wrapper: on macOS setxattr takes a flags argument.
+                crate::copy::sys::lsetxattr(p.to_str().unwrap(), &format!("user.bench{k}"), &[b'v'; 4]).unwrap();
             }
         }
         let root = crate::context::Root::open(&src, None, &[]).unwrap();
