@@ -6863,23 +6863,23 @@ mod tests {
 
     // ---- Microbenchmarks (ignored by default, run with `--ignored`) ----
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     use crate::testalloc::ALLOCS;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn median3_usize(mut v: [usize; 3]) -> usize {
         v.sort_unstable();
         v[1]
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn median3(mut v: [f64; 3]) -> f64 {
         v.sort_by(f64::total_cmp);
         v[1]
     }
 
     /// Process CPU time in ms: robust to other agents' builds stealing wall time.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn cpu_ms() -> f64 {
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -6890,7 +6890,7 @@ mod tests {
         ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn append_tar_dir(b: &mut tar::Builder<&mut File>, name: &str) {
         let mut h = tar::Header::new_ustar();
         h.set_entry_type(tar::EntryType::Directory);
@@ -6903,7 +6903,7 @@ mod tests {
     }
 
     /// Pins atime/mtime so tar digests are comparable between runs.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn set_fixed_times(p: &std::path::Path) {
         use std::os::unix::ffi::OsStrExt as _;
 
@@ -6923,7 +6923,7 @@ mod tests {
         assert_eq!(rc, 0, "utimensat {}", p.display());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     fn append_tar_file(b: &mut tar::Builder<&mut File>, name: &str, body: &[u8]) {
         let mut h = tar::Header::new_ustar();
         h.set_entry_type(tar::EntryType::Regular);
@@ -6937,7 +6937,7 @@ mod tests {
     /// Microbenchmark A/B for the overlay-upper walk: 100k files in 1k
     /// directories, timing the streaming and the hashed tar writers. The
     /// digest of the hashed tar must be identical before/after a change.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     #[ignore = "microbenchmark, run explicitly with --ignored"]
     #[test]
     fn bench_overlay_upper_tar_100k_files_1k_dirs() {
@@ -7024,7 +7024,7 @@ mod tests {
 
     /// Microbenchmark A/B for layer unpacking: a tar with 50k nested entries
     /// (1k directories, 49k files), timing `unpack_tar_into_dir`.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-alloc"))]
     #[ignore = "microbenchmark, run explicitly with --ignored"]
     #[test]
     fn bench_unpack_tar_50k_nested_entries() {

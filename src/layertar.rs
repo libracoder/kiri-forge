@@ -481,6 +481,7 @@ pub fn non_cap_xattr_lines(copy: &CopyLayer) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::ports::{CopyEntry, Digest};
+    #[cfg(feature = "bench-alloc")]
     use crate::testalloc::ALLOCS;
     use std::io::Read as _;
 
@@ -825,6 +826,7 @@ mod tests {
     /// `SAMPLES` samples, the output buffer reused as the layer writer
     /// reuses it; the median sample is printed (one run of this machine
     /// varies by ten percent or more).
+    #[cfg(feature = "bench-alloc")]
     fn measure(what: &str, e: &Entry<'_>) {
         const N: usize = 1_000_000;
         const SAMPLES: usize = 5;
@@ -855,6 +857,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-alloc")]
     #[test]
     #[ignore = "benchmark: cargo test --profile fast -p kiri-forge --lib bench_header -- --ignored --nocapture"]
     fn bench_header() {

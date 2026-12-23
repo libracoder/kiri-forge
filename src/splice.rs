@@ -665,7 +665,8 @@ impl<'a> Splicer<'a> {
 
     /// Writes the body from the bytes the key's read kept, if it kept
     /// these: they are under the sha256 the key was made of, so only
-    /// their length is checked, as for a body read ahead.
+    /// their length is checked, as for a body read ahead (a debug build
+    /// rehashes them).
     fn copy_held(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
         let Some(body) = crate::held::find(sha) else {
             return Ok(false);
@@ -673,6 +674,14 @@ impl<'a> Splicer<'a> {
         if body.len() as u64 != size {
             return Ok(false);
         }
+        // The read hashed these bytes under this key, so rehashing in
+        // release would cost what holding them saved; debug builds and
+        // tests pay it to catch a body filed under the wrong key.
+        debug_assert_eq!(
+            Sha256::digest(&body).as_slice(),
+            sha,
+            "the held body is not the one under its key"
+        );
         self.out.write_all(&body)?;
         self.note(*sha, size);
         self.pos += size;

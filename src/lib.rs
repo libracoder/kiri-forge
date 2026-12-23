@@ -41,7 +41,7 @@ pub mod rpc;
 #[cfg(feature = "bundled")]
 pub mod sandbox;
 pub mod splice;
-#[cfg(test)]
+#[cfg(all(test, feature = "bench-alloc"))]
 mod testalloc;
 #[cfg(feature = "bundled")]
 pub mod standalone;
