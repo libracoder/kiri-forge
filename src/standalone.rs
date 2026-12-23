@@ -117,6 +117,14 @@ fn verify_layers_env() -> bool {
     )
 }
 
+/// Version stamp of a store index file: a rewrite of the same size with a
+/// restored mtime still gets a new inode, so it cannot pass for the file this
+/// store already merged. A stale read stays harmless: writers re-check that
+/// each layer file exists under `store.lock` before keeping its entry.
+fn file_stamp(meta: &fs::Metadata) -> (i64, i64, u64, u64) {
+    (meta.mtime(), meta.mtime_nsec(), meta.len(), meta.ino())
+}
+
 /// Reads `layers.index`. Under `cfg(test)` it counts reads so the index-merge
 /// benchmark can show how often a lookup re-reads the whole file.
 fn read_layers_index(path: &Path) -> io::Result<String> {
@@ -153,11 +161,12 @@ pub struct LocalStore {
     root: PathBuf,
     index: Arc<Mutex<BTreeSet<Digest>>>,
     stats: Arc<Mutex<HashMap<Digest, LayerStat>>>,
-    /// File version (mtime seconds, mtime nanos, length) of `layers.index` the
-    /// in-memory `index` already contains; `None` until the first merge.
-    index_merged: Mutex<Option<(i64, i64, u64)>>,
+    /// File version (mtime seconds, mtime nanos, length, inode) of
+    /// `layers.index` the in-memory `index` already contains; `None` until the
+    /// first merge.
+    index_merged: Mutex<Option<(i64, i64, u64, u64)>>,
     /// Same stamp cache for `layers.stats`.
-    stats_merged: Mutex<Option<(i64, i64, u64)>>,
+    stats_merged: Mutex<Option<(i64, i64, u64, u64)>>,
     removed: Arc<Mutex<BTreeSet<Digest>>>,
     dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
@@ -358,7 +367,7 @@ impl LocalStore {
         let index_path = root.join("layers.index");
         let index_stamp = fs::metadata(&index_path)
             .ok()
-            .map(|m| (m.mtime(), m.mtime_nsec(), m.len()));
+            .map(|m| file_stamp(&m));
         let mut index = BTreeSet::new();
         let mut index_merged = None;
         match read_layers_index(&index_path) {
@@ -376,7 +385,7 @@ impl LocalStore {
         let stats_path = root.join("layers.stats");
         let stats_stamp = fs::metadata(&stats_path)
             .ok()
-            .map(|m| (m.mtime(), m.mtime_nsec(), m.len()));
+            .map(|m| file_stamp(&m));
         let mut stats = HashMap::new();
         let mut stats_merged = None;
         if let Ok(text) = fs::read_to_string(&stats_path) {
@@ -435,7 +444,7 @@ impl LocalStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let stamp = (meta.mtime(), meta.mtime_nsec(), meta.len());
+        let stamp = file_stamp(&meta);
         let mut merged = self.index_merged.lock().unwrap_or_else(|e| e.into_inner());
         if *merged == Some(stamp) {
             return Ok(());
@@ -468,7 +477,7 @@ impl LocalStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let stamp = (meta.mtime(), meta.mtime_nsec(), meta.len());
+        let stamp = file_stamp(&meta);
         let mut merged = self.stats_merged.lock().unwrap_or_else(|e| e.into_inner());
         if *merged == Some(stamp) {
             return Ok(());
@@ -496,14 +505,14 @@ impl LocalStore {
     fn note_index_written(&self) {
         let stamp = fs::metadata(self.root.join("layers.index"))
             .ok()
-            .map(|m| (m.mtime(), m.mtime_nsec(), m.len()));
+            .map(|m| file_stamp(&m));
         *self.index_merged.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }
 
     fn note_stats_written(&self) {
         let stamp = fs::metadata(self.root.join("layers.stats"))
             .ok()
-            .map(|m| (m.mtime(), m.mtime_nsec(), m.len()));
+            .map(|m| file_stamp(&m));
         *self.stats_merged.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }
 
@@ -5130,6 +5139,68 @@ mod tests {
                 .unwrap();
             assert!(s3.is_ephemeral_layer(&eph_new.id));
         }
+    }
+
+    /// Another process rewriting `layers.index` to the same length with the
+    /// old mtime restored must still be noticed: the inode is part of the
+    /// stamp, so this store does not overwrite the rewrite with its stale view.
+    #[test]
+    fn a_same_size_same_mtime_index_rewrite_is_merged_by_inode() {
+        let dir = TempDir::new("index-ino");
+        let store_path = dir.0.join("store");
+        let s1 = LocalStore::open(&store_path).unwrap();
+        let tar_a = minimal_tar("a.txt", b"a");
+        let a = Digest::of(&tar_a);
+        s1.import_layer(&a, &mut |out| {
+            out.write_all(&tar_a)?;
+            Ok(())
+        })
+        .unwrap();
+        s1.flush().unwrap();
+
+        let index_path = store_path.join("layers.index");
+        let before_meta = fs::metadata(&index_path).unwrap();
+        let before = file_stamp(&before_meta);
+        let before_mtime = before_meta.modified().unwrap();
+        let s2 = LocalStore::open(&store_path).unwrap();
+
+        // s1 gets a second layer but does not flush; the index on disk is
+        // replaced atomically (a new inode) by one naming that layer instead,
+        // keeping its length and restoring its mtime.
+        let tar_b = minimal_tar("b.txt", b"b");
+        let b = Digest::of(&tar_b);
+        s1.import_layer(&b, &mut |out| {
+            out.write_all(&tar_b)?;
+            Ok(())
+        })
+        .unwrap();
+        let tmp = store_path.join("layers.index.tmp");
+        fs::write(&tmp, format!("{b}\n")).unwrap();
+        fs::rename(&tmp, &index_path).unwrap();
+        File::options()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before_mtime))
+            .unwrap();
+        let after = file_stamp(&fs::metadata(&index_path).unwrap());
+        assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2), "same mtime and length");
+        assert_ne!(after.3, before.3, "an atomic rewrite is a new inode");
+
+        // s2 flushes a layer of its own: it must merge the rewrite, not
+        // write its stale view over it.
+        let tar_c = minimal_tar("c.txt", b"c");
+        let c = Digest::of(&tar_c);
+        s2.import_layer(&c, &mut |out| {
+            out.write_all(&tar_c)?;
+            Ok(())
+        })
+        .unwrap();
+        s2.flush().unwrap();
+
+        let s3 = LocalStore::open(&store_path).unwrap();
+        assert!(s3.find_layer(&b).unwrap().is_some(), "the other process's record must survive");
+        assert!(s3.find_layer(&c).unwrap().is_some());
     }
 
     #[test]

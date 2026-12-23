@@ -142,6 +142,8 @@ struct RegistryState {
     token_requests: Vec<String>,
     head_blob_hits: usize,
     blob_gets: Vec<(String, String)>,
+    /// Blob digest -> GETs left to cut off after half the body.
+    truncated_blob_gets: HashMap<String, usize>,
     uploaded_blob_digests: Vec<String>,
     pushed_manifests: Vec<(String, String, String)>,
 }
@@ -611,7 +613,33 @@ fn handle_registry_conn(
                 );
             };
             st.blob_gets.push((repo.to_owned(), op_tail.to_owned()));
+            let cut = st
+                .truncated_blob_gets
+                .get_mut(op_tail)
+                .is_some_and(|left| {
+                    if *left == 0 {
+                        false
+                    } else {
+                        *left -= 1;
+                        true
+                    }
+                });
             drop(st);
+            if cut {
+                // Half the body, then a malformed chunk: the client keeps the
+                // prefix it decoded and then sees a transport error, as a
+                // connection dropping mid-layer gives it.
+                let half = &b[..b.len() / 2];
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    half.len()
+                )?;
+                stream.write_all(half)?;
+                stream.write_all(b"\r\nnot-a-chunk\r\n")?;
+                stream.flush()?;
+                return Ok(());
+            }
             write_http_reply(
                 &mut stream,
                 200,
@@ -2552,4 +2580,72 @@ fn fresh_cached_push_never_fetches_or_unpacks_layers() {
             assert!(fs::read_dir(state.join("store/layers")).unwrap().count() >= 3);
         }
     }
+}
+
+#[test]
+fn an_interrupted_layer_download_is_retried_and_the_build_succeeds() {
+    let dir = TempDir::new("layer-retry");
+    let registry = MockRegistry::start(None);
+    // A layer big enough that half its gzip stream decompresses to plenty:
+    // the first attempt must have written bytes before it breaks.
+    let payload: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let tar = make_tar(&[("big.bin", &payload)]);
+    let gz = gzip_bytes(&tar);
+    let diff = Digest::of(&tar);
+    let dig = Digest::of(&gz);
+    registry.put_raw_blob("retry/app", dig.as_str(), gz.clone());
+    let cfg = serde_json::to_vec(&json!({
+        "architecture": host_arch(),
+        "os": "linux",
+        "config": { "Env": ["PATH=/usr/bin:/bin"] },
+        "rootfs": { "type": "layers", "diff_ids": [diff.as_str()] }
+    }))
+    .unwrap();
+    let cfg_dig = Digest::of(&cfg);
+    registry.put_raw_blob("retry/app", cfg_dig.as_str(), cfg.clone());
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_dig.as_str(), "size": cfg.len() },
+        "layers": [{ "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": dig.as_str(), "size": gz.len() }]
+    }))
+    .unwrap();
+    registry.put_manifest("retry/app", "v1", "application/vnd.oci.image.manifest.v1+json", manifest);
+    registry
+        .state
+        .lock()
+        .unwrap()
+        .truncated_blob_gets
+        .insert(dig.to_string(), 1);
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        format!("FROM {}/retry/app:v1\n", registry.addr),
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args(["build", "--standalone", ctx.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "a layer download cut short must be retried:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gets = registry
+        .state
+        .lock()
+        .unwrap()
+        .blob_gets
+        .iter()
+        .filter(|(_, d)| d == dig.as_str())
+        .count();
+    assert_eq!(gets, 2, "one broken GET, then a whole one");
 }
