@@ -148,8 +148,9 @@ pub struct Options {
     pub multi_platform: bool,
     /// Allow stages targeting a foreign platform when they have no `RUN` steps.
     pub allow_foreign_no_run: bool,
-    /// Keep layer diff_ids and step cache traces even when `no_cache` is true
-    /// (used when `--no-cache` is combined with `--cache-to`).
+    /// Keep layer diff_ids even when `no_cache` is true (used when
+    /// `--no-cache` is combined with `--cache-to`). The step cache traces a
+    /// cache export needs are kept by [`Options::collect_traces`].
     pub export_cache: bool,
     /// Keep a trace of every step's cache record for `--cache-to`
     /// exporters; off for a build that exports no cache (the default).
@@ -2718,11 +2719,14 @@ mod tests {
         };
         let built = HashMap::new();
         let reps = 20;
-        let started = Instant::now();
+        let mut times = Vec::with_capacity(reps);
         for _ in 0..reps {
+            let t = Instant::now();
             let Ok(w) = Schedule::new(&p, p.target, &built) else { panic!("no schedule") };
             std::hint::black_box(&w);
+            times.push(t.elapsed());
         }
-        eprintln!("schedule {n} stages x {k} deps: {:?} per iteration (median of {reps})", started.elapsed() / reps);
+        times.sort();
+        eprintln!("schedule {n} stages x {k} deps: {:?} median of {reps}", times[reps / 2]);
     }
 }

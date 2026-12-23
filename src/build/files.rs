@@ -730,24 +730,36 @@ impl ContextView {
 /// tells them apart (`bench_dockerignore_before_the_plan`).
 #[cfg(test)]
 mod ignore_counts {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
-    pub static OPENS: AtomicUsize = AtomicUsize::new(0);
-    pub static READS: AtomicUsize = AtomicUsize::new(0);
-    pub static READ_OK: AtomicUsize = AtomicUsize::new(0);
+    // One test, one thread: libtest runs every test on a thread of its
+    // own, so a benchmark run beside another reads only its own counts.
+    thread_local! {
+        static OPENS: Cell<usize> = const { Cell::new(0) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static READ_OK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn opened() {
+        OPENS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn read() {
+        READS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn read_ok() {
+        READ_OK.with(|c| c.set(c.get() + 1));
+    }
 
     pub fn reset() {
-        OPENS.store(0, Ordering::Relaxed);
-        READS.store(0, Ordering::Relaxed);
-        READ_OK.store(0, Ordering::Relaxed);
+        OPENS.with(|c| c.set(0));
+        READS.with(|c| c.set(0));
+        READ_OK.with(|c| c.set(0));
     }
 
     pub fn take() -> (usize, usize, usize) {
-        (
-            OPENS.load(Ordering::Relaxed),
-            READS.load(Ordering::Relaxed),
-            READ_OK.load(Ordering::Relaxed),
-        )
+        (OPENS.with(Cell::get), READS.with(Cell::get), READ_OK.with(Cell::get))
     }
 }
 
@@ -758,7 +770,7 @@ fn open_context(
     refused: &[PathBuf],
 ) -> Result<context::Root, context::ContextError> {
     #[cfg(test)]
-    ignore_counts::OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ignore_counts::opened();
     context::Root::open(path, caller, refused)
 }
 
@@ -768,7 +780,7 @@ fn open_context(
 /// error, never waited on or read without end), at most BuildKit's limit.
 fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>> {
     #[cfg(test)]
-    ignore_counts::READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ignore_counts::read();
     let rel = resolve_in(root, name).unwrap_or_else(|| name.to_owned());
     let f = root.open_file(Path::new(&rel))?;
     if !f.metadata()?.is_file() {
@@ -782,7 +794,7 @@ fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>
         )));
     }
     #[cfg(test)]
-    ignore_counts::READ_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ignore_counts::read_ok();
     Ok(d)
 }
 
@@ -792,9 +804,10 @@ const MAX_IGNORE_FILE: u64 = 16 << 20;
 /// The context's ignore file as the build needs it before the plan: its
 /// patterns (for the converter's CopyIgnoredFile check and the size it
 /// reports as transferred) and the message for one over BuildKit's limit.
-/// Opened and read once, however it is used after. A file that cannot be
-/// read or parsed gives no patterns here; the copy that reads the context
-/// reports it.
+/// The context is opened once and the file read once, however it is used
+/// after (a Dockerfile-specific file that is not there reads the context's
+/// instead, as a client's open does). A file that cannot be read or parsed
+/// gives no patterns here; the copy that reads the context reports it.
 pub(super) fn dockerignore(
     path: &Path,
     dockerfile_name: &str,
@@ -807,16 +820,28 @@ pub(super) fn dockerignore(
     // The file the client would read: the Dockerfile's own, else the
     // context's.
     let own = format!("{dockerfile_name}.dockerignore");
-    let name = if root.lstat(own.as_bytes()).is_ok() {
+    let mut name = if root.lstat(own.as_bytes()).is_ok() {
         own
     } else {
         ".dockerignore".to_owned()
     };
+    let mut data = read_ignore_file(&root, &name);
+    // As a client's open: a Dockerfile-specific file that is not there
+    // (a dangling link, or one removed just now) falls back to the
+    // context's, as the walk that reads the context does.
+    if name != ".dockerignore"
+        && data
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        name = ".dockerignore".to_owned();
+        data = read_ignore_file(&root, &name);
+    }
     #[allow(clippy::unnecessary_cast)]
     let len = root.lstat(name.as_bytes()).ok().map_or(0, |st| st.st_size as u64);
     let big = (len > MAX_IGNORE_FILE)
         .then(|| format!("{name} exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"));
-    let patterns = match read_ignore_file(&root, &name) {
+    let patterns = match data {
         Ok(data) => context::read_all(&data)
             .map(|p| {
                 p.into_iter()
@@ -1840,6 +1865,18 @@ mod tests {
         ] {
             assert_eq!(http_time(bad), None, "{bad}");
         }
+    }
+
+    /// A Dockerfile-specific ignore file that is not there (a dangling
+    /// link) reads the context's, as a client's open falls back.
+    #[test]
+    fn a_dockerfile_ignore_file_that_is_not_there_reads_the_contexts() {
+        let dir = BenchDir::new("ignore-fallback");
+        std::fs::write(dir.0.join(".dockerignore"), b"from-the-context\n").unwrap();
+        std::os::unix::fs::symlink("not-there", dir.0.join("Dockerfile.dockerignore")).unwrap();
+        let (patterns, big) = dockerignore(&dir.0, "Dockerfile", None, &[]);
+        assert_eq!(patterns, vec!["from-the-context".to_owned()]);
+        assert!(big.is_none());
     }
 
     /// A/B: 1000 asks for a COPY key over a 4 MiB `.dockerignore`. Each ask
