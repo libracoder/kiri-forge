@@ -225,6 +225,50 @@ mod portable {
         "nameserver 1.1.1.1\nnameserver 8.8.8.8\n".into()
     }
 
+    /// `newuidmap` / `newgidmap` arguments (after the pid) that map id 0 to
+    /// `host_id` and the ids above it onto the user's ranges in `subid`, the
+    /// content of `/etc/subuid` or `/etc/subgid`.
+    ///
+    /// The first range of 65536 ids or more is used alone. Without one, the
+    /// user's ranges are joined in file order, and must reach id 65534
+    /// (`nobody`): a Kubernetes pod with `hostUsers: false` owns 65536 ids in
+    /// all, `host_id` among them, so at most 65535 are left, in two ranges.
+    pub(super) fn subid_map_args(
+        subid: &str,
+        uid: u32,
+        uname: Option<&str>,
+        host_id: u32,
+    ) -> Option<Vec<String>> {
+        const IDS: u64 = 65536;
+        let uid = uid.to_string();
+        let ranges: Vec<(u64, u64)> = subid
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.trim().split(':');
+                let (who, start, count) = (f.next()?, f.next()?, f.next()?);
+                (who == uid || Some(who) == uname)
+                    .then(|| Some((start.parse().ok()?, count.parse().ok()?)))?
+            })
+            .collect();
+        let single = ranges.iter().position(|&(_, count)| count >= IDS);
+        let used = single.map_or(&ranges[..], |i| &ranges[i..=i]);
+
+        let mut args = vec!["0".to_owned(), host_id.to_string(), "1".to_owned()];
+        let mut next = 1;
+        for &(start, count) in used {
+            // Enough: a range listed again, by name then by uid, must not overlap.
+            if next >= IDS - 1 {
+                break;
+            }
+            let count = count.min(IDS - next);
+            if count > 0 {
+                args.extend([next, start, count].map(|n| n.to_string()));
+                next += count;
+            }
+        }
+        (next >= IDS - 1).then_some(args)
+    }
+
     pub(super) fn resolve_user_from_files(
         user: &str,
         passwd: &str,
@@ -2010,9 +2054,9 @@ mod linux {
     }
 
     /// Configures `uid_map` and `gid_map` from the parent process:
-    /// - Uses `newuidmap` / `newgidmap` with `0..65536` when `/etc/subuid` +
-    ///   `/etc/subgid` have >= 65536 subordinate IDs for the current user,
-    ///   returning `Ok(true)`.
+    /// - Uses `newuidmap` / `newgidmap` when `/etc/subuid` + `/etc/subgid`
+    ///   have enough subordinate IDs for the current user (see
+    ///   `subid_map_args`), returning `Ok(true)`.
     /// - Otherwise writes `setgroups = "deny"` and single-ID `0 <host_id> 1`
     ///   maps directly from the parent (which succeeds even under Ubuntu 24.04's
     ///   `unprivileged_userns` profile where child self-writes fail), returning `Ok(false)`.
@@ -2021,44 +2065,23 @@ mod linux {
         host_uid: libc::uid_t,
         host_gid: libc::gid_t,
     ) -> io::Result<bool> {
-        if let (Some((sub_u, cnt_u)), Some((sub_g, cnt_g)), Some(uid_bin), Some(gid_bin)) = (
-            find_subid_range("/etc/subuid", host_uid),
-            find_subid_range("/etc/subgid", host_uid),
+        if let (Some(uid_args), Some(gid_args), Some(uid_bin), Some(gid_bin)) = (
+            read_subid_map_args("/etc/subuid", host_uid, host_uid),
+            read_subid_map_args("/etc/subgid", host_uid, host_gid),
             find_helper_bin("newuidmap"),
             find_helper_bin("newgidmap"),
-        ) && cnt_u >= 65536
-            && cnt_g >= 65536
-        {
-            let map_u = Command::new(uid_bin)
-                .args([
-                    child_pid.to_string(),
-                    "0".into(),
-                    host_uid.to_string(),
-                    "1".into(),
-                    "1".into(),
-                    sub_u.to_string(),
-                    "65535".into(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if map_u.is_ok_and(|s| s.success()) {
-                let map_g = Command::new(gid_bin)
-                    .args([
-                        child_pid.to_string(),
-                        "0".into(),
-                        host_gid.to_string(),
-                        "1".into(),
-                        "1".into(),
-                        sub_g.to_string(),
-                        "65535".into(),
-                    ])
+        ) {
+            let map = |bin: PathBuf, args: Vec<String>| {
+                Command::new(bin)
+                    .arg(child_pid.to_string())
+                    .args(args)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
-                if map_g.is_ok_and(|s| s.success()) {
-                    return Ok(true);
-                }
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            if map(uid_bin, uid_args) && map(gid_bin, gid_args) {
+                return Ok(true);
             }
         }
 
@@ -2090,30 +2113,9 @@ mod linux {
         None
     }
 
-    fn find_subid_range(file: &str, uid: libc::uid_t) -> Option<(u64, u64)> {
-        let uname = lookup_host_username(uid);
-        let uid_str = uid.to_string();
+    fn read_subid_map_args(file: &str, uid: libc::uid_t, host_id: u32) -> Option<Vec<String>> {
         let content = fs::read_to_string(file).ok()?;
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split(':');
-            let (Some(who), Some(start_s), Some(count_s)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            if who == uid_str || uname.as_deref() == Some(who) {
-                let start = start_s.parse::<u64>().ok()?;
-                let count = count_s.parse::<u64>().ok()?;
-                if count >= 65536 {
-                    return Some((start, count));
-                }
-            }
-        }
-        None
+        subid_map_args(&content, uid, lookup_host_username(uid).as_deref(), host_id)
     }
 
     fn lookup_host_username(uid: libc::uid_t) -> Option<String> {
@@ -4475,6 +4477,11 @@ mod linux {
     /// through a hardlink is not copy-on-write: a write through it changes every
     /// other tree, and even a lock-only open locks the same inode in parallel
     /// sandboxes (`apt`'s `/var/lib/dpkg/lock-frontend`).
+    ///
+    /// Hardlinks inside the layer are not kept linked either: `overlayfs`
+    /// copies up only the path written, so a step writing or chmod-ing one
+    /// name of a hardlinked pair leaves the other as it was, and the image a
+    /// build gives must not depend on whether `overlayfs` could be mounted.
     pub(super) fn apply_unpacked_tree_copy(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
         apply_unpacked_tree(src_dir, dst_dir, TreeFiles::Copy, &mut HashMap::new())
     }
@@ -4557,7 +4564,8 @@ mod linux {
                                 copy_file_independent(&src, &dst, &m, copied_inodes)?;
                             }
                         }
-                        TreeFiles::Copy => copy_file_independent(&src, &dst, &m, copied_inodes)?,
+                        // A fresh map for each file: no name shares an inode.
+                        TreeFiles::Copy => copy_file_independent(&src, &dst, &m, &mut HashMap::new())?,
                     }
                 } else if ft.is_fifo()
                     && let Ok(c) = cstr_path(&dst)
@@ -6499,6 +6507,39 @@ mod tests {
         assert!(fallback.contains("1.1.1.1"));
     }
 
+    #[test]
+    fn subid_map_args_join_the_two_ranges_of_a_pod_user_namespace() {
+        let args = |subid: &str| {
+            subid_map_args(subid, 1000, Some("build"), 1000).map(|args| args.join(" "))
+        };
+
+        // 65536 ids in all, 1000 is the build user's own.
+        let pod = Some("0 1000 1 1 1 999 1000 1001 64535".to_owned());
+        assert_eq!(args("build:1:999\nbuild:1001:64535\n"), pod);
+        // By uid, around comments and other users.
+        assert_eq!(args("# ids\n1000:1:999\nroot:0:65536\n\n1000:1001:64535\n"), pod);
+        // By name, then again by uid.
+        assert_eq!(args("build:1:999\nbuild:1001:64535\n1000:1:999\n1000:1001:64535\n"), pod);
+        // One id less does not reach `nobody` (65534).
+        assert_eq!(args("build:1:999\nbuild:1001:64534\n"), None);
+        assert_eq!(args("root:100000:65536\n"), None);
+        assert_eq!(args("build:x:65536\nbuild:1\n"), None);
+    }
+
+    #[test]
+    fn subid_map_args_use_a_full_range_alone() {
+        let full = Some("0 1000 1 1 100000 65535".to_owned());
+        for subid in [
+            "build:100000:65536\n",
+            "build:100000:200000\n",
+            // A small range before it, and the same range by uid after it.
+            "build:5000:10\nbuild:100000:65536\n1000:100000:65536\n",
+        ] {
+            let args = subid_map_args(subid, 1000, Some("build"), 1000);
+            assert_eq!(args.map(|args| args.join(" ")), full, "{subid}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_writable_tree_copy_does_not_share_cache_inodes() {
@@ -6526,15 +6567,41 @@ mod tests {
         assert_ne!(source_ino, ino_a, "mutable tree shares the layer cache inode");
         assert_ne!(source_ino, ino_b, "mutable tree shares the layer cache inode");
         assert_ne!(ino_a, ino_b, "parallel mutable trees share an inode");
-        assert_eq!(
-            ino_a,
-            fs::metadata(root_a.join("var/lib/dpkg/lock-alias")).unwrap().ino(),
-            "hardlinks inside one layer must stay linked in the copy"
-        );
 
         fs::write(&lock_a, b"held by one step").unwrap();
         assert_eq!(fs::read(&lock).unwrap(), b"");
         assert_eq!(fs::read(&lock_b).unwrap(), b"");
+    }
+
+    /// Writing or chmod-ing one name of a hardlinked pair in the fallback
+    /// tree changed the other name too, so the same Dockerfile gave a
+    /// different image (contents, and a setuid bit lost) than with
+    /// `overlayfs`, whose copy-up breaks the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_writable_tree_copy_breaks_hardlinks_like_overlay_copy_up() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = ScratchDir::new("mutable-copy-links");
+        let layer = dir.0.join("layer");
+        let root = dir.0.join("root");
+        fs::create_dir_all(&layer).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(layer.join("f1"), b"one").unwrap();
+        fs::set_permissions(layer.join("f1"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::hard_link(layer.join("f1"), layer.join("f2")).unwrap();
+
+        super::linux::apply_unpacked_tree_copy(&layer, &root).unwrap();
+        assert_ne!(
+            fs::metadata(root.join("f1")).unwrap().ino(),
+            fs::metadata(root.join("f2")).unwrap().ino(),
+            "the two names share an inode in the writable tree"
+        );
+        fs::write(root.join("f2"), b"two").unwrap();
+        fs::set_permissions(root.join("f2"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read(root.join("f1")).unwrap(), b"one");
+        assert_eq!(fs::metadata(root.join("f1")).unwrap().mode() & 0o7777, 0o4755);
+        assert_eq!(fs::read(layer.join("f1")).unwrap(), b"one", "the layer cache changed");
     }
 
     #[cfg(target_os = "linux")]

@@ -1051,32 +1051,23 @@ fn build_route(standalone: bool, forge_only: bool, ssh: bool, linux: bool) -> Ro
     }
 }
 
-/// Whether `KIRI_FORGE_STRICT_TLS` is enabled in the environment.
-fn strict_tls_from_env() -> bool {
-    matches!(
-        std::env::var("KIRI_FORGE_STRICT_TLS").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    )
-}
-
 /// Whether a build asks for something only Forge's store does: `--push`,
 /// `--output` other than the engine, `--oci-dir`, `--registry-ca`,
-/// `--strict-tls` (or `KIRI_FORGE_STRICT_TLS`), cache flags, several
-/// platforms.
-fn forge_only_with_env(cli: &BuildCli, strict_tls_env: bool) -> bool {
+/// `--strict-tls`, cache flags, several platforms.
+///
+/// `KIRI_FORGE_STRICT_TLS` is not one of them: it is a standing setting for
+/// the registries Forge itself talks to, so set once in a profile it must not
+/// move every plain `build -t` out of the engine (where `docker run` finds
+/// the image) into Forge's own store.
+fn forge_only(cli: &BuildCli) -> bool {
     cli.push
         || cli.oci_dir.is_some()
         || !cli.registry_cas.is_empty()
         || cli.strict_tls
-        || strict_tls_env
         || !matches!(cli.output, OutputSpec::Engine)
         || !cli.cache_from.is_empty()
         || !cli.cache_to.is_empty()
         || cli.platforms.len() > 1
-}
-
-fn forge_only(cli: &BuildCli) -> bool {
-    forge_only_with_env(cli, strict_tls_from_env())
 }
 
 /// The route for `cli` on a system that is Linux when `linux` is set, and,
@@ -4311,8 +4302,7 @@ mod tests {
     #[test]
     fn registry_ca_and_strict_tls_select_standalone_mode() {
         let plain = parse_build_cli(&[".".into()]).unwrap().unwrap();
-        assert!(!forge_only_with_env(&plain, false));
-        assert!(forge_only_with_env(&plain, true));
+        assert!(!forge_only(&plain));
 
         let with_ca = parse_build_cli(&[
             "--registry-ca".into(),
@@ -4321,11 +4311,25 @@ mod tests {
         ])
         .unwrap()
         .unwrap();
-        assert!(forge_only_with_env(&with_ca, false));
+        assert!(forge_only(&with_ca));
 
         let with_strict = parse_build_cli(&["--strict-tls".into(), ".".into()])
             .unwrap()
             .unwrap();
-        assert!(forge_only_with_env(&with_strict, false));
+        assert!(forge_only(&with_strict));
+    }
+
+    /// `KIRI_FORGE_STRICT_TLS=1` set in a profile moved every plain
+    /// `build -t` from the engine into Forge's own store, where `docker run`
+    /// could not find the image.
+    #[test]
+    fn strict_tls_in_the_environment_keeps_a_plain_build_in_the_engine() {
+        let plain = parse_build_cli(&["-t".into(), "app:1".into(), ".".into()]).unwrap().unwrap();
+        // SAFETY: no other test in this binary reads KIRI_FORGE_STRICT_TLS.
+        unsafe { std::env::set_var("KIRI_FORGE_STRICT_TLS", "1") };
+        let routed = forge_only(&plain);
+        unsafe { std::env::remove_var("KIRI_FORGE_STRICT_TLS") };
+        assert!(!routed, "KIRI_FORGE_STRICT_TLS moved a plain build out of the engine");
+        assert!(matches!(build_route(false, routed, false, true), Route::Engine));
     }
 }

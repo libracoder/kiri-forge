@@ -199,10 +199,12 @@ sudo apparmor_parser -r /etc/apparmor.d/kiri-forge
 **More than one user in the image.** As an ordinary user, Forge maps a full
 range of 65,536 user ids when `newuidmap` and `newgidmap` are installed (the
 `uidmap` package) and your user has a range in `/etc/subuid` and
-`/etc/subgid`. Without them only root exists inside the build, `setgroups` is
-denied, and a step that switches to another user can fail. This also covers
-programs that drop privileges internally: Debian `apt` uses its `_apt` user
-even when the Dockerfile runs as root, so `apt-get update` or
+`/etc/subgid`. Several smaller ranges are joined, and 65,534 ids are enough:
+in a Kubernetes pod with `hostUsers: false`, a build user with uid 1000 can
+have `1:999` and `1001:64535`. Without them only root exists inside the build,
+`setgroups` is denied, and a step that switches to another user can fail. This
+also covers programs that drop privileges internally: Debian `apt` uses its
+`_apt` user even when the Dockerfile runs as root, so `apt-get update` or
 `apt-get download` can fail with `setgroups`/`seteuid` errors in the
 single-uid fallback. That is an id-mapping limit; downloading a
 foreign-architecture package does not execute a foreign-architecture binary.
@@ -664,11 +666,12 @@ Known issues in 0.1.5:
   a build `--cache-from` and `--cache-to` are not used, a base image from
   `--oci-dir` is refused, and a base image built by Forge must also be,
   unchanged, in the engine or in its registry (push it first).
-- **x86_64 Forge under Linux Rosetta.** Rosetta does not implement Linux
-  seccomp for the translated process, so the planner cannot enter its sealed
-  child and the build fails with a message saying so. Use the arm64 Linux
-  binary on an arm64 kernel and pass `--platform linux/amd64` when that is the
-  target; a foreign `RUN` still needs `binfmt_misc` as below.
+- **Forge under an emulator (Rosetta, QEMU user mode).** Neither implements
+  Linux seccomp for the translated process, so the planner cannot enter its
+  sealed child and the build fails with a message saying so. Run the binary
+  built for the kernel's own architecture and pass `--platform` for the
+  target (for example `--platform linux/amd64` on an arm64 kernel); a foreign
+  `RUN` still needs `binfmt_misc` as below.
 
 Where Forge does not yet do what BuildKit does:
 

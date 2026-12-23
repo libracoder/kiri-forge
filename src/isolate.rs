@@ -511,15 +511,16 @@ fn sandbox() -> io::Result<()> {
 #[cfg(target_os = "macos")]
 const PROFILE: &str = "(version 1)(deny default)";
 
-/// `EINVAL` from a valid filter means the interface itself is missing or too
-/// old: most often an x86_64 binary translated by a user-mode emulator on an
-/// arm64 kernel. Keep the planner sealed rather than silently dropping seccomp;
-/// say what environment cannot run it.
+/// `EINVAL` from a valid filter, or `ENOSYS` for the call itself, means the
+/// interface is missing or too old: most often a binary of another
+/// architecture translated by a user-mode emulator (Rosetta answers `EINVAL`,
+/// QEMU's user mode `ENOSYS`). Keep the planner sealed rather than silently
+/// dropping seccomp; say what environment cannot run it.
 #[cfg(target_os = "linux")]
 fn seccomp_install_error(e: io::Error) -> io::Error {
-    if e.raw_os_error() == Some(libc::EINVAL) {
+    if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
         return io::Error::other(format!(
-            "the planner's seccomp filter is not available in this Linux environment ({e}); when the binary runs under a user-mode emulator such as Rosetta, use a native-architecture kiri-forge binary instead"
+            "the planner's seccomp filter is not available in this Linux environment ({e}); when the binary runs under a user-mode emulator such as Rosetta or QEMU, use a native-architecture kiri-forge binary instead"
         ));
     }
     e
@@ -880,5 +881,15 @@ mod tests {
         assert!(text.contains("native-architecture"), "{text}");
         let other = seccomp_install_error(io::Error::from_raw_os_error(libc::EPERM));
         assert_eq!(other.raw_os_error(), Some(libc::EPERM));
+    }
+
+    /// QEMU's user mode has no seccomp(2) and answers ENOSYS, not EINVAL:
+    /// the same remedy must be named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_enosys_under_qemu_names_the_emulation_problem() {
+        let text = seccomp_install_error(io::Error::from_raw_os_error(libc::ENOSYS)).to_string();
+        assert!(text.contains("native-architecture"), "{text}");
+        assert!(text.contains("QEMU"), "{text}");
     }
 }

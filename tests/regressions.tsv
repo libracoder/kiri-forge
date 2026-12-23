@@ -1,0 +1,20 @@
+# Checks that guard a real bug: check name, tab, issue or pull request, tab,
+# what broke. Every bug fix adds its check here.
+# A check name is <src|tests>/.../<file>.rs::<test_fn>: a Rust #[test]
+# function in that file, not marked #[ignore].
+# python3 scripts/check-regressions.py verifies every row (CI runs it).
+src/sandbox.rs::linux_writable_tree_copy_does_not_share_cache_inodes	#49	the non-overlayfs fallback hardlinked files from the shared layer cache into a step's writable root, so parallel steps locked the same dpkg lock inode and a write in one step changed the cache for every build
+src/sandbox.rs::linux_writable_tree_copy_breaks_hardlinks_like_overlay_copy_up	#60	the non-overlayfs fallback kept a layer's hardlinks linked, so writing or chmod-ing one name changed the other and the image differed from an overlayfs build (contents, and a setuid bit lost)
+src/isolate.rs::seccomp_einval_names_the_emulation_problem	#44	an x86_64 Forge under Rosetta failed with only "the planner stopped": the planner's stderr was dropped and seccomp's EINVAL was not explained
+src/isolate.rs::seccomp_enosys_under_qemu_names_the_emulation_problem	#60	under QEMU user mode seccomp(2) answers ENOSYS, not EINVAL, so the native-architecture remedy was never named
+src/bin/kiri-forge.rs::registry_ca_and_strict_tls_select_standalone_mode	#47	--registry-ca and --strict-tls were silently ignored when the build went to the engine
+src/bin/kiri-forge.rs::strict_tls_in_the_environment_keeps_a_plain_build_in_the_engine	#60	KIRI_FORGE_STRICT_TLS=1 set in a profile moved every plain build -t from the engine into Forge's own store, where docker run could not find the image
+src/registry.rs::a_tls_failure_names_the_flag_that_fixes_it	#60	--strict-tls against a plain-HTTP registry failed with only "received corrupt message of type InvalidContentType"
+tests/registry_standalone.rs::push_preserves_original_base_descriptors	#54	a base image's layers were unpacked and recompressed on push, so the registry stored a second copy of each under a new digest
+tests/registry_standalone.rs::fresh_cached_push_never_fetches_or_unpacks_layers	#55	a push whose steps all came from --cache-from still downloaded and unpacked every cached layer
+src/registry.rs::docker_layer_types_get_their_oci_names_in_an_oci_manifest	#60	base layers pushed as served kept Docker schema 2 layer media types inside an OCI manifest, which strict registries refuse
+tests/registry_standalone.rs::a_docker_schema2_base_is_pushed_with_oci_layer_types	#60	a build FROM a Docker schema 2 base pushed an OCI manifest listing application/vnd.docker.image.rootfs.diff.tar.gzip layers
+tests/standalone_cache_and_cli.rs::built_unexported_stages_reports_names_layers_and_bases_across_cache_hits	#56	stages a build ran outside the exported image's FROM chain were not reported
+src/context/walk.rs::xattrs_are_read_except_apple_ones	#60	the build context's security.selinux label was read into each entry, so the same context keyed differently on SELinux hosts (Fedora, RHEL) and after a relabel
+src/standalone.rs::discover_engine_socket_honors_docker_context_and_skips_dead_sockets	#60	the fallback scan's check assumed no system engine socket, and failed on a host running Kiri for Linux (/run/kiri/docker.sock)
+src/sandbox.rs::subid_map_args_join_the_two_ranges_of_a_pod_user_namespace	#66	in a Kubernetes pod with hostUsers: false, the two subordinate id ranges around the build user (1:999, 1001:64535) were refused, so only root existed in the build and apt or dnf failed
