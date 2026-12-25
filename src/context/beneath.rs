@@ -123,28 +123,74 @@ fn last() -> io::Error {
 
 impl Root {
     /// Opens the context folder `path` as `caller` (links in `path` itself
-    /// are followed, as the client follows them), and refuses it if it is,
-    /// holds or lies in `/proc`, `/dev`, `/sys` or one of `refused`.
+    /// are followed, as the client follows them, except procfs/fd magic links),
+    /// and refuses it if it is, holds or lies in `/proc`, `/dev`, `/sys` or
+    /// one of `refused`.
     pub fn open(
         path: &Path,
         caller: Option<Caller>,
         refused: &[PathBuf],
     ) -> Result<Root, ContextError> {
+        if super::index::lexical_virtual_fs(path) {
+            return Err(ContextError::Refused(path.to_path_buf()));
+        }
         let caller = caller.filter(needs_switch);
         let c = cstr(path.as_os_str().as_bytes()).map_err(|e| ContextError::Io(path.into(), e))?;
+        let flags = ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC;
         let fd = with(caller.as_ref(), || {
-            // SAFETY: c is NUL-terminated; the result is checked.
-            let fd =
-                unsafe { libc::open(c.as_ptr(), ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(last());
+            #[cfg(target_os = "linux")]
+            let fd = {
+                // SAFETY: zeroed storage is a valid open_how.
+                let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+                how.flags = flags as u64;
+                how.resolve = libc::RESOLVE_NO_MAGICLINKS;
+                // SAFETY: NUL-terminated path and valid open_how pointer.
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat2,
+                        libc::AT_FDCWD,
+                        c.as_ptr(),
+                        &how as *const libc::open_how,
+                        std::mem::size_of::<libc::open_how>(),
+                    )
+                };
+                match own(r as libc::c_int) {
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                        let real = std::fs::canonicalize(path)?;
+                        if super::index::lexical_virtual_fs(&real) {
+                            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                        }
+                        // SAFETY: c is NUL-terminated; checked by own.
+                        own(unsafe { libc::open(c.as_ptr(), flags) })?
+                    }
+                    r => r?,
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            // SAFETY: c is NUL-terminated; checked by own.
+            let fd = own(unsafe { libc::open(c.as_ptr(), flags) })?;
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: zeroed storage for fstatfs.
+                let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: valid descriptor and out pointer.
+                if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+                    return Err(last());
+                }
+                const SYSFS_MAGIC: i64 = 0x6265_6572;
+                #[allow(clippy::unnecessary_cast)]
+                if matches!(fs.f_type as i64, x if x == libc::PROC_SUPER_MAGIC as i64 || x == SYSFS_MAGIC) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "virtual filesystem cannot be a build context",
+                    ));
+                }
             }
-            // SAFETY: a descriptor just opened and owned by nobody else.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            Ok(fd)
         })
         .map_err(|e| ContextError::Io(path.into(), e))?;
         let real = real_path(&fd)
-            .or_else(|_| std::fs::canonicalize(path))
+            .or_else(|_| with(caller.as_ref(), || std::fs::canonicalize(path)))
             .map_err(|e| ContextError::Io(path.into(), e))?;
         if refused_root(&real, refused) {
             return Err(ContextError::Refused(real));
@@ -805,8 +851,41 @@ impl Drop for Walking<'_> {
 /// no magic link (`/proc/self/fd/N`, `/dev/fd/N`) on the way: there "self"
 /// is the engine, whose own files a client never had.
 pub fn read_as(caller: Option<&Caller>, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_as_checked(caller, path, &[], limit)
+}
+
+/// Reads a regular file as `caller`, additionally refusing any path whose
+/// lexical or resolved location lies in `/proc`, `/dev`, `/sys` or `refused`.
+pub fn read_as_checked(
+    caller: Option<&Caller>,
+    path: &Path,
+    refused: &[PathBuf],
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    if super::index::lexical_virtual_fs(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let caller = caller.filter(|c| needs_switch(c));
     let f = with(caller, || open_named(path))?;
+    if !refused.is_empty() {
+        let fd = f.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let resolved = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .or_else(|_| with(caller, || std::fs::canonicalize(path)));
+        #[cfg(not(target_os = "linux"))]
+        let resolved = with(caller, || std::fs::canonicalize(path));
+        if let Ok(real) = resolved
+            && refused_root(&real, refused)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} cannot be read", real.display()),
+            ));
+        }
+    }
     let mut out = Vec::new();
     io::Read::read_to_end(&mut io::Read::take(&f, limit.saturating_add(1)), &mut out)?;
     Ok(out)
@@ -1292,12 +1371,63 @@ mod creds {
 
     use super::Caller;
 
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct CapData {
+        pub(super) effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    pub(super) const CAP_SYS_PTRACE_BIT: u32 = 1 << 19;
+
+    pub(super) fn capget() -> io::Result<[CapData; 2]> {
+        let mut hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        // SAFETY: `hdr` and `data` match the kernel v3 capability ABI for this thread (pid 0).
+        if unsafe { libc::syscall(libc::SYS_capget, &mut hdr as *mut CapHeader, data.as_mut_ptr()) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+
+    fn capset(data: &[CapData; 2]) -> io::Result<()> {
+        let hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        // SAFETY: `hdr` and `data` match the kernel v3 capability ABI for this thread (pid 0).
+        if unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// The thread's own credentials, put back on drop.
     pub(super) struct Switched {
         fsuid: u32,
         fsgid: u32,
         /// The groups to put back, once they were changed.
         groups: Option<Vec<libc::gid_t>>,
+        /// Saved capabilities when `CAP_SYS_PTRACE` was dropped from effective.
+        caps: Option<[CapData; 2]>,
     }
 
     fn setfsuid(id: u32) -> u32 {
@@ -1343,6 +1473,7 @@ mod creds {
     impl Switched {
         pub(super) fn enter(c: &Caller) -> io::Result<Switched> {
             let saved = groups()?;
+            let saved_caps = capget().ok();
             let refuse = || {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1354,10 +1485,11 @@ mod creds {
             // groups cannot be set; from then on, drop puts everything back.
             let (fsuid, fsgid) = (setfsuid(QUERY), setfsgid(QUERY));
             setgroups(&c.groups).map_err(|_| refuse())?;
-            let back = Switched {
+            let mut back = Switched {
                 fsuid,
                 fsgid,
                 groups: Some(saved),
+                caps: None,
             };
             setfsgid(c.gid);
             if setfsgid(QUERY) != c.gid {
@@ -1367,6 +1499,17 @@ mod creds {
             if setfsuid(QUERY) != c.uid {
                 return Err(refuse());
             }
+            // `setfsuid` clears `CAP_FS_MASK`, not `CAP_SYS_PTRACE`. Drop
+            // `CAP_SYS_PTRACE` from the thread's effective set while switched
+            // so another user's `/proc/<pid>/root` or `/cwd` cannot be opened.
+            if let Some(orig) = saved_caps
+                && (orig[0].effective & CAP_SYS_PTRACE_BIT) != 0
+            {
+                let mut cur = capget().map_err(|_| refuse())?;
+                cur[0].effective &= !CAP_SYS_PTRACE_BIT;
+                capset(&cur).map_err(|_| refuse())?;
+                back.caps = Some(orig);
+            }
             Ok(back)
         }
     }
@@ -1375,11 +1518,13 @@ mod creds {
         fn drop(&mut self) {
             setfsuid(self.fsuid);
             setfsgid(self.fsgid);
+            let caps_err = self.caps.as_ref().is_some_and(|c| capset(c).is_err());
             // A thread that cannot get its own credentials back must not
             // go on to write anything.
             if setfsuid(QUERY) != self.fsuid
                 || setfsgid(QUERY) != self.fsgid
                 || self.groups.as_ref().is_some_and(|g| setgroups(g).is_err())
+                || caps_err
             {
                 std::process::abort();
             }
@@ -1901,5 +2046,83 @@ mod tests {
             let md = e.unwrap().metadata().unwrap();
             assert_eq!((md.uid(), md.gid()), (0, 0));
         }
+    }
+
+    #[test]
+    fn root_open_refuses_proc_magic_links_and_lexical_virtual_fs() {
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/proc/self/root/tmp")));
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/tmp/../proc/1/root")));
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/sys/fs/cgroup")));
+        assert!(!super::super::index::lexical_virtual_fs(Path::new("/tmp/proc-data")));
+
+        assert!(matches!(
+            Root::open(Path::new("/proc/self/root/tmp"), None, &[]),
+            Err(ContextError::Refused(_))
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let t = tmp("magiclink");
+            let link = t.0.join("hop");
+            std::os::unix::fs::symlink("/proc/self/root/tmp", &link).unwrap();
+            let err = Root::open(&link, None, &[]).unwrap_err();
+            assert!(
+                matches!(err, ContextError::Io(_, _) | ContextError::Refused(_)),
+                "symlink through /proc/self/root must be refused, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_as_checked_refuses_dockerfile_in_refused_dir_and_symlinks() {
+        let t = tmp("df-refused");
+        let secret_dir = t.0.join("engine-state");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("secret.txt");
+        std::fs::write(&secret_file, b"top-secret").unwrap();
+        let link = t.0.join("Dockerfile");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+
+        let err1 = read_as_checked(None, &secret_file, std::slice::from_ref(&secret_dir), 4096)
+            .unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::PermissionDenied);
+
+        let err2 = read_as_checked(None, &link, std::slice::from_ref(&secret_dir), 4096)
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
+
+        let ok_file = t.0.join("ok.df");
+        std::fs::write(&ok_file, b"FROM scratch\n").unwrap();
+        assert_eq!(
+            read_as_checked(None, &ok_file, std::slice::from_ref(&secret_dir), 4096).unwrap(),
+            b"FROM scratch\n"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn switched_drops_cap_sys_ptrace_and_restores_on_exit() {
+        if !is_root() {
+            return;
+        }
+        let before = super::creds::capget().unwrap();
+        let had_ptrace = (before[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0;
+        let caller = Caller {
+            uid: U,
+            gid: U,
+            groups: vec![G],
+        };
+        let inside_has_ptrace = with(Some(&caller), || {
+            let cur = super::creds::capget()?;
+            Ok((cur[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0)
+        })
+        .unwrap();
+        assert!(!inside_has_ptrace, "CAP_SYS_PTRACE must be cleared while switched");
+        let after = super::creds::capget().unwrap();
+        assert_eq!(
+            (after[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0,
+            had_ptrace,
+            "CAP_SYS_PTRACE must be restored on drop"
+        );
     }
 }

@@ -1458,9 +1458,11 @@ fn run_engine_build(
         }
     };
 
-    // Plain upstream `dockerd` returns 404 for `/kiri/build` -> build in-process
-    // with `kiri-forge` against `dockerd`'s HTTP API and load the image!
-    if status == 404 {
+    // Plain upstream `dockerd` returns 404 for `/kiri/build`, and Kiri returns
+    // `{"fallback": ...}` when the build context is not shared with the engine
+    // (for example a different mount namespace, #1614). Run in-process in the
+    // caller's namespace and load the resulting image via `/images/load`.
+    if status == 404 || answer["fallback"].as_str().is_some() {
         return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None);
     }
 

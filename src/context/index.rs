@@ -128,9 +128,35 @@ impl From<WalkError> for ContextError {
     }
 }
 
+/// Whether the lexical form of `path` (resolving `.` and `..` without touching
+/// the filesystem) names or lies beneath `/proc`, `/dev`, or `/sys`. Checking
+/// this before opening or canonicalizing blocks `/proc/<pid>/root/...` magic
+/// links even when the target path resolves elsewhere.
+pub fn lexical_virtual_fs(path: &Path) -> bool {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => norm.push(p.as_os_str()),
+            Component::RootDir => norm.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::Normal(s) => norm.push(s),
+        }
+    }
+    ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|v| norm == Path::new(v) || norm.starts_with(v))
+}
+
 /// The real path of a context folder, or an error if it is (or holds, or
 /// lies in) `/proc`, `/dev`, `/sys` or one of `refused`.
 pub fn check_root(root: &Path, refused: &[PathBuf]) -> Result<PathBuf, ContextError> {
+    if lexical_virtual_fs(root) {
+        return Err(ContextError::Refused(root.to_path_buf()));
+    }
     let real = std::fs::canonicalize(root).map_err(|e| ContextError::Io(root.into(), e))?;
     if refused_root(&real, refused) {
         return Err(ContextError::Refused(real));

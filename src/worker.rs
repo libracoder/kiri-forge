@@ -830,7 +830,12 @@ fn read_context(
                         None => Err(io::Error::from_raw_os_error(libc::ELOOP)),
                     }
                 } else {
-                    context::read_as(caller.as_ref(), p, build::MAX_DOCKERFILE as u64)
+                    context::read_as_checked(
+                        caller.as_ref(),
+                        p,
+                        refused,
+                        build::MAX_DOCKERFILE as u64,
+                    )
                 };
                 got.map_err(|e| {
                     (
@@ -999,11 +1004,7 @@ fn run_build_op(
         }
     };
     let caller = parse_caller(&op_req["caller"]);
-    if cfg!(target_os = "linux")
-        && unsafe { libc::geteuid() } == 0
-        && caller.is_none()
-        && op_req.get("caller").is_some_and(Value::is_null)
-    {
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0 && caller.is_none() {
         return finish_arc(
             chan,
             &json!({
@@ -1052,9 +1053,7 @@ fn run_build_op(
         }
     }
 
-    if !ask.engine_context
-        && let Err(context::ContextError::Refused(p)) = context::check_root(&ask.context, &refused)
-    {
+    if !ask.engine_context && context::lexical_virtual_fs(&ask.context) {
         if let Some(d) = &url_dir {
             let _ = fs::remove_dir_all(d);
         }
@@ -1062,7 +1061,7 @@ fn run_build_op(
             chan,
             &json!({
                 "done": "error",
-                "message": format!("{} cannot be a build context", p.display()),
+                "message": format!("{} cannot be a build context", ask.context.display()),
                 "source": "",
             }),
         );
