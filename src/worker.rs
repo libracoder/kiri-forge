@@ -1182,6 +1182,7 @@ fn execute_build(
             ask.opts.caller = caller;
             ask.opts.context_is_engines = true;
             ask.opts.refused = refused.to_vec();
+            ask.opts.verified_inodes = verified_inodes.clone();
             (tree.path().to_path_buf(), d)
         }
         None => read_context(ask, caller, refused, verified_inodes)?,

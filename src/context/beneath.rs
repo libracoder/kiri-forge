@@ -1041,8 +1041,15 @@ fn open_named(path: &Path) -> io::Result<std::fs::File> {
         };
         match own(r as libc::c_int) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                // Before Linux 5.6: refuse a path that leads into /proc,
-                // /sys or /dev by its name or where its links end.
+                // Before Linux 5.6: refuse a path that traverses /proc, /sys,
+                // or /dev at any symlink hop or at its resolved target.
+                check_no_virtual_fs_hops(path).map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        not_regular()
+                    } else {
+                        e
+                    }
+                })?;
                 let real = std::fs::canonicalize(path)?;
                 if [path, real.as_path()].iter().any(|p| {
                     p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")
@@ -2199,10 +2206,18 @@ mod tests {
         let rel_link = t.0.join("rel-hop");
         std::os::unix::fs::symlink("../../../../../../../../../../proc/self/root/tmp", &rel_link)
             .unwrap();
-        assert!(check_no_virtual_fs_hops(&rel_link).is_err());
+        assert_eq!(
+            check_no_virtual_fs_hops(&rel_link)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
         let chain = t.0.join("chain-hop");
         std::os::unix::fs::symlink(&rel_link, &chain).unwrap();
-        assert!(check_no_virtual_fs_hops(&chain).is_err());
+        assert_eq!(
+            check_no_virtual_fs_hops(&chain).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
     }
 
     #[test]
