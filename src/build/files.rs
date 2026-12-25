@@ -81,9 +81,10 @@ impl ContextView {
         follow_paths: &[String],
         caller: Option<context::Caller>,
         refused: &[PathBuf],
+        expected_dev_ino: Option<(u64, u64)>,
         index: Option<&CopyIndex>,
     ) -> Result<ContextView, Error> {
-        let root = context::Root::open(path, caller, refused).map_err(|e| match e {
+        let root = context::Root::open_verified(path, caller, refused, expected_dev_ino).map_err(|e| match e {
             context::ContextError::Io(p, e) => Error::Refused(format!(
                 "unable to prepare context: {}: {}",
                 p.display(),
@@ -731,8 +732,9 @@ pub(super) fn dockerignore_patterns(
     dockerfile_name: &str,
     caller: Option<context::Caller>,
     refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
 ) -> Vec<String> {
-    let Ok(root) = context::Root::open(path, caller, refused) else {
+    let Ok(root) = context::Root::open_verified(path, caller, refused, expected_dev_ino) else {
         return Vec::new();
     };
     let read = |name: &str| read_ignore_file(&root, name);
@@ -763,8 +765,9 @@ pub(super) fn dockerignore_too_big(
     dockerfile_name: &str,
     caller: Option<context::Caller>,
     refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
 ) -> Option<String> {
-    let root = context::Root::open(path, caller, refused).ok()?;
+    let root = context::Root::open_verified(path, caller, refused, expected_dev_ino).ok()?;
     let own = format!("{dockerfile_name}.dockerignore");
     let name = if root.lstat(own.as_bytes()).is_ok() {
         own

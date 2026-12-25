@@ -121,6 +121,79 @@ fn last() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// Iteratively resolves `path` component by component (joining relative
+/// symlink targets to their parent directory, up to 40 symlink hops) and
+/// returns `ELOOP` if any intermediate or final path enters `/proc`, `/dev`,
+/// or `/sys`. Used as the fallback when `openat2` is unavailable (`ENOSYS`/`EPERM`).
+#[cfg(any(target_os = "linux", test))]
+fn check_no_virtual_fs_hops(path: &Path) -> io::Result<()> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back("..".into()),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
+            Component::Prefix(p) => queue.push_back(p.as_os_str().to_os_string()),
+        }
+    }
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()?
+    };
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == ".." {
+            cur.pop();
+        } else {
+            cur.push(&part);
+        }
+        if super::index::lexical_virtual_fs(&cur) {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        match std::fs::read_link(&cur) {
+            Ok(target) => {
+                hops += 1;
+                if hops > 40 {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                let next_base = if target.is_absolute() {
+                    PathBuf::from("/")
+                } else {
+                    cur.parent().unwrap_or(Path::new("/")).to_path_buf()
+                };
+                if super::index::lexical_virtual_fs(&next_base.join(&target)) {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                let mut rest = VecDeque::new();
+                for c in target.components() {
+                    match c {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::ParentDir => rest.push_back("..".into()),
+                        Component::Normal(s) => rest.push_back(s.to_os_string()),
+                        Component::Prefix(p) => rest.push_back(p.as_os_str().to_os_string()),
+                    }
+                }
+                while let Some(p) = queue.pop_front() {
+                    rest.push_back(p);
+                }
+                cur = next_base;
+                queue = rest;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if super::index::lexical_virtual_fs(&cur) {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    Ok(())
+}
+
 impl Root {
     /// Opens the context folder `path` as `caller` (links in `path` itself
     /// are followed, as the client follows them, except procfs/fd magic links),
@@ -168,25 +241,11 @@ impl Root {
                 };
                 match own(r as libc::c_int) {
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                        // Before Linux 5.6: check every component along `path`
-                        // with `lstat` so a symlink pointing through `/proc`,
-                        // `/dev`, or `/sys` cannot hide a magic link.
-                        let mut cur = PathBuf::new();
-                        for comp in path.components() {
-                            cur.push(comp);
-                            if super::index::lexical_virtual_fs(&cur) {
-                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                            }
-                            if let Ok(target) = std::fs::read_link(&cur)
-                                && super::index::lexical_virtual_fs(&target)
-                            {
-                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                            }
-                        }
-                        let real = std::fs::canonicalize(path)?;
-                        if super::index::lexical_virtual_fs(&real) {
-                            return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                        }
+                        // Before Linux 5.6: resolve symlinks step by step
+                        // (joining relative targets to their parent with a hop
+                        // cap) so neither relative (`../../proc/...`) nor
+                        // chained symlinks can traverse `/proc`, `/dev`, or `/sys`.
+                        check_no_virtual_fs_hops(path)?;
                         // SAFETY: c is NUL-terminated; checked by own.
                         own(unsafe { libc::open(c.as_ptr(), flags) })?
                     }
@@ -2125,9 +2184,9 @@ mod tests {
             Err(ContextError::Refused(_))
         ));
 
+        let t = tmp("magiclink");
         #[cfg(target_os = "linux")]
         {
-            let t = tmp("magiclink");
             let link = t.0.join("hop");
             std::os::unix::fs::symlink("/proc/self/root/tmp", &link).unwrap();
             let err = Root::open(&link, None, &[]).unwrap_err();
@@ -2136,6 +2195,14 @@ mod tests {
                 "symlink through /proc/self/root must be refused, got {err:?}"
             );
         }
+        // Relative and chained symlinks must also be caught by check_no_virtual_fs_hops.
+        let rel_link = t.0.join("rel-hop");
+        std::os::unix::fs::symlink("../../../../../../../../../../proc/self/root/tmp", &rel_link)
+            .unwrap();
+        assert!(check_no_virtual_fs_hops(&rel_link).is_err());
+        let chain = t.0.join("chain-hop");
+        std::os::unix::fs::symlink(&rel_link, &chain).unwrap();
+        assert!(check_no_virtual_fs_hops(&chain).is_err());
     }
 
     #[test]

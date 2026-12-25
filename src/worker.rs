@@ -841,7 +841,7 @@ fn read_context(
                         .get(p)
                         .or_else(|| {
                             if !absolute {
-                                verified_inodes.get(&ask.context.join(&ask.dockerfile))
+                                verified_inodes.get(&ask.context.join(name))
                             } else {
                                 None
                             }
@@ -885,6 +885,10 @@ fn read_context(
     ask.opts.caller = caller;
     ask.opts.context_is_engines = engine_made;
     ask.opts.refused = refused.to_vec();
+    ask.opts.verified_inodes = verified_inodes.clone();
+    if let Some(id) = expected_ctx {
+        ask.opts.verified_inodes.insert(root_path.clone(), id);
+    }
     Ok((root_path, dockerfile))
 }
 

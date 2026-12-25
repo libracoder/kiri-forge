@@ -1459,12 +1459,11 @@ fn run_engine_build(
     };
 
     // Plain upstream `dockerd` returns 404 for `/kiri/build`, and Kiri returns
-    // `{"fallback": ...}` when the build context is not shared with the engine
-    // (for example a different mount namespace, #1614). Run in-process in the
-    // caller's namespace and load the resulting image via `/images/load`. On a
-    // mount-namespace fallback on Linux, run RUN steps locally in Forge's own
-    // sandbox so private `/tmp` bind/secret mounts are never passed to the
-    // engine as host bind paths.
+    // `{"fallback": ...}` when the engine hands the build back (for example
+    // a different mount namespace, #1614). Run in-process in the caller's
+    // namespace and load the resulting image via `/images/load`. On Linux,
+    // run fallback RUN steps locally in Forge's own sandbox so private `/tmp`
+    // bind/secret mounts are never passed to the engine as host bind paths.
     if status == 404 {
         return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None, false);
     }
