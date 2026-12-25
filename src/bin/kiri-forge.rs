@@ -2416,17 +2416,40 @@ fn run_standalone_build(
                     .and_then(|n| n.to_str())
                     .unwrap_or("Dockerfile")
                     .to_owned();
-                match fs::read(&p) {
+                let read_bounded = |target: &Path| -> io::Result<Vec<u8>> {
+                    let b = kiri_forge::context::read_as(
+                        None,
+                        target,
+                        kiri_forge::build::MAX_DOCKERFILE as u64,
+                    )?;
+                    if b.len() > kiri_forge::build::MAX_DOCKERFILE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "dockerfile exceeds maximum allowed size of {} bytes",
+                                kiri_forge::build::MAX_DOCKERFILE
+                            ),
+                        ));
+                    }
+                    Ok(b)
+                };
+                match read_bounded(&p) {
                     Ok(b) => (b, name),
                     Err(e)
                         if e.kind() == io::ErrorKind::NotFound
                             && p.file_name().is_some_and(|n| n == "Dockerfile") =>
                     {
-                        match fs::read(p.with_file_name("dockerfile")) {
+                        match read_bounded(&p.with_file_name("dockerfile")) {
                             Ok(b) => (b, "dockerfile".to_owned()),
-                            Err(_) => {
+                            Err(e2) if e2.kind() == io::ErrorKind::NotFound => {
                                 eprintln!(
                                     "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
+                                );
+                                return Err(1);
+                            }
+                            Err(e2) => {
+                                eprintln!(
+                                    "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e2}"
                                 );
                                 return Err(1);
                             }

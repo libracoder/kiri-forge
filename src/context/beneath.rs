@@ -1113,15 +1113,7 @@ pub fn read_as_checked_verified(
         }
     }
     if !refused.is_empty() {
-        #[cfg(target_os = "linux")]
-        let resolved = {
-            let fd = f.as_raw_fd();
-            std::fs::read_link(format!("/proc/self/fd/{fd}"))
-                .or_else(|_| with(caller, || std::fs::canonicalize(path)))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let resolved = with(caller, || std::fs::canonicalize(path));
-        let real = resolved?;
+        let real = real_path_raw(f.as_raw_fd())?;
         if refused_root(&real, refused) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1473,22 +1465,28 @@ pub(crate) fn force_component_walk(on: bool) {
     WALK_ONLY.with(|w| w.set(on));
 }
 
-/// The real path of an open folder.
+/// The real path of an open descriptor (folder or file), derived solely from
+/// the descriptor itself without re-resolving any pathname.
 #[cfg(target_os = "linux")]
-fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+fn real_path_raw(fd: std::os::fd::RawFd) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
+fn real_path_raw(fd: std::os::fd::RawFd) -> io::Result<PathBuf> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes into buf.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
         return Err(last());
     }
     let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     buf.truncate(n);
     Ok(PathBuf::from(OsStr::from_bytes(&buf)))
+}
+
+/// The real path of an open folder.
+fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
+    real_path_raw(fd.as_raw_fd())
 }
 
 /// Asks for the size, then the bytes; again if they grew in between.
