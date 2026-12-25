@@ -601,12 +601,7 @@ mod tests {
     fn refuses_proc_dev_sys_and_state() {
         for p in ["/proc", "/proc/self", "/dev", "/sys", "/sys/kernel", "/"] {
             let r = check_root(Path::new(p), &[]);
-            if Path::new(p).exists() {
-                assert!(matches!(r, Err(ContextError::Refused(_))), "{p}");
-            } else {
-                // macOS has no /proc or /sys: there is nothing to build from.
-                assert!(matches!(r, Err(ContextError::Io(..))), "{p}");
-            }
+            assert!(matches!(r, Err(ContextError::Refused(_))), "{p}: {r:?}");
         }
         let t = Tmp::new();
         let state = t.0.join("state");
