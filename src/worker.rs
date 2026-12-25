@@ -793,13 +793,20 @@ fn read_context(
     ask: &mut BuildAsk,
     caller: Option<Caller>,
     refused: &[PathBuf],
+    verified_inodes: &std::collections::HashMap<PathBuf, (u64, u64)>,
 ) -> Result<(PathBuf, Vec<u8>), Failed> {
     let engine_made = ask.engine_context;
     let check_refused: &[PathBuf] = if engine_made { &[] } else { refused };
-    let root = context::Root::open(
+    let expected_ctx = if engine_made {
+        None
+    } else {
+        verified_inodes.get(&ask.context).copied()
+    };
+    let root = context::Root::open_verified(
         &ask.context,
         if engine_made { None } else { caller.clone() },
         check_refused,
+        expected_ctx,
     )
     .map_err(|e| match e {
         context::ContextError::Io(p, e) => {
@@ -830,10 +837,21 @@ fn read_context(
                         None => Err(io::Error::from_raw_os_error(libc::ELOOP)),
                     }
                 } else {
-                    context::read_as_checked(
+                    let expected_df = verified_inodes
+                        .get(p)
+                        .or_else(|| {
+                            if !absolute {
+                                verified_inodes.get(&ask.context.join(&ask.dockerfile))
+                            } else {
+                                None
+                            }
+                        })
+                        .copied();
+                    context::read_as_checked_verified(
                         caller.as_ref(),
                         p,
                         refused,
+                        expected_df,
                         build::MAX_DOCKERFILE as u64,
                     )
                 };
@@ -1088,7 +1106,20 @@ fn run_build_op(
         registry_cache_dir: state.state_dir.join("registry-cache"),
         direct_images: Mutex::new(HashMap::new()),
     };
-    let done = execute_build(state, &mut ask, caller, &refused, &ports);
+    let verified_inodes: HashMap<PathBuf, (u64, u64)> = op_req["verified_inodes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let arr = v.as_array()?;
+            if arr.len() == 2 {
+                Some((PathBuf::from(k), (arr[0].as_u64()?, arr[1].as_u64()?)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let done = execute_build(state, &mut ask, caller, &refused, &verified_inodes, &ports);
     drop(ports);
     if let Some(d) = &url_dir {
         let _ = fs::remove_dir_all(d);
@@ -1108,6 +1139,7 @@ fn execute_build(
     ask: &mut BuildAsk,
     caller: Option<Caller>,
     refused: &[PathBuf],
+    verified_inodes: &HashMap<PathBuf, (u64, u64)>,
     ports: &RpcPorts,
 ) -> Result<Outcome, Failed> {
     let began = Instant::now();
@@ -1148,7 +1180,7 @@ fn execute_build(
             ask.opts.refused = refused.to_vec();
             (tree.path().to_path_buf(), d)
         }
-        None => read_context(ask, caller, refused)?,
+        None => read_context(ask, caller, refused, verified_inodes)?,
     };
 
     crate::timing::start();

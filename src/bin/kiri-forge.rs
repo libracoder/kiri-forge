@@ -1270,10 +1270,10 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
             sock: discover_engine_socket_or_wake().filter(|s| std::os::unix::net::UnixStream::connect(s).is_ok()),
             images: ssh_plan.map(|p| p.images).unwrap_or_default(),
         };
-        return run_standalone_build(&cli, dockerfile_text, None, Some(kiri));
+        return run_standalone_build(&cli, dockerfile_text, None, Some(kiri), false);
     }
 
-    run_standalone_build(&cli, dockerfile_text, None, None)
+    run_standalone_build(&cli, dockerfile_text, None, None, false)
 }
 
 /// The body of a build sent to Kiri's `/kiri/build`. With `folder_first`, a
@@ -1451,7 +1451,7 @@ fn run_engine_build(
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                 )
             {
-                return run_standalone_build(cli, dockerfile_text, None, None);
+                return run_standalone_build(cli, dockerfile_text, None, None, false);
             }
             eprintln!("ERROR: cannot connect to {}: {e}", sock.display());
             return Err(1);
@@ -1461,9 +1461,24 @@ fn run_engine_build(
     // Plain upstream `dockerd` returns 404 for `/kiri/build`, and Kiri returns
     // `{"fallback": ...}` when the build context is not shared with the engine
     // (for example a different mount namespace, #1614). Run in-process in the
-    // caller's namespace and load the resulting image via `/images/load`.
-    if status == 404 || answer["fallback"].as_str().is_some() {
-        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None);
+    // caller's namespace and load the resulting image via `/images/load`. On a
+    // mount-namespace fallback on Linux, run RUN steps locally in Forge's own
+    // sandbox so private `/tmp` bind/secret mounts are never passed to the
+    // engine as host bind paths.
+    if status == 404 {
+        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None, false);
+    }
+    if let Some(reason) = answer["fallback"].as_str() {
+        if !cli.quiet {
+            eprintln!("falling back to standalone Forge build ({reason})");
+        }
+        return run_standalone_build(
+            cli,
+            dockerfile_text,
+            Some(sock.to_path_buf()),
+            None,
+            cfg!(target_os = "linux"),
+        );
     }
 
     if !cli.quiet {
@@ -2102,6 +2117,7 @@ fn run_standalone_build(
     dockerfile_text: Option<String>,
     load_into_socket: Option<PathBuf>,
     kiri_export: Option<KiriExport>,
+    local_steps_only: bool,
 ) -> Result<(), i32> {
     let began = Instant::now();
     let base_tmp = std::env::temp_dir()
@@ -2426,10 +2442,11 @@ fn run_standalone_build(
         (abs_ctx, df_bytes, df_name)
     };
 
+    let step_daemon = if local_steps_only { None } else { daemon_client.clone() };
     let runner = StandaloneStepRunner::new(
         work.join("steps"),
         Arc::clone(&store),
-        daemon_client.clone(),
+        step_daemon,
         host.clone(),
     )
     .with_macos_engine_fallback(true)

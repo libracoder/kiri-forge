@@ -12,7 +12,7 @@ mod warm;
 
 pub use ignorefile::{ReadError, read_all};
 pub use pattern::{MatchInfo, Pattern, PatternError, PatternMatcher};
-pub use beneath::{Caller, Root, read_as, read_as_checked};
+pub use beneath::{Caller, Root, read_as, read_as_checked, read_as_checked_verified};
 pub(crate) use beneath::read_open;
 pub use warm::{Changes, Walked, walk_warm};
 pub(crate) use shot::{subtree, walk_cmp, within};

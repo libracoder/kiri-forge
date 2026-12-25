@@ -131,6 +131,18 @@ impl Root {
         caller: Option<Caller>,
         refused: &[PathBuf],
     ) -> Result<Root, ContextError> {
+        Self::open_verified(path, caller, refused, None)
+    }
+
+    /// Like [`Root::open`], and when `expected_dev_ino` is `Some((dev, ino))`,
+    /// verifies with `fstat` that the opened descriptor matches the exact
+    /// device and inode checked by the engine (closing path-swap races).
+    pub fn open_verified(
+        path: &Path,
+        caller: Option<Caller>,
+        refused: &[PathBuf],
+        expected_dev_ino: Option<(u64, u64)>,
+    ) -> Result<Root, ContextError> {
         if super::index::lexical_virtual_fs(path) {
             return Err(ContextError::Refused(path.to_path_buf()));
         }
@@ -156,6 +168,21 @@ impl Root {
                 };
                 match own(r as libc::c_int) {
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                        // Before Linux 5.6: check every component along `path`
+                        // with `lstat` so a symlink pointing through `/proc`,
+                        // `/dev`, or `/sys` cannot hide a magic link.
+                        let mut cur = PathBuf::new();
+                        for comp in path.components() {
+                            cur.push(comp);
+                            if super::index::lexical_virtual_fs(&cur) {
+                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                            }
+                            if let Ok(target) = std::fs::read_link(&cur)
+                                && super::index::lexical_virtual_fs(&target)
+                            {
+                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                            }
+                        }
                         let real = std::fs::canonicalize(path)?;
                         if super::index::lexical_virtual_fs(&real) {
                             return Err(io::Error::from_raw_os_error(libc::ELOOP));
@@ -183,6 +210,19 @@ impl Root {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "virtual filesystem cannot be a build context",
+                    ));
+                }
+            }
+            if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+                // SAFETY: zeroed stat buffer; valid descriptor.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+                    return Err(last());
+                }
+                if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "build context changed between mount-namespace check and open",
                     ));
                 }
             }
@@ -862,6 +902,19 @@ pub fn read_as_checked(
     refused: &[PathBuf],
     limit: u64,
 ) -> io::Result<Vec<u8>> {
+    read_as_checked_verified(caller, path, refused, None, limit)
+}
+
+/// Like [`read_as_checked`], and when `expected_dev_ino` is `Some((dev, ino))`,
+/// verifies with `fstat` that the opened file matches the exact inode verified
+/// by the engine (closing path-swap races).
+pub fn read_as_checked_verified(
+    caller: Option<&Caller>,
+    path: &Path,
+    refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
+    limit: u64,
+) -> io::Result<Vec<u8>> {
     if super::index::lexical_virtual_fs(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -870,16 +923,30 @@ pub fn read_as_checked(
     }
     let caller = caller.filter(|c| needs_switch(c));
     let f = with(caller, || open_named(path))?;
+    if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+        // SAFETY: zeroed stat buffer; valid descriptor.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Err(last());
+        }
+        if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dockerfile changed between mount-namespace check and open",
+            ));
+        }
+    }
     if !refused.is_empty() {
-        let fd = f.as_raw_fd();
         #[cfg(target_os = "linux")]
-        let resolved = std::fs::read_link(format!("/proc/self/fd/{fd}"))
-            .or_else(|_| with(caller, || std::fs::canonicalize(path)));
+        let resolved = {
+            let fd = f.as_raw_fd();
+            std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .or_else(|_| with(caller, || std::fs::canonicalize(path)))
+        };
         #[cfg(not(target_os = "linux"))]
         let resolved = with(caller, || std::fs::canonicalize(path));
-        if let Ok(real) = resolved
-            && refused_root(&real, refused)
-        {
+        let real = resolved?;
+        if refused_root(&real, refused) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} cannot be read", real.display()),
@@ -1473,13 +1540,13 @@ mod creds {
     impl Switched {
         pub(super) fn enter(c: &Caller) -> io::Result<Switched> {
             let saved = groups()?;
-            let saved_caps = capget().ok();
             let refuse = || {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("cannot read the build context as uid {}", c.uid),
                 )
             };
+            let saved_caps = capget().map_err(|_| refuse())?;
             // Groups and gid first: setting them needs the capabilities a
             // fsuid other than 0 takes away. Nothing has changed if the
             // groups cannot be set; from then on, drop puts everything back.
@@ -1502,13 +1569,11 @@ mod creds {
             // `setfsuid` clears `CAP_FS_MASK`, not `CAP_SYS_PTRACE`. Drop
             // `CAP_SYS_PTRACE` from the thread's effective set while switched
             // so another user's `/proc/<pid>/root` or `/cwd` cannot be opened.
-            if let Some(orig) = saved_caps
-                && (orig[0].effective & CAP_SYS_PTRACE_BIT) != 0
-            {
+            if (saved_caps[0].effective & CAP_SYS_PTRACE_BIT) != 0 {
                 let mut cur = capget().map_err(|_| refuse())?;
                 cur[0].effective &= !CAP_SYS_PTRACE_BIT;
                 capset(&cur).map_err(|_| refuse())?;
-                back.caps = Some(orig);
+                back.caps = Some(saved_caps);
             }
             Ok(back)
         }
@@ -2097,6 +2162,10 @@ mod tests {
             read_as_checked(None, &ok_file, std::slice::from_ref(&secret_dir), 4096).unwrap(),
             b"FROM scratch\n"
         );
+        // Mismatched expected (dev, ino) refuses both Root::open_verified and read_as_checked_verified.
+        assert!(Root::open_verified(&t.0, None, &[], Some((0, 0))).is_err());
+        let err3 = read_as_checked_verified(None, &ok_file, &[], Some((0, 0)), 4096).unwrap_err();
+        assert_eq!(err3.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
