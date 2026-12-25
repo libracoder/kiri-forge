@@ -294,6 +294,7 @@ fn handle_connection(state: &WorkerState, sock: UnixStream) -> io::Result<()> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "pid": std::process::id(),
                         "protocol": PROTOCOL_VERSION,
+                        "verified_inodes": true,
                     }),
                     &[],
                 )?;
@@ -789,18 +790,62 @@ impl From<String> for Failed {
     }
 }
 
+fn parse_verified_inodes(
+    v: &Value,
+) -> Result<(bool, HashMap<PathBuf, build::VerifiedInode>), String> {
+    match v {
+        Value::Null => Ok((false, HashMap::new())),
+        Value::Object(map) => {
+            let mut out = HashMap::with_capacity(map.len());
+            for (k, entry) in map {
+                let parsed = match entry {
+                    Value::Null => build::VerifiedInode::Absent,
+                    Value::Array(arr) if arr.len() == 2 => {
+                        let (Some(dev), Some(ino)) = (arr[0].as_u64(), arr[1].as_u64()) else {
+                            return Err(format!("invalid verified_inodes entry for {k}"));
+                        };
+                        build::VerifiedInode::Present(dev, ino)
+                    }
+                    _ => return Err(format!("invalid verified_inodes entry for {k}")),
+                };
+                out.insert(PathBuf::from(k), parsed);
+            }
+            Ok((true, out))
+        }
+        _ => Err("invalid verified_inodes payload".into()),
+    }
+}
+
 fn read_context(
     ask: &mut BuildAsk,
     caller: Option<Caller>,
     refused: &[PathBuf],
-    verified_inodes: &std::collections::HashMap<PathBuf, (u64, u64)>,
+    require_verified: bool,
+    verified_inodes: &HashMap<PathBuf, build::VerifiedInode>,
 ) -> Result<(PathBuf, Vec<u8>), Failed> {
     let engine_made = ask.engine_context;
     let check_refused: &[PathBuf] = if engine_made { &[] } else { refused };
     let expected_ctx = if engine_made {
         None
     } else {
-        verified_inodes.get(&ask.context).copied()
+        match verified_inodes.get(&ask.context) {
+            Some(build::VerifiedInode::Present(d, i)) => Some((*d, *i)),
+            Some(build::VerifiedInode::Absent) => {
+                return Err(format!(
+                    "unable to prepare context: {}: path was verified absent",
+                    ask.context.display()
+                )
+                .into());
+            }
+            None if require_verified => {
+                return Err(format!(
+                    "unable to prepare context: {}: path was not verified against peer mount namespace",
+                    ask.context.display()
+                )
+                .into());
+            }
+            None => None,
+        }
     };
     let root = context::Root::open_verified(
         &ask.context,
@@ -837,23 +882,35 @@ fn read_context(
                         None => Err(io::Error::from_raw_os_error(libc::ELOOP)),
                     }
                 } else {
-                    let expected_df = verified_inodes
-                        .get(p)
-                        .or_else(|| {
-                            if !absolute {
-                                verified_inodes.get(&ask.context.join(name))
-                            } else {
-                                None
-                            }
-                        })
-                        .copied();
-                    context::read_as_checked_verified(
-                        caller.as_ref(),
-                        p,
-                        refused,
-                        expected_df,
-                        build::MAX_DOCKERFILE as u64,
-                    )
+                    let entry = verified_inodes.get(p).or_else(|| {
+                        if !absolute {
+                            verified_inodes.get(&ask.context.join(name))
+                        } else {
+                            None
+                        }
+                    });
+                    match entry {
+                        Some(build::VerifiedInode::Absent) => {
+                            Err(io::Error::from(io::ErrorKind::NotFound))
+                        }
+                        None if require_verified => Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "dockerfile path was not verified against peer mount namespace",
+                        )),
+                        other => {
+                            let expected_df = match other {
+                                Some(build::VerifiedInode::Present(d, i)) => Some((*d, *i)),
+                                _ => None,
+                            };
+                            context::read_as_checked_verified(
+                                caller.as_ref(),
+                                p,
+                                refused,
+                                expected_df,
+                                build::MAX_DOCKERFILE as u64,
+                            )
+                        }
+                    }
                 };
                 got.map_err(|e| {
                     (
@@ -885,9 +942,12 @@ fn read_context(
     ask.opts.caller = caller;
     ask.opts.context_is_engines = engine_made;
     ask.opts.refused = refused.to_vec();
+    ask.opts.require_verified_inodes = require_verified;
     ask.opts.verified_inodes = verified_inodes.clone();
-    if let Some(id) = expected_ctx {
-        ask.opts.verified_inodes.insert(root_path.clone(), id);
+    if let Some((d, i)) = expected_ctx {
+        ask.opts
+            .verified_inodes
+            .insert(root_path.clone(), build::VerifiedInode::Present(d, i));
     }
     Ok((root_path, dockerfile))
 }
@@ -1110,20 +1170,31 @@ fn run_build_op(
         registry_cache_dir: state.state_dir.join("registry-cache"),
         direct_images: Mutex::new(HashMap::new()),
     };
-    let verified_inodes: HashMap<PathBuf, (u64, u64)> = op_req["verified_inodes"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| {
-            let arr = v.as_array()?;
-            if arr.len() == 2 {
-                Some((PathBuf::from(k), (arr[0].as_u64()?, arr[1].as_u64()?)))
-            } else {
-                None
+    let (require_verified, verified_inodes) = match parse_verified_inodes(&op_req["verified_inodes"]) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            if let Some(d) = &url_dir {
+                let _ = fs::remove_dir_all(d);
             }
-        })
-        .collect();
-    let done = execute_build(state, &mut ask, caller, &refused, &verified_inodes, &ports);
+            return finish_arc(
+                chan,
+                &json!({
+                    "done": "error",
+                    "message": message,
+                    "source": "",
+                }),
+            );
+        }
+    };
+    let done = execute_build(
+        state,
+        &mut ask,
+        caller,
+        &refused,
+        require_verified,
+        &verified_inodes,
+        &ports,
+    );
     drop(ports);
     if let Some(d) = &url_dir {
         let _ = fs::remove_dir_all(d);
@@ -1143,7 +1214,8 @@ fn execute_build(
     ask: &mut BuildAsk,
     caller: Option<Caller>,
     refused: &[PathBuf],
-    verified_inodes: &HashMap<PathBuf, (u64, u64)>,
+    require_verified: bool,
+    verified_inodes: &HashMap<PathBuf, build::VerifiedInode>,
     ports: &RpcPorts,
 ) -> Result<Outcome, Failed> {
     let began = Instant::now();
@@ -1182,10 +1254,11 @@ fn execute_build(
             ask.opts.caller = caller;
             ask.opts.context_is_engines = true;
             ask.opts.refused = refused.to_vec();
+            ask.opts.require_verified_inodes = require_verified;
             ask.opts.verified_inodes = verified_inodes.clone();
             (tree.path().to_path_buf(), d)
         }
-        None => read_context(ask, caller, refused, verified_inodes)?,
+        None => read_context(ask, caller, refused, require_verified, verified_inodes)?,
     };
 
     crate::timing::start();
@@ -2317,5 +2390,31 @@ mod tests {
         assert!(!can_read_ephemeral_layers(&json!({
             "ephemeral_layer_files": false,
         })));
+    }
+
+    #[test]
+    fn parse_verified_inodes_handles_present_absent_and_rejects_malformed() {
+        let (req, map) = parse_verified_inodes(&Value::Null).unwrap();
+        assert!(!req);
+        assert!(map.is_empty());
+
+        let (req, map) = parse_verified_inodes(&json!({
+            "/work/ctx": [17, 42],
+            "/work/ctx/Dockerfile": null,
+        }))
+        .unwrap();
+        assert!(req);
+        assert_eq!(
+            map.get(Path::new("/work/ctx")),
+            Some(&build::VerifiedInode::Present(17, 42))
+        );
+        assert_eq!(
+            map.get(Path::new("/work/ctx/Dockerfile")),
+            Some(&build::VerifiedInode::Absent)
+        );
+
+        assert!(parse_verified_inodes(&json!({"a": [1]})).is_err());
+        assert!(parse_verified_inodes(&json!({"a": "bad"})).is_err());
+        assert!(parse_verified_inodes(&json!(123)).is_err());
     }
 }

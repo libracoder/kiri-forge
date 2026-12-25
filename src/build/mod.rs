@@ -90,9 +90,13 @@ pub struct Options {
     pub context_is_engines: bool,
     /// Folders never read as a context (the engine's own state).
     pub refused: Vec<PathBuf>,
-    /// Verified `(st_dev, st_ino)` pairs sent by the engine for paths checked
-    /// across mount namespaces, enforced with `fstat` on every `Root::open`.
-    pub verified_inodes: HashMap<PathBuf, (u64, u64)>,
+    /// Whether every client-supplied local path must be present in
+    /// `verified_inodes` (set by the worker when the engine checked paths
+    /// across mount namespaces).
+    pub require_verified_inodes: bool,
+    /// Verified path identities sent by the engine for paths checked across
+    /// mount namespaces, enforced with `fstat` on every open.
+    pub verified_inodes: HashMap<PathBuf, VerifiedInode>,
     /// The main context is an archive a URL context downloaded, unpacked
     /// into this tree (`copy::unpack_context`): it is read through the
     /// copy rules, never by a host path, and the `context` path given to
@@ -161,7 +165,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Every field named: a new one cannot be printed by accident.
-        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, verified_inodes, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner, multi_platform, allow_foreign_no_run, export_cache } = self;
+        let Options { target, build_args, labels, tags, no_cache, no_cache_filter, platform, host, dockerfile_name, work, mount_kinds, entitlements, secrets, ssh_ids, caller, context_is_engines, refused, require_verified_inodes, verified_inodes, context_tree, context_epoch, verify_layers, rewrite_timestamp, exporter_epoch, named_contexts, fetch_urls, fetch_limits, cancel, network, shm_size, ulimits, copy_context_binds, planner, multi_platform, allow_foreign_no_run, export_cache } = self;
         f.debug_struct("Options")
             .field("target", target)
             .field("build_args", build_args)
@@ -180,6 +184,7 @@ impl std::fmt::Debug for Options {
             .field("caller", caller)
             .field("context_is_engines", context_is_engines)
             .field("refused", refused)
+            .field("require_verified_inodes", require_verified_inodes)
             .field("verified_inodes", verified_inodes)
             .field("context_tree", context_tree)
             .field("context_epoch", context_epoch)
@@ -216,10 +221,25 @@ impl Options {
         if self.context_is_engines { &[] } else { &self.refused }
     }
 
-    /// Expected `(st_dev, st_ino)` for the main context, when verified by the
-    /// engine across mount namespaces.
-    pub fn context_expected_inode(&self, path: &Path) -> Option<(u64, u64)> {
-        if self.context_is_engines { None } else { self.verified_inodes.get(path).copied() }
+    /// Expected `(st_dev, st_ino)` for a local context path, failing closed
+    /// when `require_verified_inodes` is set and the path was not verified
+    /// present.
+    pub fn expected_inode_for(&self, path: &Path, is_main_context: bool) -> Result<Option<(u64, u64)>, String> {
+        if is_main_context && self.context_is_engines {
+            return Ok(None);
+        }
+        match self.verified_inodes.get(path) {
+            Some(VerifiedInode::Present(d, i)) => Ok(Some((*d, *i))),
+            Some(VerifiedInode::Absent) => Err(format!(
+                "unable to prepare context: {}: path was verified absent",
+                path.display()
+            )),
+            None if self.require_verified_inodes => Err(format!(
+                "unable to prepare context: {}: path was not verified against peer mount namespace",
+                path.display()
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Options for an engine whose step runner takes every RUN mount the
@@ -240,6 +260,15 @@ impl Options {
 /// A RUN's ssh mount id as BuildKit takes it: none named is `default`.
 fn ssh_id(id: &str) -> String {
     if id.is_empty() { "default".into() } else { id.to_owned() }
+}
+
+/// A verified path identity recorded by the engine across mount namespaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedInode {
+    /// Path existed in both views with this `(st_dev, st_ino)`.
+    Present(u64, u64),
+    /// Optional path was absent in both views and must not be opened.
+    Absent,
 }
 
 /// A named context (`--build-context`).
@@ -398,6 +427,11 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
     if let Some(reason) = check::before_plan(dockerfile, opts, &runs) {
         return Ok(Outcome::Unsupported(reason));
     }
+    let main_expected_inode = if opts.context_tree.is_some() {
+        None
+    } else {
+        opts.expected_inode_for(context, true).map_err(BuildError::msg)?
+    };
     let copts = convert::Options {
         build_args: opts.build_args.clone(),
         target: opts.target.clone(),
@@ -409,7 +443,7 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         // `linux/arm64` (its v8 dropped), never `linux/arm64/v8`.
         build_platform: convert::platform::normalize(&convert::platform::Platform::new(&opts.host.os, &opts.host.architecture, &opts.host.variant)),
         multi_platform: opts.multi_platform,
-        dockerignore: if opts.context_tree.is_some() { Vec::new() } else { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), opts.context_expected_inode(context)) },
+        dockerignore: if opts.context_tree.is_some() { Vec::new() } else { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), main_expected_inode) },
         named_contexts: opts
             .named_contexts
             .iter()
@@ -493,11 +527,11 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
     let v = d.start("[internal] load .dockerignore");
     // BuildKit reads it whether or not a step copies (dockerui readfile.go).
     let local = opts.context_tree.is_none();
-    if let Some(e) = files::dockerignore_too_big(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), opts.context_expected_inode(context)).filter(|_| local) {
+    if let Some(e) = files::dockerignore_too_big(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), main_expected_inode).filter(|_| local) {
         (d.on_event)(Event::Error { vertex: v, message: &e });
         return Err(BuildError::msg(e));
     }
-    let patterns = if local { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), opts.context_expected_inode(context)) } else { Vec::new() };
+    let patterns = if local { files::dockerignore_patterns(context, &opts.dockerfile_name, opts.context_caller(), opts.context_refused(), main_expected_inode) } else { Vec::new() };
     let ignore_len = patterns.iter().map(|p| p.len() + 1).sum::<usize>().max(2);
     (d.on_event)(Event::Status { vertex: v, text: &format!("transferring context: {ignore_len}B") });
     d.done(v, Instant::now());
@@ -1654,7 +1688,14 @@ impl<'a> Driver<'a, '_> {
                     let _t = crate::timing::span("walk");
                     let began = Instant::now();
                     let v = self.start("[internal] load build context");
-                    let view = files::ContextView::open(self.context, &self.opts.dockerfile_name, &plan.context.follow_paths, self.opts.context_caller(), self.opts.context_refused(), self.opts.context_expected_inode(self.context), self.index.as_ref());
+                    let expected = match self.opts.expected_inode_for(self.context, true) {
+                        Ok(id) => id,
+                        Err(m) => {
+                            (self.on_event)(Event::Error { vertex: v, message: &m });
+                            return Err(Stop::Failed(BuildError::msg(m)));
+                        }
+                    };
+                    let view = files::ContextView::open(self.context, &self.opts.dockerfile_name, &plan.context.follow_paths, self.opts.context_caller(), self.opts.context_refused(), expected, self.index.as_ref());
                     let view = match view {
                         Ok(view) => view,
                         Err(e) => {
@@ -1702,7 +1743,8 @@ impl<'a> Driver<'a, '_> {
                     let Some(NamedContext::Local(path)) = self.opts.named_contexts.get(name) else {
                         return Err(Stop::Failed(BuildError::msg(format!("no folder for the named context {name}"))));
                     };
-                    let view = files::ContextView::open(path, "", &[], self.opts.caller.clone(), &self.opts.refused, self.opts.verified_inodes.get(path).copied(), None)?;
+                    let expected = self.opts.expected_inode_for(path, false).map_err(|m| Stop::Failed(BuildError::msg(m)))?;
+                    let view = files::ContextView::open(path, "", &[], self.opts.caller.clone(), &self.opts.refused, expected, None)?;
                     self.local_views.insert(name.clone(), view);
                 }
                 let view = &self.local_views[name];

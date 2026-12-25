@@ -282,6 +282,7 @@ fn print_version(as_json: bool) {
                 "os": os,
                 "arch": arch,
                 "protocol": PROTOCOL_VERSION,
+                "verified_inodes": true,
             })
         );
     } else {
@@ -2341,10 +2342,12 @@ fn run_standalone_build(
         }
     };
     let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
-    // RUN steps go to a container engine when one is in use, and always
-    // without Linux namespaces. The engine is given no agent, so a step
-    // asking for one is refused before anything runs.
-    let ssh_in_engine = !ssh_sockets.is_empty() && (daemon_client.is_some() || cfg!(not(target_os = "linux")));
+    // RUN steps go to a container engine when one is in use (and not forced
+    // local by `local_steps_only`), and always without Linux namespaces. The
+    // engine is given no agent, so a step asking for one is refused before
+    // anything runs.
+    let ssh_in_engine = !ssh_sockets.is_empty()
+        && ((daemon_client.is_some() && !local_steps_only) || cfg!(not(target_os = "linux")));
 
     let host = host_platform_for_standalone(daemon_client.is_some());
     let images = StandaloneImageSource::with_registry(

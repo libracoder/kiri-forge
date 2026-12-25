@@ -121,77 +121,197 @@ fn last() -> io::Error {
     io::Error::last_os_error()
 }
 
-/// Iteratively resolves `path` component by component (joining relative
-/// symlink targets to their parent directory, up to 40 symlink hops) and
-/// returns `ELOOP` if any intermediate or final path enters `/proc`, `/dev`,
-/// or `/sys`. Used as the fallback when `openat2` is unavailable (`ENOSYS`/`EPERM`).
-#[cfg(any(target_os = "linux", test))]
-fn check_no_virtual_fs_hops(path: &Path) -> io::Result<()> {
+/// Descriptor-relative fallback for Linux kernels older than 5.6 (or seccomp
+/// environments where `openat2` returns `ENOSYS`/`EPERM`). Walks `path`
+/// component by component holding an open directory descriptor (`O_PATH`),
+/// reads each symlink directly from its `O_PATH | O_NOFOLLOW` descriptor via
+/// `readlinkat(fd, "")`, rejects any intermediate or final `/proc`, `/dev`, or
+/// `/sys` path (both lexically and by `fstatfs`), and returns the validated
+/// descriptor directly (or opens with `openat(..., flags | O_NOFOLLOW)` and
+/// confirms matching `(st_dev, st_ino)` for readable opens) so no path-swap
+/// TOCTOU exists between validation and opening.
+#[cfg(target_os = "linux")]
+fn open_no_magiclinks_fallback(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
     use std::collections::VecDeque;
+    use std::ffi::OsStr;
     use std::path::Component;
+
+    if super::index::lexical_virtual_fs(path) {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+
+    let check_virtual_fs = |fd: &OwnedFd| -> io::Result<()> {
+        // SAFETY: zeroed statfs buffer; valid fd.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+            return Err(last());
+        }
+        const SYSFS_MAGIC: i64 = 0x6265_6572;
+        #[allow(clippy::unnecessary_cast)]
+        if matches!(fs.f_type as i64, x if x == libc::PROC_SUPER_MAGIC as i64 || x == SYSFS_MAGIC) {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        Ok(())
+    };
+
+    let fstat_fd = |fd: &OwnedFd| -> io::Result<libc::stat> {
+        // SAFETY: zeroed stat buffer; valid fd.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(last());
+        }
+        Ok(st)
+    };
+
+    let readlink_fd = |fd: &OwnedFd| -> io::Result<PathBuf> {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            // SAFETY: Linux 2.6.39+ supports empty pathname on O_PATH|O_NOFOLLOW symlink fd.
+            let n = unsafe {
+                libc::readlinkat(
+                    fd.as_raw_fd(),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(last());
+            }
+            let n = n as usize;
+            if n < buf.len() {
+                return Ok(PathBuf::from(OsStr::from_bytes(&buf[..n])));
+            }
+            if buf.len() >= 65_536 {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    };
 
     let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
     for c in path.components() {
         match c {
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::ParentDir => queue.push_back("..".into()),
             Component::Normal(s) => queue.push_back(s.to_os_string()),
             Component::Prefix(p) => queue.push_back(p.as_os_str().to_os_string()),
         }
     }
-    let mut cur = if path.is_absolute() {
-        PathBuf::from("/")
+
+    let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let (mut dir_fd, mut cur) = if path.is_absolute() {
+        // SAFETY: NUL-terminated literal.
+        let root_fd = own(unsafe { libc::open(c"/".as_ptr(), dir_flags) })?;
+        (root_fd, PathBuf::from("/"))
     } else {
-        std::env::current_dir()?
+        // SAFETY: NUL-terminated literal.
+        let cwd_fd = own(unsafe { libc::open(c".".as_ptr(), dir_flags) })?;
+        (cwd_fd, std::env::current_dir()?)
     };
+
     let mut hops = 0usize;
     while let Some(part) = queue.pop_front() {
         if part == ".." {
             cur.pop();
-        } else {
-            cur.push(&part);
+            if super::index::lexical_virtual_fs(&cur) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            // SAFETY: valid dir_fd and NUL-terminated literal.
+            let next_dir = own(unsafe { libc::openat(dir_fd.as_raw_fd(), c"..".as_ptr(), dir_flags) })?;
+            check_virtual_fs(&next_dir)?;
+            dir_fd = next_dir;
+            continue;
         }
-        if super::index::lexical_virtual_fs(&cur) {
+
+        let candidate_path = cur.join(&part);
+        if super::index::lexical_virtual_fs(&candidate_path) {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
-        match std::fs::read_link(&cur) {
-            Ok(target) => {
-                hops += 1;
-                if hops > 40 {
-                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                }
-                let next_base = if target.is_absolute() {
-                    PathBuf::from("/")
-                } else {
-                    cur.parent().unwrap_or(Path::new("/")).to_path_buf()
-                };
-                if super::index::lexical_virtual_fs(&next_base.join(&target)) {
-                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                }
-                let mut rest = VecDeque::new();
-                for c in target.components() {
-                    match c {
-                        Component::RootDir | Component::CurDir => {}
-                        Component::ParentDir => rest.push_back("..".into()),
-                        Component::Normal(s) => rest.push_back(s.to_os_string()),
-                        Component::Prefix(p) => rest.push_back(p.as_os_str().to_os_string()),
-                    }
-                }
-                while let Some(p) = queue.pop_front() {
-                    rest.push_back(p);
-                }
-                cur = next_base;
-                queue = rest;
+        let c_part = cstr(part.as_bytes())?;
+        // SAFETY: valid dir_fd and NUL-terminated c_part.
+        let entry_fd = own(unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        let st = fstat_fd(&entry_fd)?;
+        #[allow(clippy::unnecessary_cast)]
+        let kind = (st.st_mode as u32) & (libc::S_IFMT as u32);
+        #[allow(clippy::unnecessary_cast)]
+        if kind == libc::S_IFLNK as u32 {
+            hops += 1;
+            if hops > 40 {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
-            Err(e) => return Err(e),
+            let target = readlink_fd(&entry_fd)?;
+            let next_base = if target.is_absolute() {
+                PathBuf::from("/")
+            } else {
+                cur.clone()
+            };
+            if super::index::lexical_virtual_fs(&next_base.join(&target)) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let mut rest = VecDeque::new();
+            for c in target.components() {
+                match c {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::ParentDir => rest.push_back("..".into()),
+                    Component::Normal(s) => rest.push_back(s.to_os_string()),
+                    Component::Prefix(p) => rest.push_back(p.as_os_str().to_os_string()),
+                }
+            }
+            while let Some(p) = queue.pop_front() {
+                rest.push_back(p);
+            }
+            if target.is_absolute() {
+                // SAFETY: NUL-terminated literal.
+                dir_fd = own(unsafe { libc::open(c"/".as_ptr(), dir_flags) })?;
+                cur = PathBuf::from("/");
+            }
+            queue = rest;
+            continue;
         }
+
+        check_virtual_fs(&entry_fd)?;
+        if queue.is_empty() {
+            if (flags & libc::O_PATH) != 0 {
+                #[allow(clippy::unnecessary_cast)]
+                if (flags & libc::O_DIRECTORY) != 0 && kind != libc::S_IFDIR as u32 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                return Ok(entry_fd);
+            }
+            // SAFETY: valid dir_fd and NUL-terminated c_part; O_NOFOLLOW blocks symlink swaps.
+            let opened = own(unsafe {
+                libc::openat(dir_fd.as_raw_fd(), c_part.as_ptr(), flags | libc::O_NOFOLLOW)
+            })?;
+            let st2 = fstat_fd(&opened)?;
+            if (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            check_virtual_fs(&opened)?;
+            return Ok(opened);
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        if kind != libc::S_IFDIR as u32 {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        cur = candidate_path;
+        dir_fd = entry_fd;
     }
-    if super::index::lexical_virtual_fs(&cur) {
-        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+
+    // Reached when the path (or its final symlink) resolved to `dir_fd` itself (e.g. `/` or `.`).
+    check_virtual_fs(&dir_fd)?;
+    if (flags & libc::O_PATH) != 0 {
+        return Ok(dir_fd);
     }
-    Ok(())
+    // SAFETY: valid dir_fd and NUL-terminated literal.
+    own(unsafe { libc::openat(dir_fd.as_raw_fd(), c".".as_ptr(), flags | libc::O_NOFOLLOW) })
 }
 
 impl Root {
@@ -241,13 +361,10 @@ impl Root {
                 };
                 match own(r as libc::c_int) {
                     Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                        // Before Linux 5.6: resolve symlinks step by step
-                        // (joining relative targets to their parent with a hop
-                        // cap) so neither relative (`../../proc/...`) nor
-                        // chained symlinks can traverse `/proc`, `/dev`, or `/sys`.
-                        check_no_virtual_fs_hops(path)?;
-                        // SAFETY: c is NUL-terminated; checked by own.
-                        own(unsafe { libc::open(c.as_ptr(), flags) })?
+                        // Before Linux 5.6: walk component by component with open
+                        // directory descriptors so no symlink can traverse `/proc`,
+                        // `/dev`, or `/sys` and no path-swap TOCTOU exists.
+                        open_no_magiclinks_fallback(path, flags)?
                     }
                     r => r?,
                 }
@@ -1041,23 +1158,16 @@ fn open_named(path: &Path) -> io::Result<std::fs::File> {
         };
         match own(r as libc::c_int) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                // Before Linux 5.6: refuse a path that traverses /proc, /sys,
-                // or /dev at any symlink hop or at its resolved target.
-                check_no_virtual_fs_hops(path).map_err(|e| {
+                // Before Linux 5.6: descriptor-relative traversal blocks `/proc`,
+                // `/sys`, and `/dev` hops without a check-then-open TOCTOU while
+                // preserving genuine `ENOENT`/`EACCES` errors.
+                open_no_magiclinks_fallback(path, flags).map_err(|e| {
                     if e.raw_os_error() == Some(libc::ELOOP) {
                         not_regular()
                     } else {
                         e
                     }
-                })?;
-                let real = std::fs::canonicalize(path)?;
-                if [path, real.as_path()].iter().any(|p| {
-                    p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")
-                }) {
-                    return Err(not_regular());
-                }
-                // SAFETY: a NUL-terminated path; checked by own.
-                own(unsafe { libc::open(c.as_ptr(), flags) })?
+                })?
             }
             r => r?,
         }
@@ -2191,9 +2301,9 @@ mod tests {
             Err(ContextError::Refused(_))
         ));
 
-        let t = tmp("magiclink");
         #[cfg(target_os = "linux")]
         {
+            let t = tmp("magiclink");
             let link = t.0.join("hop");
             std::os::unix::fs::symlink("/proc/self/root/tmp", &link).unwrap();
             let err = Root::open(&link, None, &[]).unwrap_err();
@@ -2201,23 +2311,42 @@ mod tests {
                 matches!(err, ContextError::Io(_, _) | ContextError::Refused(_)),
                 "symlink through /proc/self/root must be refused, got {err:?}"
             );
+            // Relative and chained symlinks must also be refused by open_no_magiclinks_fallback.
+            let rel_link = t.0.join("rel-hop");
+            std::os::unix::fs::symlink("../../../../../../../../../../proc/self/root/tmp", &rel_link)
+                .unwrap();
+            assert_eq!(
+                open_no_magiclinks_fallback(&rel_link, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            let chain = t.0.join("chain-hop");
+            std::os::unix::fs::symlink(&rel_link, &chain).unwrap();
+            assert_eq!(
+                open_no_magiclinks_fallback(&chain, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            // Valid directory and regular file open cleanly via the fallback.
+            let ok_file = t.0.join("ok.df");
+            std::fs::write(&ok_file, b"FROM scratch\n").unwrap();
+            assert!(
+                open_no_magiclinks_fallback(&t.0, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .is_ok()
+            );
+            assert!(
+                open_no_magiclinks_fallback(&ok_file, libc::O_RDONLY | libc::O_CLOEXEC).is_ok()
+            );
+            // Genuine missing file preserves ENOENT.
+            assert_eq!(
+                open_no_magiclinks_fallback(&t.0.join("missing.df"), libc::O_RDONLY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
         }
-        // Relative and chained symlinks must also be caught by check_no_virtual_fs_hops.
-        let rel_link = t.0.join("rel-hop");
-        std::os::unix::fs::symlink("../../../../../../../../../../proc/self/root/tmp", &rel_link)
-            .unwrap();
-        assert_eq!(
-            check_no_virtual_fs_hops(&rel_link)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ELOOP)
-        );
-        let chain = t.0.join("chain-hop");
-        std::os::unix::fs::symlink(&rel_link, &chain).unwrap();
-        assert_eq!(
-            check_no_virtual_fs_hops(&chain).unwrap_err().raw_os_error(),
-            Some(libc::ELOOP)
-        );
     }
 
     #[test]
