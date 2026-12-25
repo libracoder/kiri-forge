@@ -2417,10 +2417,24 @@ fn run_standalone_build(
                     .unwrap_or("Dockerfile")
                     .to_owned();
                 let read_bounded = |target: &Path| -> io::Result<Vec<u8>> {
-                    let b = kiri_forge::context::read_as(
-                        None,
-                        target,
-                        kiri_forge::build::MAX_DOCKERFILE as u64,
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    // Standalone runs as the user, so `/dev/stdin` or `/dev/fd/N`
+                    // redirected from a regular file must still work; open non-blocking
+                    // with a regular-file check and cap reads at `MAX_DOCKERFILE + 1`.
+                    let f = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                        .open(target)?;
+                    if !f.metadata()?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        ));
+                    }
+                    let mut b = Vec::new();
+                    io::Read::read_to_end(
+                        &mut io::Read::take(f, (kiri_forge::build::MAX_DOCKERFILE as u64) + 1),
+                        &mut b,
                     )?;
                     if b.len() > kiri_forge::build::MAX_DOCKERFILE {
                         return Err(io::Error::new(
