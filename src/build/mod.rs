@@ -348,6 +348,7 @@ pub struct Built {
     pub steps: Vec<StepReport>,
     /// Step cache entries touched or produced during this build.
     pub cache_traces: Vec<crate::cache::ExportedTrace>,
+    pub cache_mount_ids: Vec<String>,
     /// Uncompressed layer diff_ids of the exported image, bottom first.
     pub layer_diff_ids: Vec<Digest>,
     /// All unique layer diff_ids across every built stage.
@@ -420,7 +421,7 @@ impl Drop for RemoveOnDrop {
 
 fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>, on_event: &mut dyn FnMut(Event<'_>)) -> Result<Outcome, BuildError> {
     let began = Instant::now();
-    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), exported_stages: Default::default(), traces: Default::default(), cancel: opts.cancel.clone() };
+    let seed = Seed { ports, opts, context, context_view: None, epoch: None, pruned: Default::default(), vertex: Default::default(), stages: HashMap::new(), resolved: Default::default(), announced: Default::default(), from_cached: Default::default(), exported_stages: Default::default(), traces: Default::default(), cache_mount_ids: Default::default(), cancel: opts.cancel.clone() };
     let mut d = seed.driver(on_event);
     // BuildKit's limit on the Dockerfile, the gRPC message size it would
     // be read in (dockerui readfile.go).
@@ -598,7 +599,8 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
         }
     }
     let cache_traces = d.traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, layer_diff_ids, all_layer_diff_ids, unexported_stages }))
+    let cache_mount_ids = d.cache_mount_ids.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    Ok(Outcome::Built(Built { id, steps: d.reports, cache_traces, cache_mount_ids, layer_diff_ids, all_layer_diff_ids, unexported_stages }))
 }
 
 /// BuildKit's limit on a Dockerfile (dockerui readfile.go): a caller
@@ -874,6 +876,7 @@ struct Seed<'a> {
     from_cached: Arc<Mutex<std::collections::HashSet<usize>>>,
     exported_stages: Arc<std::collections::HashSet<usize>>,
     traces: Arc<Mutex<Vec<crate::cache::ExportedTrace>>>,
+    cache_mount_ids: Arc<Mutex<std::collections::BTreeSet<String>>>,
     cancel: ports::Cancel,
 }
 
@@ -906,6 +909,7 @@ impl<'a> Seed<'a> {
             from_cached: self.from_cached,
             exported_stages: self.exported_stages,
             traces: self.traces,
+            cache_mount_ids: self.cache_mount_ids,
             current_stage: None,
             cancel: self.cancel,
             ignore_cache: false,
@@ -951,6 +955,7 @@ struct Driver<'a, 'e> {
     exported_stages: Arc<std::collections::HashSet<usize>>,
     /// Step cache records touched or created during this build.
     traces: Arc<Mutex<Vec<crate::cache::ExportedTrace>>>,
+    cache_mount_ids: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Index of the stage currently executing steps.
     current_stage: Option<usize>,
     /// The build's cancel, or that of the stages built beside this one.
@@ -1129,7 +1134,7 @@ impl<'a> Driver<'a, '_> {
     }
 
     fn seed(&self, cancel: &ports::Cancel) -> Seed<'a> {
-        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), exported_stages: Arc::clone(&self.exported_stages), traces: Arc::clone(&self.traces), cancel: cancel.clone() }
+        Seed { ports: self.ports, opts: self.opts, context: self.context, context_view: self.context_view.clone(), epoch: self.epoch, pruned: Arc::clone(&self.pruned), vertex: Arc::clone(&self.vertex), stages: HashMap::new(), resolved: Arc::clone(&self.resolved), announced: Arc::clone(&self.announced), from_cached: Arc::clone(&self.from_cached), exported_stages: Arc::clone(&self.exported_stages), traces: Arc::clone(&self.traces), cache_mount_ids: Arc::clone(&self.cache_mount_ids), cancel: cancel.clone() }
     }
 
     /// Announces the target's vertexes as BuildKit's solver loads them:
@@ -1521,6 +1526,14 @@ impl<'a> Driver<'a, '_> {
                 StepInput::Copy { instruction: inputs, files: Digest::of(sums.as_bytes()) }
             }
         };
+        if let plan::Op::Run(run) = op {
+            for mount in &run.mounts {
+                if let plan::MountKind::Cache { id, .. } = &mount.kind {
+                    let id = self.effective_cache_id(plan, mount, id)?;
+                    self.cache_mount_ids.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+                }
+            }
+        }
         let key = step_key(&st.key, &input);
         let began = Instant::now();
         let found = if self.opts.no_cache || self.ignore_cache {
@@ -2129,6 +2142,23 @@ impl<'a> Driver<'a, '_> {
         }
     }
 
+    fn effective_cache_id(&mut self, plan: &plan::Plan, mount: &plan::Mount, id: &str) -> Result<String, Stop> {
+        let (base, prepared) = match &mount.from {
+            plan::Source::Prepared { base, .. } => (&**base, true),
+            source => (source, false),
+        };
+        let seeded = match base {
+            plan::Source::Stage(index) => self.stages.get(index).is_some_and(|s| !s.layers.is_empty()),
+            plan::Source::Scratch => false,
+            _ => false,
+        };
+        let mut id = self.cache_id(id);
+        if prepared || seeded {
+            id = format!("{id}:{}", self.source_key(plan, &mount.from, &mount.selector)?);
+        }
+        Ok(id)
+    }
+
     /// The RUN's mounts as the step runner takes them.
     fn mounts(&mut self, plan: &plan::Plan, r: &plan::Run) -> Result<Vec<ports::Mount>, Stop> {
         let mut out = Vec::new();
@@ -2167,10 +2197,7 @@ impl<'a> Driver<'a, '_> {
                     // BuildKit keys a cache by its id and the ref it starts
                     // from (getRefCacheDir: `id:ref`): with uid=, gid=, mode=
                     // or from= it is another cache than the plain one.
-                    let mut id = self.cache_id(id);
-                    if perms.is_some() || seed.is_some() {
-                        id = format!("{id}:{}", self.source_key(plan, &m.from, &m.selector)?);
-                    }
+                    let id = self.effective_cache_id(plan, m, id)?;
                     // --no-cache empties each cache once, before its first use.
                     let prune_first = self.opts.no_cache && self.pruned.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
                     let sharing = match sharing {

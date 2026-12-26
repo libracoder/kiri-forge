@@ -80,8 +80,8 @@ Options:
       --secret list              Secret to expose to the build (id=x,src=path or id=x,env=VAR)
       --ssh list                 SSH agent socket to expose (default|<id>[=<socket>])
       --build-context list       Additional build contexts (name=docker-image://ref, name=URL, name=path)
-      --cache-from list          External cache sources (type=local,src=dir or type=registry,ref=ref)
-      --cache-to list            Cache export destinations (type=local,dest=dir[,mode=min|max], type=inline, type=registry,ref=ref)
+      --cache-from list          External cache sources (type=local,src=dir, type=registry,ref=ref, type=gha[,scope=name])
+      --cache-to list            Cache export destinations (type=local, type=inline, type=registry, type=gha[,scope=name,mode=min|max])
   -o, --output string            Output destination:
                                    type=oci,dest=<file.tar>
                                    type=tar,dest=<file.tar>
@@ -2000,6 +2000,7 @@ fn build_in_kiri(
         platforms,
         tags: tags.to_vec(),
         cache: None,
+        mounts: None,
     }))
 }
 
@@ -2183,7 +2184,7 @@ fn run_standalone_build(
     store.set_lazy_layers(cli.push && !local_output);
     // Only an upload needs a base blob again, byte for byte.
     store.set_keep_originals(
-        cli.push || cli.cache_to.iter().any(|c| matches!(c, CacheExportSpec::Registry { .. })),
+        cli.push || cli.cache_to.iter().any(|c| matches!(c, CacheExportSpec::Registry { .. } | CacheExportSpec::Gha { .. })),
     );
     let cache = match StepCache::open(&state_paths.steps) {
         Ok(c) => c,
@@ -2224,6 +2225,19 @@ fn run_standalone_build(
             Err(code) => return Err(code),
         }
     }
+    for spec in &cli.cache_to {
+        if let CacheExportSpec::Gha { options, ignore_error, .. } = spec
+            && let Err(e) = options.resolve()
+        {
+            if *ignore_error {
+                if !cli.quiet { eprintln!("WARNING: GitHub cache export unavailable: {e}"); }
+            } else {
+                eprintln!("ERROR: GitHub cache export unavailable: {e}");
+                return Err(1);
+            }
+        }
+    }
+
     let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)))
         .with_always_pull(cli.pull);
 
@@ -2240,10 +2254,34 @@ fn run_standalone_build(
             .collect()
     };
 
+    let daemon_client = if let Some(sock) = &load_into_socket {
+        Some(UnixHttpClient::new(sock.clone(), work.clone()))
+    } else if !cli.standalone {
+        discover_engine_socket_or_wake()
+            .map(|s| UnixHttpClient::new(s, work.clone()))
+            .filter(UnixHttpClient::ping)
+    } else {
+        None
+    };
+    let mount_cache_engine = cfg!(not(target_os = "linux")) || daemon_client.is_some() && !local_steps_only;
+
     // Import external caches (`--cache-from`) before solving any build steps.
     let mut pending_remote_layers = HashMap::new();
     for spec in &cli.cache_from {
         match spec {
+            CacheImportSpec::Gha { options, ignore_error } => {
+                let result = options.resolve().and_then(|backend| Arc::new(backend).import(
+                    &store, &cache, &mut pending_remote_layers, &state_paths.mounts_cache, &work, mount_cache_engine,
+                ));
+                if let Err(e) = result {
+                    if *ignore_error {
+                        if !cli.quiet { eprintln!("WARNING: failed to import GitHub cache: {e}"); }
+                    } else {
+                        eprintln!("ERROR: failed to import GitHub cache: {e}");
+                        return Err(1);
+                    }
+                }
+            }
             CacheImportSpec::Local {
                 src, ignore_error, ..
             } => match import_cache_from_local_for_platforms(src, &store, &cache, &import_platforms) {
@@ -2318,16 +2356,6 @@ fn run_standalone_build(
         Arc::clone(&store) as Arc<dyn LayerStore>
     } else {
         Arc::new(LazyCacheStore::new(Arc::clone(&store), pending_remote_layers))
-    };
-
-    let daemon_client = if let Some(sock) = &load_into_socket {
-        Some(UnixHttpClient::new(sock.clone(), work.clone()))
-    } else if !cli.standalone {
-        discover_engine_socket_or_wake()
-            .map(|s| UnixHttpClient::new(s, work.clone()))
-            .filter(UnixHttpClient::ping)
-    } else {
-        None
     };
 
     let ssh_sockets = if cli.ssh.is_empty() {
@@ -2527,6 +2555,7 @@ fn run_standalone_build(
     let mut built_ids = Vec::with_capacity(target_platforms.len());
     let mut per_platform_annotations = Vec::with_capacity(target_platforms.len());
     let mut combined_cache = CacheBuildData::default();
+    let mut cache_mount_ids = BTreeSet::new();
 
     pre_resolve_from_images(
         &dockerfile_bytes,
@@ -2679,6 +2708,7 @@ fn run_standalone_build(
         }
         per_platform_annotations.push(ann);
         combined_cache.traces.extend(built.cache_traces);
+        cache_mount_ids.extend(built.cache_mount_ids);
         for d in built.layer_diff_ids {
             if !combined_cache.target_layers.contains(&d) {
                 combined_cache.target_layers.push(d);
@@ -2706,6 +2736,7 @@ fn run_standalone_build(
         platforms: target_platforms,
         tags: normalized_tags,
         cache: Some(combined_cache),
+        mounts: Some((state_paths.mounts_cache, mount_cache_engine, cache_mount_ids.into_iter().collect())),
     };
     finish_standalone_build(cli, store, reg_client, work, built, load_into_socket)
 }
@@ -2720,6 +2751,7 @@ struct BuiltImages {
     tags: Vec<String>,
     /// What `--cache-to` exports; `None` skips `--cache-to`.
     cache: Option<CacheBuildData>,
+    mounts: Option<(PathBuf, bool, Vec<String>)>,
 }
 
 fn finish_standalone_build(
@@ -2736,6 +2768,7 @@ fn finish_standalone_build(
         platforms: target_platforms,
         tags: normalized_tags,
         cache,
+        mounts,
     } = built;
     let multi_platform = built_ids.len() > 1;
     let cache_to = if cache.is_some() { &cli.cache_to[..] } else { &[] };
@@ -2912,6 +2945,20 @@ fn finish_standalone_build(
     // Export build cache (`--cache-to`).
     for spec in cache_to {
         match spec {
+            CacheExportSpec::Gha { options, mode, ignore_error } => {
+                let result = options.resolve().and_then(|backend| {
+                    let (root, engine, ids) = mounts.as_ref().ok_or_else(|| kiri_forge::ports::Error::Refused("mount cache state is unavailable".into()))?;
+                    backend.export(*mode, &combined_cache, &store, (root, &work), ids, *engine)
+                });
+                if let Err(e) = result {
+                    if *ignore_error {
+                        if !cli.quiet { eprintln!("WARNING: failed to export GitHub cache: {e}"); }
+                    } else {
+                        eprintln!("ERROR: failed to export GitHub cache: {e}");
+                        return Err(1);
+                    }
+                }
+            }
             CacheExportSpec::Local {
                 dest,
                 mode,
