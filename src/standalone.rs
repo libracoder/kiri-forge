@@ -117,6 +117,25 @@ fn verify_layers_env() -> bool {
     )
 }
 
+/// Version stamp of a store index file: a rewrite of the same size with a
+/// restored mtime still gets a new inode, so it cannot pass for the file this
+/// store already merged. A stale read stays harmless: writers re-check that
+/// each layer file exists under `store.lock` before keeping its entry.
+fn file_stamp(meta: &fs::Metadata) -> (i64, i64, u64, u64) {
+    (meta.mtime(), meta.mtime_nsec(), meta.len(), meta.ino())
+}
+
+/// Reads `layers.index`. Under `cfg(test)` it counts reads so the index-merge
+/// benchmark can show how often a lookup re-reads the whole file.
+fn read_layers_index(path: &Path) -> io::Result<String> {
+    #[cfg(test)]
+    INDEX_FILE_READS.fetch_add(1, Ordering::Relaxed);
+    fs::read_to_string(path)
+}
+
+#[cfg(test)]
+static INDEX_FILE_READS: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct EphemeralLayer {
@@ -142,6 +161,12 @@ pub struct LocalStore {
     root: PathBuf,
     index: Arc<Mutex<BTreeSet<Digest>>>,
     stats: Arc<Mutex<HashMap<Digest, LayerStat>>>,
+    /// File version (mtime seconds, mtime nanos, length, inode) of
+    /// `layers.index` the in-memory `index` already contains; `None` until the
+    /// first merge.
+    index_merged: Mutex<Option<(i64, i64, u64, u64)>>,
+    /// Same stamp cache for `layers.stats`.
+    stats_merged: Mutex<Option<(i64, i64, u64, u64)>>,
     removed: Arc<Mutex<BTreeSet<Digest>>>,
     dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
@@ -336,20 +361,34 @@ impl LocalStore {
         };
         sweep_stale_sandboxes(&root.join("sandboxes"), "step-");
         sweep_stale_sandboxes(&root.join("tmp"), "step-upper-");
+        // Stamps are taken before the reads: if another process writes in
+        // between, the next merge sees a newer stamp and reads again instead
+        // of skipping that write.
+        let index_path = root.join("layers.index");
+        let index_stamp = fs::metadata(&index_path)
+            .ok()
+            .map(|m| file_stamp(&m));
         let mut index = BTreeSet::new();
-        match fs::read_to_string(root.join("layers.index")) {
+        let mut index_merged = None;
+        match read_layers_index(&index_path) {
             Ok(text) => {
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
                     if let Ok(d) = Digest::parse(line.trim()) {
                         index.insert(d);
                     }
                 }
+                index_merged = index_stamp;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        let stats_path = root.join("layers.stats");
+        let stats_stamp = fs::metadata(&stats_path)
+            .ok()
+            .map(|m| file_stamp(&m));
         let mut stats = HashMap::new();
-        if let Ok(text) = fs::read_to_string(root.join("layers.stats")) {
+        let mut stats_merged = None;
+        if let Ok(text) = fs::read_to_string(&stats_path) {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 if let Some((d, st)) = LayerStat::parse(line)
                     && index.contains(&d)
@@ -357,11 +396,14 @@ impl LocalStore {
                     stats.insert(d, st);
                 }
             }
+            stats_merged = stats_stamp;
         }
         Ok(LocalStore {
             root: root.to_path_buf(),
             index: Arc::new(Mutex::new(index)),
             stats: Arc::new(Mutex::new(stats)),
+            index_merged: Mutex::new(index_merged),
+            stats_merged: Mutex::new(stats_merged),
             removed: Arc::new(Mutex::new(BTreeSet::new())),
             dirty: Arc::new(AtomicBool::new(false)),
             images: Mutex::new(HashMap::new()),
@@ -391,6 +433,87 @@ impl LocalStore {
 
     fn is_lazy(&self) -> bool {
         self.lazy_layers.load(Ordering::Relaxed)
+    }
+
+    /// Merges `<root>/layers.index` into `index` unless this store already saw
+    /// that exact file version. The caller holds the `index` lock.
+    fn merge_index_from_disk(&self, index: &mut BTreeSet<Digest>) -> io::Result<()> {
+        let path = self.root.join("layers.index");
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let stamp = file_stamp(&meta);
+        let mut merged = self.index_merged.lock().unwrap_or_else(|e| e.into_inner());
+        if *merged == Some(stamp) {
+            return Ok(());
+        }
+        match read_layers_index(&path) {
+            Ok(text) => {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(d) = Digest::parse(line.trim()) {
+                        index.insert(d);
+                    }
+                }
+                *merged = Some(stamp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Merges `<root>/layers.stats` into `stats` (only for digests in `index`)
+    /// unless this store already saw that exact file version.
+    fn merge_stats_from_disk(
+        &self,
+        stats: &mut HashMap<Digest, LayerStat>,
+        index: &BTreeSet<Digest>,
+    ) -> io::Result<()> {
+        let path = self.root.join("layers.stats");
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let stamp = file_stamp(&meta);
+        let mut merged = self.stats_merged.lock().unwrap_or_else(|e| e.into_inner());
+        if *merged == Some(stamp) {
+            return Ok(());
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((d, st)) = LayerStat::parse(line)
+                        && index.contains(&d)
+                    {
+                        stats.entry(d).or_insert(st);
+                    }
+                }
+                *merged = Some(stamp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Records the version this store just wrote, so the next merge neither
+    /// reads its own write back nor mistakes a foreign one for it. Writers
+    /// hold `store.lock`, so no other process writes between the two stats.
+    fn note_index_written(&self) {
+        let stamp = fs::metadata(self.root.join("layers.index"))
+            .ok()
+            .map(|m| file_stamp(&m));
+        *self.index_merged.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+    }
+
+    fn note_stats_written(&self) {
+        let stamp = fs::metadata(self.root.join("layers.stats"))
+            .ok()
+            .map(|m| file_stamp(&m));
+        *self.stats_merged.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }
 
     /// Retains the registry representation independently of the uncompressed tar.
@@ -466,31 +589,48 @@ impl LocalStore {
     /// Adds a registry-backed layer's tar to the store. A layer not fetched yet
     /// is unpacked and verified as it downloads.
     pub(crate) fn materialize_layer(&self, diff_id: &Digest) -> Result<(), Error> {
-        if self.find_layer(diff_id)?.is_some() { return Ok(()); }
-        let Some(layer) = self.original_layer(diff_id) else { return Ok(()); };
+        self.materialize_layer_tee(diff_id, &mut io::sink())
+            .map(|_| ())
+    }
+
+    /// [`Self::materialize_layer`], also copying the tar into `out` as it is
+    /// stored, so the bytes are written once and never read back. Returns
+    /// `true` when the layer was materialized (and copied to `out`), or
+    /// `false` when it was already in the store (`out` is left untouched).
+    pub(crate) fn materialize_layer_tee(
+        &self,
+        diff_id: &Digest,
+        out: &mut dyn Write,
+    ) -> Result<bool, Error> {
+        if self.find_layer(diff_id)?.is_some() { return Ok(false); }
+        let Some(layer) = self.original_layer(diff_id) else { return Ok(false); };
         let lock = self.blob_lock(&layer.digest);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.find_layer(diff_id)?.is_some() { return Ok(()); }
+        if self.find_layer(diff_id)?.is_some() { return Ok(false); }
         let path = self.original_path(&layer)?;
         if path.is_file() {
-            self.import_layer(diff_id, &mut |out| {
-                crate::registry::stream_verify_and_decompress_layer(File::open(&path)?, &layer, out)
+            self.import_layer(diff_id, &mut |w| {
+                let mut tee = TeeWriter { store: w, caller: &mut *out };
+                crate::registry::stream_verify_and_decompress_layer(File::open(&path)?, &layer, &mut tee)
             })?;
-            return Ok(());
+            return Ok(true);
         }
         let remote = self.remote_layer(&layer)?;
         if !self.keep_originals.load(Ordering::Relaxed) {
-            self.import_layer(diff_id, &mut |out| {
-                remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut io::sink(), out)
+            self.import_layer(diff_id, &mut |w| {
+                let mut tee = TeeWriter { store: w, caller: &mut *out };
+                remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut io::sink(), &mut tee)
             })?;
-            return Ok(());
+            return Ok(true);
         }
         let (tmp, mut file) = crate::private::file(&self.root.join("compressed"), "original")?;
-        self.import_layer(diff_id, &mut |out| {
-            remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut file, out)
+        self.import_layer(diff_id, &mut |w| {
+            let mut tee = TeeWriter { store: w, caller: &mut *out };
+            remote.backend.fetch_layer_keeping(&remote.reference, &layer, &mut file, &mut tee)
         })?;
         file.sync_all()?;
-        self.keep_original(&layer, tmp.path(), &path)
+        self.keep_original(&layer, tmp.path(), &path)?;
+        Ok(true)
     }
 
     /// Root directory of this [`LocalStore`] on disk.
@@ -551,29 +691,14 @@ impl LocalStore {
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(d) = Digest::parse(line.trim())
-                    && !rem.contains(&d)
-                    && Self::layer_path_in(&self.root, &d).is_file()
-                {
-                    idx.insert(d);
-                }
-            }
-        }
-        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Some((d, st)) = LayerStat::parse(line)
-                    && idx.contains(&d)
-                    && !sts.contains_key(&d)
-                {
-                    sts.insert(d, st);
-                }
-            }
-        }
+        self.merge_index_from_disk(&mut idx)?;
+        idx.retain(|d| !rem.contains(d) && Self::layer_path_in(&self.root, d).is_file());
+        self.merge_stats_from_disk(&mut sts, &idx)?;
         sts.retain(|d, _| idx.contains(d));
         Self::write_index_in(&self.root, &idx)?;
         Self::write_stats_in(&self.root, &sts)?;
+        self.note_index_written();
+        self.note_stats_written();
         rem.clear();
         self.dirty.store(false, Ordering::Release);
         for d in [&self.root, &self.root.join("layers")] {
@@ -642,29 +767,14 @@ impl LocalStore {
                 let _ = fs::remove_file(e.path());
             }
         }
-        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(d) = Digest::parse(line.trim())
-                    && !removed_set.contains(&d)
-                    && Self::layer_path_in(&self.root, &d).is_file()
-                {
-                    index.insert(d);
-                }
-            }
-        }
-        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Some((d, st)) = LayerStat::parse(line)
-                    && index.contains(&d)
-                    && !stats.contains_key(&d)
-                {
-                    stats.insert(d, st);
-                }
-            }
-        }
+        self.merge_index_from_disk(&mut index)?;
+        index.retain(|d| !removed_set.contains(d) && Self::layer_path_in(&self.root, d).is_file());
+        self.merge_stats_from_disk(&mut stats, &index)?;
         stats.retain(|d, _| index.contains(d));
         self.write_index(&index)?;
         self.write_stats(&stats)?;
+        self.note_index_written();
+        self.note_stats_written();
         removed_set.clear();
         self.dirty.store(false, Ordering::Release);
         for d in [&self.root, &self.root.join("layers")] {
@@ -972,13 +1082,7 @@ impl LocalStore {
         if index.contains(&d) {
             return Ok(d);
         }
-        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(parsed) = Digest::parse(line.trim()) {
-                    index.insert(parsed);
-                }
-            }
-        }
+        let _ = self.merge_index_from_disk(&mut index);
         if index.contains(&d) {
             Ok(d)
         } else {
@@ -1212,23 +1316,16 @@ impl LayerStore for LocalStore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(diff_id);
-            if !intentionally_removed
-                && let Ok(text) = fs::read_to_string(self.root.join("layers.index"))
-            {
+            if !intentionally_removed {
                 let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    if let Ok(parsed) = Digest::parse(line.trim()) {
-                        index.insert(parsed);
-                    }
-                }
                 has = index.contains(diff_id);
-            }
-            if has && let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    if let Some((d, st)) = LayerStat::parse(line) {
-                        stats.entry(d).or_insert(st);
-                    }
+                if !has {
+                    let _ = self.merge_index_from_disk(&mut index);
+                    has = index.contains(diff_id);
+                }
+                if has {
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self.merge_stats_from_disk(&mut stats, &index);
                 }
             }
         }
@@ -1797,6 +1894,25 @@ impl<W: Write> Write for HashingWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// Writes to `store` and copies the accepted bytes to `caller`.
+struct TeeWriter<'a> {
+    store: &'a mut dyn Write,
+    caller: &'a mut dyn Write,
+}
+
+impl Write for TeeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.store.write(buf)?;
+        self.caller.write_all(&buf[..n])?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.store.flush()?;
+        self.caller.flush()
     }
 }
 
@@ -3827,18 +3943,40 @@ impl UnixHttpClient {
             let p = files
                 .get(rel)
                 .ok_or_else(|| Error::Mismatch(format!("{reference}: missing layer {rel}")))?;
-            let bytes = fs::read(p)?;
-            // `docker save` layers may be plain tar or gzip-compressed.
-            let tar_path = if bytes.starts_with(&[0x1f, 0x8b]) {
+            // One pass over the layer, hashing as it goes: `docker save`
+            // layers may be plain tar or gzip-compressed, decided by the
+            // first two bytes. A compressed layer is unpacked to a file,
+            // which the store then reads; a whole layer is never held.
+            let mut src = File::open(p)?;
+            let mut magic = [0u8; 2];
+            let n = src.read(&mut magic)?;
+            src.seek(io::SeekFrom::Start(0))?;
+            let mut hash = Sha256::new();
+            let mut bytes = 0u64;
+            let mut copy = |from: &mut dyn Read, to: &mut dyn Write| -> io::Result<()> {
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = from.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    to.write_all(&buf[..n])?;
+                    hash.update(&buf[..n]);
+                    bytes += n as u64;
+                }
+                Ok(())
+            };
+            let tar_path = if n == 2 && magic == [0x1f, 0x8b] {
                 let unpacked = unpack_dir.join(format!("unpacked-{}.tar", diff_id.hex()));
                 let mut out = File::create(&unpacked)?;
-                io::copy(&mut MultiGzDecoder::new(bytes.as_slice()), &mut out)?;
+                copy(&mut MultiGzDecoder::new(&mut src), &mut out)?;
                 unpacked
             } else {
+                copy(&mut src, &mut io::sink())?;
                 p.clone()
             };
-            let size = fs::metadata(&tar_path)?.len();
-            let digest = Digest::of(&fs::read(&tar_path)?);
+            let size = bytes;
+            let digest = Digest::from_hash(&hash.finalize());
             layer_files.insert(digest.to_string(), tar_path);
             layers.push(LayerBlob {
                 digest,
@@ -4165,14 +4303,22 @@ impl UnixHttpClient {
         let upper = work.join(format!("docker-step-{n}.upper"));
         fs::create_dir_all(&upper)?;
         if !modified_or_added.is_empty() {
-            let exp = self.request(
+            // The export can be as large as the container's whole file
+            // system, so it goes to a file as it comes and is unpacked from
+            // there, never held in memory whole. The spool removes the file
+            // when it goes.
+            let (spool, mut spool_file) = crate::private::file(work, "docker-step-export")?;
+            let status = self.request_to(
                 "GET",
                 &format!("/containers/{cid}/export"),
                 "application/json",
                 &[],
+                None,
+                &mut spool_file,
             )?;
-            if (200..300).contains(&exp.status) {
-                let mut archive = tar::Archive::new(exp.body.as_slice());
+            drop(spool_file);
+            if (200..300).contains(&status) {
+                let mut archive = tar::Archive::new(BufReader::new(File::open(spool.path())?));
                 for entry in archive.entries()? {
                     let mut entry = entry?;
                     let rel = entry
@@ -4217,27 +4363,11 @@ impl UnixHttpClient {
         if !(200..300).contains(&status) {
             return Ok(());
         }
-        let mut raw = Vec::new();
-        read_http_body(&mut r, &headers, &mut raw)?;
-        let mut at = 0usize;
-        while at + 8 <= raw.len() {
-            let kind = raw[at];
-            let frame_len =
-                u32::from_be_bytes([raw[at + 4], raw[at + 5], raw[at + 6], raw[at + 7]]) as usize;
-            if at + 8 + frame_len > raw.len() {
-                break;
-            }
-            let payload = &raw[at + 8..at + 8 + frame_len];
-            output(
-                if kind == 1 {
-                    Stream::Stdout
-                } else {
-                    Stream::Stderr
-                },
-                payload,
-            );
-            at += 8 + frame_len;
-        }
+        let mut sink = FrameSink {
+            pending: Vec::new(),
+            output,
+        };
+        read_http_body(&mut r, &headers, &mut sink)?;
         Ok(())
     }
 
@@ -4309,12 +4439,11 @@ impl UnixHttpClient {
     /// (`GET /images/{reference}/get`), and records it there under `names`.
     /// The archive goes to a file in a folder of its own in this client's
     /// work folder as it comes, so it is never in memory whole, and is
-    /// unpacked into files there; the unpack then reads each layer into
-    /// memory whole, one layer at a time (a compressed layer together with
-    /// its uncompressed copy), so the memory it takes grows with the largest
-    /// layer. The folder is removed once the layers are in `store`. Returns
-    /// the image's id, the digest of its config, which is the id the engine
-    /// gives it.
+    /// unpacked into files there; each layer is read once, hashed as it is
+    /// read and, when compressed, unpacked to a file, so the memory it
+    /// takes does not grow with the size of a layer. The folder is removed
+    /// once the layers are in `store`. Returns the image's id, the digest of
+    /// its config, which is the id the engine gives it.
     pub fn import_engine_image(
         &self,
         reference: &str,
@@ -4652,6 +4781,50 @@ fn send_one_byte_fd(sock: &UnixStream, byte: u8, fd: Option<RawFd>) -> io::Resul
 
 // ---- HTTP/1.1 parsing helpers ----
 
+/// Cuts the Docker multiplexed log frames (`8-byte header, then payload`)
+/// out of a body as it streams by, handing each payload to `output` and
+/// keeping at most one unfinished frame: the memory it takes does not grow
+/// with the step's output. A frame cut short by the end of the body is
+/// dropped, as it was when the whole body was read first.
+struct FrameSink<'a> {
+    pending: Vec<u8>,
+    output: &'a mut dyn FnMut(Stream, &[u8]),
+}
+
+impl io::Write for FrameSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        let mut at = 0usize;
+        while self.pending.len() - at >= 8 {
+            let len = u32::from_be_bytes([
+                self.pending[at + 4],
+                self.pending[at + 5],
+                self.pending[at + 6],
+                self.pending[at + 7],
+            ]) as usize;
+            if self.pending.len() - at < 8 + len {
+                break;
+            }
+            let kind = self.pending[at];
+            (self.output)(
+                if kind == 1 {
+                    Stream::Stdout
+                } else {
+                    Stream::Stderr
+                },
+                &self.pending[at + 8..at + 8 + len],
+            );
+            at += 8 + len;
+        }
+        self.pending.drain(..at);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn read_http_headers(r: &mut impl BufRead) -> io::Result<(u16, BTreeMap<String, String>)> {
     let mut line = String::new();
     r.read_line(&mut line)?;
@@ -4764,6 +4937,60 @@ mod tests {
         h.set_cksum();
         b.append_data(&mut h, path, data).unwrap();
         b.into_inner().unwrap()
+    }
+
+    /// `left` bytes of `byte`, read without ever holding them: a big tar
+    /// entry is built and sent from streams, so a measurement sees the
+    /// memory of the code under test, not of the test's own data.
+    struct Fill {
+        left: u64,
+        byte: u8,
+    }
+    impl Fill {
+        fn new(left: u64, byte: u8) -> Self {
+            Fill { left, byte }
+        }
+    }
+    impl Read for Fill {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (buf.len() as u64).min(self.left) as usize;
+            buf[..n].fill(self.byte);
+            self.left -= n as u64;
+            Ok(n)
+        }
+    }
+
+    /// Appends one entry of `size` bytes (from [`Fill`]) to `b`.
+    fn append_fill_entry(b: &mut tar::Builder<impl Write>, name: &str, size: u64, byte: u8) {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(size);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, Fill::new(size, byte)).unwrap();
+    }
+
+    /// The peak resident set of this process so far (VmHWM), in KiB.
+    fn hwm_kib() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The peak resident set of this process so far (ru_maxrss), in KiB.
+    fn max_rss_kib() -> u64 {
+        let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage fills a rusage we own; the pointer is valid.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        // SAFETY: getrusage succeeded, so it initialized the struct.
+        let ru = unsafe { ru.assume_init() };
+        ru.ru_maxrss as u64
     }
 
     #[test]
@@ -4914,6 +5141,68 @@ mod tests {
         }
     }
 
+    /// Another process rewriting `layers.index` to the same length with the
+    /// old mtime restored must still be noticed: the inode is part of the
+    /// stamp, so this store does not overwrite the rewrite with its stale view.
+    #[test]
+    fn a_same_size_same_mtime_index_rewrite_is_merged_by_inode() {
+        let dir = TempDir::new("index-ino");
+        let store_path = dir.0.join("store");
+        let s1 = LocalStore::open(&store_path).unwrap();
+        let tar_a = minimal_tar("a.txt", b"a");
+        let a = Digest::of(&tar_a);
+        s1.import_layer(&a, &mut |out| {
+            out.write_all(&tar_a)?;
+            Ok(())
+        })
+        .unwrap();
+        s1.flush().unwrap();
+
+        let index_path = store_path.join("layers.index");
+        let before_meta = fs::metadata(&index_path).unwrap();
+        let before = file_stamp(&before_meta);
+        let before_mtime = before_meta.modified().unwrap();
+        let s2 = LocalStore::open(&store_path).unwrap();
+
+        // s1 gets a second layer but does not flush; the index on disk is
+        // replaced atomically (a new inode) by one naming that layer instead,
+        // keeping its length and restoring its mtime.
+        let tar_b = minimal_tar("b.txt", b"b");
+        let b = Digest::of(&tar_b);
+        s1.import_layer(&b, &mut |out| {
+            out.write_all(&tar_b)?;
+            Ok(())
+        })
+        .unwrap();
+        let tmp = store_path.join("layers.index.tmp");
+        fs::write(&tmp, format!("{b}\n")).unwrap();
+        fs::rename(&tmp, &index_path).unwrap();
+        File::options()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before_mtime))
+            .unwrap();
+        let after = file_stamp(&fs::metadata(&index_path).unwrap());
+        assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2), "same mtime and length");
+        assert_ne!(after.3, before.3, "an atomic rewrite is a new inode");
+
+        // s2 flushes a layer of its own: it must merge the rewrite, not
+        // write its stale view over it.
+        let tar_c = minimal_tar("c.txt", b"c");
+        let c = Digest::of(&tar_c);
+        s2.import_layer(&c, &mut |out| {
+            out.write_all(&tar_c)?;
+            Ok(())
+        })
+        .unwrap();
+        s2.flush().unwrap();
+
+        let s3 = LocalStore::open(&store_path).unwrap();
+        assert!(s3.find_layer(&b).unwrap().is_some(), "the other process's record must survive");
+        assert!(s3.find_layer(&c).unwrap().is_some());
+    }
+
     #[test]
     fn sweep_stale_sandboxes_respects_flock() {
         let dir = TempDir::new("m3-flock");
@@ -4989,6 +5278,61 @@ mod tests {
     }
 
     #[test]
+    fn unpack_daemon_image_tar_reads_gzipped_and_plain_layers() {
+        let dir = TempDir::new("unpack-daemon");
+        let client = UnixHttpClient::new(dir.0.join("sock"), dir.0.clone());
+        let plain = minimal_tar("plain.txt", b"plain layer");
+        let gz_tar = minimal_tar("gz.txt", b"the gzipped layer, unreeled");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&gz_tar).unwrap();
+        let gz = gz.finish().unwrap();
+        let diff_plain = Digest::of(&plain);
+        let diff_gz = Digest::of(&gz_tar);
+        let config = serde_json::to_vec(&json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [diff_plain.as_str(), diff_gz.as_str()]},
+        }))
+        .unwrap();
+        let config_path = format!("blobs/sha256/{}", Digest::of(&config).hex());
+        let plain_rel = format!("blobs/sha256/{}", diff_plain.hex());
+        let gz_rel = format!("blobs/sha256/{}.gz", Digest::of(&gz).hex());
+        let manifest = serde_json::to_vec(&json!([{
+            "Config": config_path,
+            "RepoTags": [],
+            "Layers": [plain_rel, gz_rel],
+        }]))
+        .unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("manifest.json", manifest.as_slice()),
+            (config_path.as_str(), config.as_slice()),
+            (plain_rel.as_str(), plain.as_slice()),
+            (gz_rel.as_str(), gz.as_slice()),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, name, data).unwrap();
+        }
+        let archive = b.into_inner().unwrap();
+
+        let image = client.unpack_daemon_image_tar("gzip:test", archive.as_slice()).unwrap();
+        let got: Vec<&str> = image.resolved.layers.iter().map(|l| l.digest.as_str()).collect();
+        assert_eq!(
+            got,
+            [diff_plain.as_str(), diff_gz.as_str()],
+            "the digest is of each layer's uncompressed tar"
+        );
+        assert_eq!(image.resolved.layers[0].size, plain.len() as u64);
+        assert_eq!(image.resolved.layers[1].size, gz_tar.len() as u64);
+        let gz_file = image.layer_files.get(diff_gz.as_str()).unwrap();
+        assert_eq!(fs::read(gz_file).unwrap(), gz_tar, "the gzipped layer was unpacked whole");
+    }
+
+    #[test]
     fn discover_engine_socket_honors_docker_context_and_skips_dead_sockets() {
         use std::os::unix::net::UnixListener;
 
@@ -5054,7 +5398,22 @@ mod tests {
     fn run_step_container_tags_temp_image_for_containerd_store_and_cleans_up() {
         use std::os::unix::net::UnixListener;
 
+        // KIRI_AB=logs|export also runs the same step against a mock engine
+        // that streams 64 MiB there, and prints the peak RSS it took:
+        // constant for a streaming client, growing with the output for one
+        // that reads a whole answer first.
+        let ab = std::env::var("KIRI_AB").unwrap_or_default();
+
         let dir = TempDir::new("docker29-step");
+        let big_export = (ab == "export").then(|| {
+            let p = dir.0.join("big-export.tar");
+            let mut b = tar::Builder::new(File::create(&p).unwrap());
+            append_fill_entry(&mut b, "added.txt", 32 * 1024 * 1024, b'x');
+            append_fill_entry(&mut b, "filler-a.bin", 16 * 1024 * 1024, b'a');
+            append_fill_entry(&mut b, "filler-b.bin", 16 * 1024 * 1024, b'b');
+            b.into_inner().unwrap();
+            p
+        });
         let store = Arc::new(LocalStore::open(&dir.0.join("store")).unwrap());
         let base_bytes = minimal_tar("base.txt", b"hello");
         let diff_id = Digest::of(&base_bytes);
@@ -5079,6 +5438,7 @@ mod tests {
         let seen_c = Arc::clone(&seen_create_image);
         let seen_d = Arc::clone(&seen_deleted_image);
         let seen_tags = Arc::clone(&loaded_repo_tags);
+        let ab_srv = ab.clone();
 
         let srv = std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -5141,7 +5501,22 @@ mod tests {
                         write!(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
                     }
                     ("GET", p) if p.starts_with("/containers/cid123/logs") => {
-                        write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        if ab_srv == "logs" {
+                            const FRAME: usize = 1024 * 1024;
+                            const FRAMES: usize = 64;
+                            let body = (FRAME + 8) * FRAMES;
+                            write!(out, "HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").unwrap();
+                            let payload = vec![b'l'; FRAME];
+                            let mut hdr = [0u8; 8];
+                            hdr[0] = 1;
+                            hdr[4..].copy_from_slice(&(FRAME as u32).to_be_bytes());
+                            for _ in 0..FRAMES {
+                                out.write_all(&hdr).unwrap();
+                                out.write_all(&payload).unwrap();
+                            }
+                        } else {
+                            write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        }
                     }
                     ("POST", "/containers/cid123/wait") => {
                         let b = br#"{"StatusCode":0}"#;
@@ -5164,14 +5539,21 @@ mod tests {
                         out.write_all(b).unwrap();
                     }
                     ("GET", "/containers/cid123/export") => {
-                        let exp_tar = minimal_tar("added.txt", b"built");
-                        write!(
-                            out,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                            exp_tar.len()
-                        )
-                        .unwrap();
-                        out.write_all(&exp_tar).unwrap();
+                        if let Some(p) = &big_export {
+                            let mut f = File::open(p).unwrap();
+                            let len = f.metadata().unwrap().len();
+                            write!(out, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+                            io::copy(&mut f, &mut out).unwrap();
+                        } else {
+                            let exp_tar = minimal_tar("added.txt", b"built");
+                            write!(
+                                out,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                exp_tar.len()
+                            )
+                            .unwrap();
+                            out.write_all(&exp_tar).unwrap();
+                        }
                     }
                     ("DELETE", "/containers/cid123?force=1") => {
                         write!(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -5209,9 +5591,32 @@ mod tests {
         };
         let work = dir.0.join("work");
         fs::create_dir_all(&work).unwrap();
+        let hwm_before = hwm_kib();
+        let mut log_bytes = 0usize;
         let outcome = client
-            .run_step_container(&work, &store, &host, None, 0, 0, step, &mut |_, _| {})
+            .run_step_container(&work, &store, &host, None, 0, 0, step, &mut |_, b| {
+                log_bytes += b.len();
+            })
             .unwrap();
+        let hwm_after = hwm_kib();
+        if !ab.is_empty() {
+            println!(
+                "KIRI_AB[{ab}] VmHWM before={hwm_before} KiB after={hwm_after} KiB delta={} KiB log_bytes={log_bytes}",
+                hwm_after.saturating_sub(hwm_before)
+            );
+        }
+        if ab == "logs" {
+            assert_eq!(log_bytes, 64 * 1024 * 1024, "all the engine's log output reached the callback");
+        }
+        if ab == "export" {
+            let upper = outcome.changes.as_ref().unwrap().path.clone();
+            assert_eq!(
+                fs::metadata(upper.join("added.txt")).unwrap().len(),
+                32 * 1024 * 1024,
+                "the changed entry was unpacked whole"
+            );
+            assert!(!upper.join("filler-a.bin").exists(), "unchanged entries are not unpacked");
+        }
         srv.join().unwrap();
         let _ = fs::remove_file(&sock_path);
 
@@ -5340,5 +5745,162 @@ mod tests {
         );
         let _ = fs::remove_file(&sock_path);
         assert!(client.remove_image_name("any:tmp").unwrap_err().starts_with("the engine could not be reached: "));
+    }
+
+    /// KIRI_AB=import: a 256 MiB layer in a docker-save archive streamed by
+    /// a mock engine, so the memory the import takes is the client's alone.
+    /// Prints ru_maxrss and the time.
+    #[test]
+    fn ab_import_engine_image_layer_memory() {
+        use std::os::unix::net::UnixListener;
+        if std::env::var("KIRI_AB").as_deref() != Ok("import") {
+            return;
+        }
+        const LAYER: u64 = 256 * 1024 * 1024;
+        let dir = TempDir::new("ab-import");
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+
+        // The layer tar on disk, written as a stream.
+        let layer_path = dir.0.join("layer.tar");
+        {
+            let mut b = tar::Builder::new(File::create(&layer_path).unwrap());
+            append_fill_entry(&mut b, "big.bin", LAYER, b'z');
+            b.into_inner().unwrap();
+        }
+        let layer_len = fs::metadata(&layer_path).unwrap().len();
+        let diff_id = {
+            let mut hw = HashingWriter {
+                inner: io::sink(),
+                hash: Sha256::new(),
+                bytes: 0,
+            };
+            io::copy(&mut File::open(&layer_path).unwrap(), &mut hw).unwrap();
+            Digest::from_hash(&hw.hash.finalize())
+        };
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [diff_id.as_str()]},
+        }))
+        .unwrap();
+        let config_path = format!("blobs/sha256/{}", Digest::of(&config).hex());
+        let layer_rel = format!("blobs/sha256/{}", diff_id.hex());
+        let manifest = serde_json::to_vec(&json!([{
+            "Config": config_path,
+            "RepoTags": [],
+            "Layers": [layer_rel],
+        }]))
+        .unwrap();
+
+        // The docker-save archive on disk: the 256 MiB layer is never in memory.
+        let archive_path = dir.0.join("save.tar");
+        {
+            let mut b = tar::Builder::new(File::create(&archive_path).unwrap());
+            for (name, data) in [("manifest.json", &manifest), (&config_path, &config)] {
+                let mut h = tar::Header::new_ustar();
+                h.set_mode(0o644);
+                h.set_size(data.len() as u64);
+                h.set_mtime(1_700_000_000);
+                h.set_cksum();
+                b.append_data(&mut h, name, data.as_slice()).unwrap();
+            }
+            let mut h = tar::Header::new_ustar();
+            h.set_mode(0o644);
+            h.set_size(layer_len);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            b.append_data(&mut h, &layer_rel, File::open(&layer_path).unwrap()).unwrap();
+            b.into_inner().unwrap();
+        }
+
+        let sock_path = PathBuf::from(format!(
+            "/tmp/kfg-abimp-{}-{}.sock",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv_archive = archive_path.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let (method, path) = (parts[0], parts[1]);
+                let mut out = stream;
+                if method == "GET" && path.ends_with("/get") {
+                    let mut f = File::open(&srv_archive).unwrap();
+                    let len = f.metadata().unwrap().len();
+                    write!(out, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+                    io::copy(&mut f, &mut out).unwrap();
+                } else {
+                    write!(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+                }
+            }
+        });
+
+        let work = dir.0.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let client = UnixHttpClient::new(sock_path.clone(), work.clone());
+        let rss_before = max_rss_kib();
+        let t0 = std::time::Instant::now();
+        let id = client
+            .import_engine_image("kiri-forge-export-x:tmp", &store, &[])
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let rss_after = max_rss_kib();
+        println!(
+            "KIRI_AB[import] ru_maxrss before={rss_before} KiB after={rss_after} KiB delta={} KiB elapsed={} ms",
+            rss_after.saturating_sub(rss_before),
+            elapsed.as_millis()
+        );
+
+        assert_eq!(id, Digest::of(&config));
+        assert!(store.find_layer(&diff_id).unwrap().is_some(), "the layer is in the store");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "nothing is left in the work folder");
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    /// A/B benchmark for the layers.index merge: a warm store with 50k indexed
+    /// layers and 10k lookups of a digest that is not there. On the unmerged
+    /// code every miss re-reads and re-parses the whole index; with the merge
+    /// stamp only the first lookup after the file changed reads it.
+    ///
+    /// Run alone, three times, and take the median:
+    /// `cargo test --profile fast -p kiri-forge --lib -- --ignored --nocapture standalone_bench_index_lookup_50k_misses`
+    #[test]
+    #[ignore = "benchmark: run explicitly with --ignored"]
+    fn standalone_bench_index_lookup_50k_misses() {
+        let dir = TempDir::new("bench-index");
+        let root = dir.0.join("store");
+        let store = LocalStore::open(&root).unwrap();
+        let mut lines = String::new();
+        for i in 0..50_000u32 {
+            let d = Digest::of(format!("bench-layer-{i}").as_bytes());
+            lines.push_str(d.as_str());
+            lines.push('\n');
+        }
+        fs::write(root.join("layers.index"), lines).unwrap();
+        let missing = Digest::of(b"bench-missing-layer");
+        INDEX_FILE_READS.store(0, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(store.find_layer(&missing).unwrap().is_none());
+        }
+        let elapsed = start.elapsed();
+        let reads = INDEX_FILE_READS.load(Ordering::Relaxed);
+        eprintln!(
+            "index-lookup bench (50k lines, 10k misses): {elapsed:?}, layers.index reads: {reads}"
+        );
     }
 }
