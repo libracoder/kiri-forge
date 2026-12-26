@@ -367,7 +367,7 @@ fn untar(r: Box<dyn Read>, dest: &str, in_image: &str, chown: Option<User>, seen
             return Err(Error::msg(crate::context::too_deep(join(&[in_image, &hdr.name]).as_bytes())));
         }
         let skip = (|| {
-            let made = create_implied_directories(dest, &hdr)?;
+            let (parent, made) = implied_parent(dest, &hdr)?;
             if made > 0 {
                 seen(Made::Folders(made))?;
             }
@@ -377,7 +377,7 @@ fn untar(r: Box<dyn Read>, dest: &str, in_image: &str, chown: Option<User>, seen
             if rel.starts_with("../") {
                 return Err(Error::msg(format!("{:?} is outside of {:?}", hdr.name, "/")));
             }
-            let path = confined(dest, &hdr.name)?;
+            let path = join(&[&parent, &gopath::base(&lexical)]);
             if let Ok(fi) = sys::lstat(&path) {
                 if fi.is_dir() && hdr.name == "." {
                     return Ok(true);
@@ -413,22 +413,25 @@ fn confined(dest: &str, name: &str) -> Result<String, Error> {
     Ok(join(&[&parent, &gopath::base(&full)]))
 }
 
-/// The folders above an entry that are missing, made; returns how many.
-/// In a tree they are made in one walk (linear in the depth).
-fn create_implied_directories(dest: &str, hdr: &Header) -> Result<u64, Error> {
+/// The folders above an entry that are missing, made, and the entry's
+/// parent resolved once inside `dest`; returns the parent and how many
+/// folders were made. In a tree they are made in one walk (linear in the
+/// depth).
+fn implied_parent(dest: &str, hdr: &Header) -> Result<(String, u64), Error> {
+    let full = join(&["/", &hdr.name]);
+    let parent = root_path_scoped(dest, &gopath::dir(&full))?;
     if hdr.name.ends_with('/') {
-        return Ok(0);
+        return Ok((parent, 0));
     }
-    let parent = gopath::dir(&hdr.name);
-    let parent_path = confined(dest, &parent)?;
-    if let Err(libc::ENOENT) = sys::lstat(&parent_path) {
-        if let Some((t, r)) = super::tree::find(&parent_path) {
-            return t.mkdir_parents(r, 0o755).map_err(|e| Error::path("mkdir", &parent_path, e));
+    if let Err(libc::ENOENT) = sys::lstat(&parent) {
+        if let Some((t, r)) = super::tree::find(&parent) {
+            let made = t.mkdir_parents(r, 0o755).map_err(|e| Error::path("mkdir", &parent, e))?;
+            return Ok((parent, made));
         }
         // MkdirAllAndChown(0755, root, WithOnlyNew): only what is created
         // gets the mode and owner
         let mut missing = Vec::new();
-        let mut p = parent_path.clone();
+        let mut p = parent.clone();
         while p.len() > dest.len() && sys::stat(&p).is_err() {
             missing.push(p.clone());
             p = gopath::dir(&p);
@@ -441,9 +444,9 @@ fn create_implied_directories(dest: &str, hdr: &Header) -> Result<u64, Error> {
             sys::chmod(d, 0o755).map_err(|e| Error::path("chmod", d, e))?;
             sys::lchown(d, 0, 0).map_err(|e| Error::path("lchown", d, e))?;
         }
-        return Ok(missing.len() as u64);
+        return Ok((parent, missing.len() as u64));
     }
-    Ok(0)
+    Ok((parent, 0))
 }
 
 /// Access and modification time of an entry, bounded as go-archive does.
@@ -877,6 +880,31 @@ mod tests {
         let (small, big) = (run(500), run(2000));
         let ratio = big.as_secs_f64() / small.as_secs_f64();
         assert!(ratio < 8.0, "500 deep {small:?}, 2000 deep {big:?}: {ratio:.1}x for 4x the folders");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Benchmark (not a test): unpacking a deep archive. Run with
+    /// `cargo test --profile fast -p kiri-forge --lib copy -- --ignored bench_deep --nocapture`
+    /// and take the median of the runs printed.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_deep_unpack() {
+        let d = scratch("deep-bench");
+        let depth = 2000;
+        let mut b = ::tar::Builder::new(Vec::new());
+        for i in 0..8 {
+            long_entry(&mut b, &format!("{i:04}/{}f", "a/".repeat(depth)), ::tar::EntryType::Regular, "");
+        }
+        let file = context_of(&d, b);
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let tree = crate::copy::Tree::new(&d);
+            let t = std::time::Instant::now();
+            unpack_context(&file, &tree, &limits(1 << 30, 1 << 20)).unwrap();
+            times.push(t.elapsed());
+            assert!(tree.lookup(&format!("0007/{}f", "a/".repeat(depth))).is_some());
+        }
+        eprintln!("bench_deep_unpack depth {depth}: {times:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

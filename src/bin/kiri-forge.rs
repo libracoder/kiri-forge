@@ -282,6 +282,7 @@ fn print_version(as_json: bool) {
                 "os": os,
                 "arch": arch,
                 "protocol": PROTOCOL_VERSION,
+                "verified_inodes": true,
             })
         );
     } else {
@@ -1270,10 +1271,10 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
             sock: discover_engine_socket_or_wake().filter(|s| std::os::unix::net::UnixStream::connect(s).is_ok()),
             images: ssh_plan.map(|p| p.images).unwrap_or_default(),
         };
-        return run_standalone_build(&cli, dockerfile_text, None, Some(kiri));
+        return run_standalone_build(&cli, dockerfile_text, None, Some(kiri), false);
     }
 
-    run_standalone_build(&cli, dockerfile_text, None, None)
+    run_standalone_build(&cli, dockerfile_text, None, None, false)
 }
 
 /// The body of a build sent to Kiri's `/kiri/build`. With `folder_first`, a
@@ -1451,17 +1452,33 @@ fn run_engine_build(
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                 )
             {
-                return run_standalone_build(cli, dockerfile_text, None, None);
+                return run_standalone_build(cli, dockerfile_text, None, None, false);
             }
             eprintln!("ERROR: cannot connect to {}: {e}", sock.display());
             return Err(1);
         }
     };
 
-    // Plain upstream `dockerd` returns 404 for `/kiri/build` -> build in-process
-    // with `kiri-forge` against `dockerd`'s HTTP API and load the image!
+    // Plain upstream `dockerd` returns 404 for `/kiri/build`, and Kiri returns
+    // `{"fallback": ...}` when the engine hands the build back (for example
+    // a different mount namespace, #1614). Run in-process in the caller's
+    // namespace and load the resulting image via `/images/load`. On Linux,
+    // run fallback RUN steps locally in Forge's own sandbox so private `/tmp`
+    // bind/secret mounts are never passed to the engine as host bind paths.
     if status == 404 {
-        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None);
+        return run_standalone_build(cli, dockerfile_text, Some(sock.to_path_buf()), None, false);
+    }
+    if let Some(reason) = answer["fallback"].as_str() {
+        if !cli.quiet {
+            eprintln!("falling back to standalone Forge build ({reason})");
+        }
+        return run_standalone_build(
+            cli,
+            dockerfile_text,
+            Some(sock.to_path_buf()),
+            None,
+            cfg!(target_os = "linux"),
+        );
     }
 
     if !cli.quiet {
@@ -2100,6 +2117,7 @@ fn run_standalone_build(
     dockerfile_text: Option<String>,
     load_into_socket: Option<PathBuf>,
     kiri_export: Option<KiriExport>,
+    local_steps_only: bool,
 ) -> Result<(), i32> {
     let began = Instant::now();
     let base_tmp = std::env::temp_dir()
@@ -2324,10 +2342,12 @@ fn run_standalone_build(
         }
     };
     let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
-    // RUN steps go to a container engine when one is in use, and always
-    // without Linux namespaces. The engine is given no agent, so a step
-    // asking for one is refused before anything runs.
-    let ssh_in_engine = !ssh_sockets.is_empty() && (daemon_client.is_some() || cfg!(not(target_os = "linux")));
+    // RUN steps go to a container engine when one is in use (and not forced
+    // local by `local_steps_only`), and always without Linux namespaces. The
+    // engine is given no agent, so a step asking for one is refused before
+    // anything runs.
+    let ssh_in_engine = !ssh_sockets.is_empty()
+        && ((daemon_client.is_some() && !local_steps_only) || cfg!(not(target_os = "linux")));
 
     let host = host_platform_for_standalone(daemon_client.is_some());
     let images = StandaloneImageSource::with_registry(
@@ -2396,17 +2416,54 @@ fn run_standalone_build(
                     .and_then(|n| n.to_str())
                     .unwrap_or("Dockerfile")
                     .to_owned();
-                match fs::read(&p) {
+                let read_bounded = |target: &Path| -> io::Result<Vec<u8>> {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    // Standalone runs as the user, so `/dev/stdin` or `/dev/fd/N`
+                    // redirected from a regular file must still work; open non-blocking
+                    // with a regular-file check and cap reads at `MAX_DOCKERFILE + 1`.
+                    let f = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                        .open(target)?;
+                    if !f.metadata()?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        ));
+                    }
+                    let mut b = Vec::new();
+                    io::Read::read_to_end(
+                        &mut io::Read::take(f, (kiri_forge::build::MAX_DOCKERFILE as u64) + 1),
+                        &mut b,
+                    )?;
+                    if b.len() > kiri_forge::build::MAX_DOCKERFILE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "dockerfile exceeds maximum allowed size of {} bytes",
+                                kiri_forge::build::MAX_DOCKERFILE
+                            ),
+                        ));
+                    }
+                    Ok(b)
+                };
+                match read_bounded(&p) {
                     Ok(b) => (b, name),
                     Err(e)
                         if e.kind() == io::ErrorKind::NotFound
                             && p.file_name().is_some_and(|n| n == "Dockerfile") =>
                     {
-                        match fs::read(p.with_file_name("dockerfile")) {
+                        match read_bounded(&p.with_file_name("dockerfile")) {
                             Ok(b) => (b, "dockerfile".to_owned()),
-                            Err(_) => {
+                            Err(e2) if e2.kind() == io::ErrorKind::NotFound => {
                                 eprintln!(
                                     "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
+                                );
+                                return Err(1);
+                            }
+                            Err(e2) => {
+                                eprintln!(
+                                    "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e2}"
                                 );
                                 return Err(1);
                             }
@@ -2424,10 +2481,11 @@ fn run_standalone_build(
         (abs_ctx, df_bytes, df_name)
     };
 
+    let step_daemon = if local_steps_only { None } else { daemon_client.clone() };
     let runner = StandaloneStepRunner::new(
         work.join("steps"),
         Arc::clone(&store),
-        daemon_client.clone(),
+        step_daemon,
         host.clone(),
     )
     .with_macos_engine_fallback(true)

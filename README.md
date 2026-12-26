@@ -199,8 +199,18 @@ sudo apparmor_parser -r /etc/apparmor.d/kiri-forge
 **More than one user in the image.** As an ordinary user, Forge maps a full
 range of 65,536 user ids when `newuidmap` and `newgidmap` are installed (the
 `uidmap` package) and your user has a range in `/etc/subuid` and
-`/etc/subgid`. Without them only root exists inside the build, and a step that
-switches to another user can fail.
+`/etc/subgid`. Several smaller ranges are joined, and 65,534 ids are enough:
+in a Kubernetes pod with `hostUsers: false`, a build user with uid 1000 can
+have `1:999` and `1001:64535`. Without them only root exists inside the build,
+`setgroups` is denied, and a step that switches to another user can fail. This
+also covers programs that drop privileges internally: Debian `apt` uses its
+`_apt` user even when the Dockerfile runs as root, so `apt-get update` or
+`apt-get download` can fail with `setgroups`/`seteuid` errors in the
+single-uid fallback. That is an id-mapping limit; downloading a
+foreign-architecture package does not execute a foreign-architecture binary.
+Configure the subordinate-id ranges or run as root on the host. A workaround
+with narrower scope is `apt-get -o APT::Sandbox::User=root ...`, at the cost
+of disabling apt's own download sandbox inside the already-isolated build step.
 
 ## Build your first image
 

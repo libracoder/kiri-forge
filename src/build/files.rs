@@ -85,9 +85,10 @@ impl ContextView {
         follow_paths: &[String],
         caller: Option<context::Caller>,
         refused: &[PathBuf],
+        expected_dev_ino: Option<(u64, u64)>,
         index: Option<&CopyIndex>,
     ) -> Result<ContextView, Error> {
-        let root = context::Root::open(path, caller, refused).map_err(|e| match e {
+        let root = context::Root::open_verified(path, caller, refused, expected_dev_ino).map_err(|e| match e {
             context::ContextError::Io(p, e) => Error::Refused(format!(
                 "unable to prepare context: {}: {}",
                 p.display(),
@@ -768,10 +769,11 @@ fn open_context(
     path: &Path,
     caller: Option<context::Caller>,
     refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
 ) -> Result<context::Root, context::ContextError> {
     #[cfg(test)]
     ignore_counts::opened();
-    context::Root::open(path, caller, refused)
+    context::Root::open_verified(path, caller, refused, expected_dev_ino)
 }
 
 /// A `.dockerignore` (or `<Dockerfile>.dockerignore`) of the context,
@@ -813,8 +815,9 @@ pub(super) fn dockerignore(
     dockerfile_name: &str,
     caller: Option<context::Caller>,
     refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
 ) -> (Vec<String>, Option<String>) {
-    let Ok(root) = open_context(path, caller, refused) else {
+    let Ok(root) = open_context(path, caller, refused, expected_dev_ino) else {
         return (Vec::new(), None);
     };
     // The file the client would read: the Dockerfile's own, else the
@@ -1874,7 +1877,7 @@ mod tests {
         let dir = BenchDir::new("ignore-fallback");
         std::fs::write(dir.0.join(".dockerignore"), b"from-the-context\n").unwrap();
         std::os::unix::fs::symlink("not-there", dir.0.join("Dockerfile.dockerignore")).unwrap();
-        let (patterns, big) = dockerignore(&dir.0, "Dockerfile", None, &[]);
+        let (patterns, big) = dockerignore(&dir.0, "Dockerfile", None, &[], None);
         assert_eq!(patterns, vec!["from-the-context".to_owned()]);
         assert!(big.is_none());
     }
@@ -2130,7 +2133,7 @@ mod tests {
         for _ in 0..3 {
             ignore_counts::reset();
             let began = Instant::now();
-            let (patterns, big) = dockerignore(&dir, "Dockerfile", None, &[]);
+            let (patterns, big) = dockerignore(&dir, "Dockerfile", None, &[], None);
             let took = began.elapsed();
             let (opens, reads, read_ok) = ignore_counts::take();
             assert!(big.is_none());
