@@ -335,7 +335,29 @@ kfg build --standalone -t ghcr.io/you/app:1.0 \
   --push .
 ```
 
-or in a folder:
+On GitHub Actions, use the native v2 cache service:
+
+```sh
+kfg build --standalone -t app:1.0 \
+  --cache-from type=gha,scope=app \
+  --cache-to type=gha,scope=app,mode=max .
+```
+
+`type=gha` reads `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN`, or explicit
+`url_v2=` and `token=` options. It accepts `scope=` (default `buildkit`),
+`version=2`, `timeout=` (default `10m`) and `ignore-error=true`; exports also
+accept `mode=min|max`. The retired v1 service is not supported. Give different
+images different scopes so their indexes do not replace each other.
+
+As a Forge extension, GHA exports include persistent `RUN --mount=type=cache`
+folders referenced by the build, in both modes. Imports restore missing folders
+without replacing existing local caches. `--no-cache` clears them on first use.
+Unrelated cache folders, secrets and SSH sockets are not exported. Forge uses
+its own cache keys and metadata, not BuildKit's solver caches; GitHub's branch
+access restrictions and cache quotas still apply. Never put credentials in a
+cache mount: its contents are uploaded to GitHub.
+
+Alternatively, keep the layer cache in a folder:
 
 ```sh
 kfg build --standalone -t app:1.0 \
@@ -461,7 +483,27 @@ installs Forge, checks the download and builds:
 It is tested on GitHub's Linux runners, x86_64 and arm64. Log in to your
 registry in a step before it.
 
-Without the action, the same thing as a plain workflow:
+For native `type=gha` caching in a shell step, expose the runner's runtime
+credentials first (they are normally available only to JavaScript actions):
+
+```yaml
+- uses: actions/github-script@v8
+  with:
+    script: |
+      core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN)
+      core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN)
+      core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL)
+- name: Build with GitHub Actions cache
+  run: |
+    kfg build --standalone -t app:latest \
+      --cache-from type=gha,scope=app \
+      --cache-to type=gha,scope=app,mode=max .
+```
+
+Install Forge and check out your repository before these steps. No registry
+login is needed for the cache itself; pushing an image still requires one.
+
+Without the action, registry caching works in a plain workflow:
 
 ```yaml
 name: image
@@ -679,9 +721,10 @@ Where Forge does not yet do what BuildKit does:
   only (`# syntax=docker/dockerfile:1`, up to `1.27.1`). A `# syntax=` line or
   `BUILDKIT_SYNTAX` build arg naming any other frontend image is not run, and
   neither are `docker buildx bake` files.
-- **Cache backends.** `--cache-from` takes `type=local` and `type=registry`;
-  `--cache-to` takes `type=local`, `type=inline` and `type=registry`. Others,
-  such as `type=gha` and `type=s3`, are refused with
+- **Cache backends.** `--cache-from` takes `type=local`, `type=registry` and
+  `type=gha`; `--cache-to` takes `type=local`, `type=inline`, `type=registry`
+  and `type=gha`. GHA requires the v2 service and runtime credentials. Others,
+  such as `type=s3`, are refused with
   `unsupported --cache-from type` or `unsupported --cache-to type`.
 - **`RUN` for another CPU.** Forge builds multi-platform images on any
   machine when the steps are only `COPY` and `ADD`. A `RUN` step for another

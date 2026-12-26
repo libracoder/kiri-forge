@@ -11,6 +11,10 @@ pub mod build;
 pub mod cache;
 #[cfg(feature = "bundled")]
 pub mod cache_export;
+#[cfg(feature = "bundled")]
+mod cache_mounts;
+#[cfg(feature = "bundled")]
+pub mod gha_cache;
 pub mod context;
 // The code that reads what a client sends: no unwrap, expect or panic
 // outside tests (a constant pattern's compile is allowed where it is).

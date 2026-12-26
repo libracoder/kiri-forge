@@ -2215,6 +2215,28 @@ fn rewrite_timestamp_clamps_the_new_layers_times_to_the_epoch() {
 }
 
 #[test]
+fn cache_mount_ids_include_cached_steps_and_namespace_but_not_unreached_stages() {
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    b.script("true", &[]);
+    let mut opts = Options { mount_kinds: ["cache"].map(String::from).into(), ..b.opts() };
+    opts.build_args.insert("BUILDKIT_CACHE_MOUNT_NS".into(), "project-".into());
+    let dockerfile = "FROM base:1 AS unused\nRUN --mount=type=cache,id=unreached,target=/c true\nFROM base:1\nRUN --mount=type=cache,id=plain,target=/c true\nRUN --mount=type=cache,id=owned,target=/c,uid=1001,gid=1002,mode=0751 true\n";
+    let first = match b.build_with(dockerfile, &opts).0 {
+        Ok(Outcome::Built(built)) => built,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first.cache_mount_ids.len(), 2);
+    assert!(first.cache_mount_ids.contains(&"project-/plain".into()), "{:?}", first.cache_mount_ids);
+    assert!(first.cache_mount_ids.iter().any(|id| id.starts_with("project-/owned:")));
+    let second = match b.build_with(dockerfile, &opts).0 {
+        Ok(Outcome::Built(built)) => built,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first.cache_mount_ids, second.cache_mount_ids);
+    assert!(second.steps.iter().all(|step| step.cached));
+}
+
+#[test]
 fn a_cache_mount_with_owner_and_mode_builds_natively() {
     let b = Bench::new(&[base("docker.io/library/base:1")]);
     b.script("true", &[]);

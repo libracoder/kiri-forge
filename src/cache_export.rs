@@ -72,6 +72,10 @@ pub enum CacheMode {
 /// Parsed `--cache-from` specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheImportSpec {
+    Gha {
+        options: crate::gha_cache::GhaOptions,
+        ignore_error: bool,
+    },
     Local {
         src: PathBuf,
         ignore_error: bool,
@@ -87,6 +91,11 @@ pub enum CacheImportSpec {
 /// Parsed `--cache-to` specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheExportSpec {
+    Gha {
+        options: crate::gha_cache::GhaOptions,
+        mode: CacheMode,
+        ignore_error: bool,
+    },
     Local {
         dest: PathBuf,
         mode: CacheMode,
@@ -122,9 +131,13 @@ pub fn parse_cache_from(spec: &str) -> Result<CacheImportSpec, String> {
     let mut kvs = parse_csv_kvs(spec)?;
     let kind = kvs
         .remove("type")
-        .ok_or_else(|| format!("--cache-from {spec:?}: missing type="))?;
+        .ok_or_else(|| "--cache-from: missing type=".to_owned())?;
     let ignore_error = parse_bool_opt(kvs.remove("ignore-error").as_deref(), "ignore-error")?;
     match kind.as_str() {
+        "gha" => Ok(CacheImportSpec::Gha {
+            options: crate::gha_cache::GhaOptions::parse(kvs)?,
+            ignore_error,
+        }),
         "local" => {
             let src = kvs
                 .remove("src")
@@ -177,7 +190,7 @@ pub fn parse_cache_to(spec: &str) -> Result<CacheExportSpec, String> {
     let mut kvs = parse_csv_kvs(spec)?;
     let kind = kvs
         .remove("type")
-        .ok_or_else(|| format!("--cache-to {spec:?}: missing type="))?;
+        .ok_or_else(|| "--cache-to: missing type=".to_owned())?;
     let ignore_error = parse_bool_opt(kvs.remove("ignore-error").as_deref(), "ignore-error")?;
     let mode = match kvs.remove("mode").as_deref() {
         None | Some("min") => CacheMode::Min,
@@ -185,6 +198,11 @@ pub fn parse_cache_to(spec: &str) -> Result<CacheExportSpec, String> {
         Some(other) => return Err(format!("invalid cache mode {other:?} (expected min or max)")),
     };
     match kind.as_str() {
+        "gha" => Ok(CacheExportSpec::Gha {
+            options: crate::gha_cache::GhaOptions::parse(kvs)?,
+            mode,
+            ignore_error,
+        }),
         "local" => {
             let dest = kvs
                 .remove("dest")
@@ -228,7 +246,7 @@ fn parse_csv_kvs(spec: &str) -> Result<BTreeMap<String, String>, String> {
         }
         let (k, v) = part
             .split_once('=')
-            .ok_or_else(|| format!("invalid cache option {part:?} in {spec:?}"))?;
+            .ok_or_else(|| "invalid cache option (expected key=value)".to_owned())?;
         out.insert(k.trim().to_owned(), v.trim().to_owned());
     }
     Ok(out)

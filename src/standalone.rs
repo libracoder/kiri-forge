@@ -3933,6 +3933,7 @@ impl UnixHttpClient {
         let mut tmpfs = serde_json::Map::new();
         let mut mount_targets = BTreeSet::new();
         let mut secret_files = Vec::new();
+        let mut cache_locks = Vec::new();
 
         for (idx, m) in step.mounts.iter().enumerate() {
             let clean_target = m.target.trim_start_matches('/').trim_end_matches('/').to_owned();
@@ -3951,12 +3952,11 @@ impl UnixHttpClient {
                     tmpfs.insert(m.target.clone(), Value::String(format!("size={bytes}")));
                 }
                 MountKind::Cache { id } | MountKind::CacheFolder { id, .. } => {
-                    let digest = Sha256::digest(id.as_bytes());
-                    let key_hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
                     let cache_base = mounts_cache
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| work.join("mounts-cache"));
-                    let dir = cache_base.join(key_hex);
+                    cache_locks.push(crate::cache_mounts::lock(&cache_base, id, false, std::time::Duration::from_secs(600))?);
+                    let dir = crate::cache_mounts::cache_path(&cache_base, id, true);
                     fs::create_dir_all(&dir)?;
                     let mode = if m.read_only { "ro" } else { "rw" };
                     binds.push(format!("{}:{}:{mode}", dir.display(), m.target));
