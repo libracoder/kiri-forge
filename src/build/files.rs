@@ -8,7 +8,7 @@
 //! would: with their own owner, mode and time, except that a folder that
 //! got a new entry has the time of the change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,6 +52,10 @@ pub(super) struct ContextView {
     /// The checksum trees behind each digest made from the walk; kept
     /// for the next build when this one ends.
     trees: std::sync::Mutex<HashMap<CopyKey, walksum::KeyTree>>,
+    /// COPY keys made in this build, by (selector, options as written):
+    /// a COPY asks for its key many times (checksum, hashes, patch,
+    /// placed), and each ask would hash the whole `.dockerignore`.
+    keys: std::sync::Mutex<HashMap<(String, String), CopyKey>>,
     /// Reads of context files at once ([`io_threads`]).
     io_threads: usize,
 }
@@ -81,9 +85,10 @@ impl ContextView {
         follow_paths: &[String],
         caller: Option<context::Caller>,
         refused: &[PathBuf],
+        expected_dev_ino: Option<(u64, u64)>,
         index: Option<&CopyIndex>,
     ) -> Result<ContextView, Error> {
-        let root = context::Root::open(path, caller, refused).map_err(|e| match e {
+        let root = context::Root::open_verified(path, caller, refused, expected_dev_ino).map_err(|e| match e {
             context::ContextError::Io(p, e) => Error::Refused(format!(
                 "unable to prepare context: {}: {}",
                 p.display(),
@@ -211,6 +216,7 @@ impl ContextView {
             root_id: md,
             made: Default::default(),
             trees: Default::default(),
+            keys: Default::default(),
             io_threads,
         })
     }
@@ -592,19 +598,37 @@ pub(super) fn merge(
 }
 
 impl ContextView {
-    /// The name of `a`'s source in the per-COPY index.
+    /// The name of `a`'s source in the per-COPY index. The parts of the
+    /// name that the whole view shares (the folder's path, device and
+    /// inode, the caller, `.dockerignore` and follow paths) are hashed
+    /// once per (selector, options): a COPY asks several times.
     pub fn copy_key(&self, a: &copy::CopyAction) -> CopyKey {
         let (sel, opts) = copy::checksum_selector(a);
-        CopyKey::new(
+        let name = (sel, format!("{opts:?}"));
+        if let Some(key) = self
+            .keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+        {
+            return *key;
+        }
+        let key = CopyKey::new(
             self.root.path(),
             self.root_id.0,
             self.root_id.1,
             self.root.caller(),
-            &sel,
+            &name.0,
             &opts,
             &self.ignore_bytes,
             &self.follow,
-        )
+        );
+        // A second thread may have made it in between: the key is the same.
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, key);
+        key
     }
 
     /// The bytes of the files the walk saw, as a client would send them.
@@ -702,11 +726,63 @@ impl ContextView {
     }
 }
 
+/// Opens of the context for its ignore file and reads of that file,
+/// counted in tests only: the A/B benchmark of the work before the plan
+/// tells them apart (`bench_dockerignore_before_the_plan`).
+#[cfg(test)]
+mod ignore_counts {
+    use std::cell::Cell;
+
+    // One test, one thread: libtest runs every test on a thread of its
+    // own, so a benchmark run beside another reads only its own counts.
+    thread_local! {
+        static OPENS: Cell<usize> = const { Cell::new(0) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static READ_OK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn opened() {
+        OPENS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn read() {
+        READS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn read_ok() {
+        READ_OK.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn reset() {
+        OPENS.with(|c| c.set(0));
+        READS.with(|c| c.set(0));
+        READ_OK.with(|c| c.set(0));
+    }
+
+    pub fn take() -> (usize, usize, usize) {
+        (OPENS.with(Cell::get), READS.with(Cell::get), READ_OK.with(Cell::get))
+    }
+}
+
+/// The context folder opened for its ignore file, counted in tests.
+fn open_context(
+    path: &Path,
+    caller: Option<context::Caller>,
+    refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
+) -> Result<context::Root, context::ContextError> {
+    #[cfg(test)]
+    ignore_counts::opened();
+    context::Root::open_verified(path, caller, refused, expected_dev_ino)
+}
+
 /// A `.dockerignore` (or `<Dockerfile>.dockerignore`) of the context,
 /// read beneath it as the context's reader: a link followed only while it
 /// stays inside, a regular file only (a fifo or device in its place is an
 /// error, never waited on or read without end), at most BuildKit's limit.
 fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    ignore_counts::read();
     let rel = resolve_in(root, name).unwrap_or_else(|| name.to_owned());
     let f = root.open_file(Path::new(&rel))?;
     if !f.metadata()?.is_file() {
@@ -719,62 +795,66 @@ fn read_ignore_file(root: &context::Root, name: &str) -> std::io::Result<Vec<u8>
             "exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"
         )));
     }
+    #[cfg(test)]
+    ignore_counts::read_ok();
     Ok(d)
-}
-
-/// The patterns of `<dockerfile>.dockerignore` or `.dockerignore`, read as
-/// the caller, for the converter's CopyIgnoredFile check. A file that
-/// cannot be read or parsed gives none here; the copy that reads the
-/// context reports it.
-pub(super) fn dockerignore_patterns(
-    path: &Path,
-    dockerfile_name: &str,
-    caller: Option<context::Caller>,
-    refused: &[PathBuf],
-) -> Vec<String> {
-    let Ok(root) = context::Root::open(path, caller, refused) else {
-        return Vec::new();
-    };
-    let read = |name: &str| read_ignore_file(&root, name);
-    let data = match read(&format!("{dockerfile_name}.dockerignore")) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            read(".dockerignore").unwrap_or_default()
-        }
-        Err(_) => Vec::new(),
-    };
-    context::read_all(&data)
-        .map(|p| {
-            p.into_iter()
-                .map(|p| String::from_utf8_lossy(&p).into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// BuildKit's limit on a `.dockerignore` (GHSA-mgqf-486f-49vp).
 const MAX_IGNORE_FILE: u64 = 16 << 20;
 
-/// The error for a `.dockerignore` (or `<Dockerfile>.dockerignore`) over
-/// BuildKit's limit, as its readfile.go words it. Looked at as the caller;
-/// a file that cannot be looked at is reported when it is read.
-pub(super) fn dockerignore_too_big(
+/// The context's ignore file as the build needs it before the plan: its
+/// patterns (for the converter's CopyIgnoredFile check and the size it
+/// reports as transferred) and the message for one over BuildKit's limit.
+/// The context is opened once and the file read once, however it is used
+/// after (a Dockerfile-specific file that is not there reads the context's
+/// instead, as a client's open does). A file that cannot be read or parsed
+/// gives no patterns here; the copy that reads the context reports it.
+pub(super) fn dockerignore(
     path: &Path,
     dockerfile_name: &str,
     caller: Option<context::Caller>,
     refused: &[PathBuf],
-) -> Option<String> {
-    let root = context::Root::open(path, caller, refused).ok()?;
+    expected_dev_ino: Option<(u64, u64)>,
+) -> (Vec<String>, Option<String>) {
+    let Ok(root) = open_context(path, caller, refused, expected_dev_ino) else {
+        return (Vec::new(), None);
+    };
+    // The file the client would read: the Dockerfile's own, else the
+    // context's.
     let own = format!("{dockerfile_name}.dockerignore");
-    let name = if root.lstat(own.as_bytes()).is_ok() {
+    let mut name = if root.lstat(own.as_bytes()).is_ok() {
         own
     } else {
         ".dockerignore".to_owned()
     };
+    let mut data = read_ignore_file(&root, &name);
+    // As a client's open: a Dockerfile-specific file that is not there
+    // (a dangling link, or one removed just now) falls back to the
+    // context's, as the walk that reads the context does.
+    if name != ".dockerignore"
+        && data
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        name = ".dockerignore".to_owned();
+        data = read_ignore_file(&root, &name);
+    }
     #[allow(clippy::unnecessary_cast)]
-    let len = root.lstat(name.as_bytes()).ok()?.st_size as u64;
-    (len > MAX_IGNORE_FILE)
-        .then(|| format!("{name} exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"))
+    let len = root.lstat(name.as_bytes()).ok().map_or(0, |st| st.st_size as u64);
+    let big = (len > MAX_IGNORE_FILE)
+        .then(|| format!("{name} exceeds maximum allowed size of {MAX_IGNORE_FILE} bytes"));
+    let patterns = match data {
+        Ok(data) => context::read_all(&data)
+            .map(|p| {
+                p.into_iter()
+                    .map(|p| String::from_utf8_lossy(&p).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    (patterns, big)
 }
 
 /// Every entry at and under `rel` read as the caller would read it to
@@ -1597,26 +1677,37 @@ pub(super) fn layer_of(
     // (a file copied again over itself), and a folder from below whose
     // mode and owner are unchanged unless it holds a change; a change of
     // its time alone is not one.
+    //
+    // Walked from the end, a kept entry marks its folders as holding one,
+    // up to the first already marked (its own folders are marked too), so
+    // each entry costs its depth rather than a scan of all after it.
     let mut keep = vec![true; entries.len()];
+    let mut holding: HashSet<&str> = HashSet::new();
     for i in (0..entries.len()).rev() {
         let e = &entries[i];
         let below_path = at(lower_root, &e.path);
-        let Ok(below) = sys::lstat(&below_path) else {
-            continue;
+        let kept = match sys::lstat(&below_path) {
+            Err(_) => true,
+            Ok(below) => match &e.kind {
+                CopyKind::Dir if below.is_dir() => {
+                    holding.contains(e.path.as_str())
+                        || (e.mode, e.uid, e.gid) != (below.perm(), below.uid(), below.gid())
+                }
+                kind => !same_as_below(e, kind, &below, &below_path),
+            },
         };
-        keep[i] = match &e.kind {
-            CopyKind::Dir if below.is_dir() => {
-                let prefix = format!("{}/", e.path);
-                let holds = entries
-                    .iter()
-                    .zip(&keep)
-                    .skip(i + 1)
-                    .any(|(c, k)| *k && c.path.starts_with(&prefix));
-                holds || (e.mode, e.uid, e.gid) != (below.perm(), below.uid(), below.gid())
+        keep[i] = kept;
+        if kept {
+            let mut p = e.path.as_str();
+            while let Some((parent, _)) = p.rsplit_once('/') {
+                if !holding.insert(parent) {
+                    break;
+                }
+                p = parent;
             }
-            kind => !same_as_below(e, kind, &below, &below_path),
-        };
+        }
     }
+    drop(holding);
     let mut k = keep.into_iter();
     entries.retain(|_| k.next().unwrap_or(true));
     crate::timing::count("copy-placed", placed);
@@ -1630,27 +1721,23 @@ fn same_as_below(e: &CopyEntry, kind: &CopyKind, below: &sys::Stat, below_path: 
     {
         return false;
     }
-    let read = |r: std::io::Result<Box<dyn std::io::Read + Send>>| -> Option<Vec<u8>> {
-        let mut v = Vec::new();
-        r.ok()?.read_to_end(&mut v).ok()?;
-        Some(v)
-    };
     match kind {
         CopyKind::Symlink { target } => {
             below.is_symlink() && sys::readlink(below_path).is_ok_and(|t| t == *target)
         }
-        CopyKind::File(Content::InContext { root, rel, .. }) => {
+        // A file copied from the context or a stage: the lower copy is
+        // hashed in chunks and compared with the sha256 the copy already
+        // made of the upper one, so neither large file sits in memory.
+        CopyKind::File(Content::InContext { root, rel, sha256 }) => {
             let Ok(f) = root.open_file(rel) else {
                 return false;
             };
             below.is_reg()
                 && f.metadata()
                     .is_ok_and(|m| m.is_file() && m.len() == below.size() as u64)
-                && read(Ok(
-                    Box::new(f.take(below.size() as u64)) as Box<dyn std::io::Read + Send>
-                )) == read(sys::open_read(below_path).map(|(_, r)| r))
+                && hashes_to(below_path, below.size() as u64, sha256)
         }
-        CopyKind::File(Content::Context { path, .. }) => {
+        CopyKind::File(Content::Context { path, sha256 }) => {
             // The context file by its real path, no link on the way, a
             // regular file of the same size only (never a fifo waited on).
             let Ok(f) = context::open_real(path) else {
@@ -1659,11 +1746,42 @@ fn same_as_below(e: &CopyEntry, kind: &CopyKind, below: &sys::Stat, below_path: 
             below.is_reg()
                 && f.metadata()
                     .is_ok_and(|m| m.is_file() && m.len() == below.size() as u64)
-                && read(Ok(
-                    Box::new(f.take(below.size() as u64)) as Box<dyn std::io::Read + Send>
-                )) == read(sys::open_read(below_path).map(|(_, r)| r))
+                && hashes_to(below_path, below.size() as u64, sha256)
         }
         _ => false,
+    }
+}
+
+/// Whether the file at `path` holds exactly `size` bytes hashing to
+/// `want`, read in chunks so that a large file never sits in memory whole.
+fn hashes_to(path: &str, size: u64, want: &Digest) -> bool {
+    let Ok((_, mut r)) = sys::open_read(path) else {
+        return false;
+    };
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    let mut left = size;
+    while left > 0 {
+        let max = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        match r.read(&mut buf[..max]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                h.update(&buf[..n]);
+                left -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    // The whole-file compare also refused one longer than its stat size.
+    let mut one = [0u8; 1];
+    loop {
+        match r.read(&mut one) {
+            Ok(0) => return Digest::from_hash(h.finalize().as_slice()) == *want,
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -1752,6 +1870,56 @@ mod tests {
         }
     }
 
+    /// A Dockerfile-specific ignore file that is not there (a dangling
+    /// link) reads the context's, as a client's open falls back.
+    #[test]
+    fn a_dockerfile_ignore_file_that_is_not_there_reads_the_contexts() {
+        let dir = BenchDir::new("ignore-fallback");
+        std::fs::write(dir.0.join(".dockerignore"), b"from-the-context\n").unwrap();
+        std::os::unix::fs::symlink("not-there", dir.0.join("Dockerfile.dockerignore")).unwrap();
+        let (patterns, big) = dockerignore(&dir.0, "Dockerfile", None, &[], None);
+        assert_eq!(patterns, vec!["from-the-context".to_owned()]);
+        assert!(big.is_none());
+    }
+
+    /// A/B: 1000 asks for a COPY key over a 4 MiB `.dockerignore`. Each ask
+    /// went through `CopyKey::new`, which hashes the whole ignore file;
+    /// with the per-view cache only a new (selector, options) pair does.
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_copy_key_over_a_big_dockerignore() {
+        let dir = std::env::temp_dir().join(format!("kiri-bench-copykey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Lines under the ignore reader's 64 KiB limit: 4 MiB in all,
+        // hashed whole by every CopyKey::new.
+        let mut ignore = Vec::with_capacity(4 << 20);
+        while ignore.len() < (4 << 20) {
+            ignore.resize(ignore.len() + 4095, b'z');
+            ignore.push(b'\n');
+        }
+        std::fs::write(dir.join(".dockerignore"), &ignore).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let view = ContextView::open(&dir, "Dockerfile", &[], None, &[], None, None).unwrap();
+        let actions: Vec<copy::CopyAction> = (0..4)
+            .map(|i| copy::CopyAction {
+                src: format!("src{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for i in 0..1000 {
+                std::hint::black_box(view.copy_key(&actions[i % actions.len()]));
+            }
+            times.push(t.elapsed());
+        }
+        times.sort();
+        eprintln!("bench copy_key x1000 (4 MiB .dockerignore): {:?}", times[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn download_names_and_redacted_urls() {
         assert_eq!(safe_file_name("foo"), "foo");
@@ -1761,5 +1929,226 @@ mod tests {
         assert_eq!(safe_file_name("__unnamed__"), "__unnamed__");
         assert_eq!(redact("https://u:pw@h/x?y"), "https://u:xxxxx@h/x?y");
         assert_eq!(redact("https://h/x"), "https://h/x");
+    }
+
+    // Benchmarks, run by hand:
+    //   cargo test --profile fast -p kiri-forge --lib build::files -- \
+    //     --ignored bench_layer_of --nocapture
+    // Each runs the work three times and prints every run and the median.
+
+    struct BenchDir(PathBuf);
+
+    impl BenchDir {
+        fn new(tag: &str) -> BenchDir {
+            let p = std::env::temp_dir().join(format!(
+                "kiri-files-bench-{tag}-{}-{}",
+                std::process::id(),
+                now_ns()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            BenchDir(p)
+        }
+    }
+
+    impl Drop for BenchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    /// Peak resident set of this process, from /proc (Kib), so a benchmark
+    /// can say how much a read held at once.
+    fn vm_hwm_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("VmHWM:")?
+                        .trim()
+                        .trim_end_matches("kB")
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// (a) layer_of over 20k entries with deep paths, the lower tree
+    /// holding almost every file unchanged: each folder scans the entries
+    /// after it for a kept child.
+    #[test]
+    #[ignore]
+    fn bench_layer_of_deep_unchanged() {
+        let dir = BenchDir::new("layer-of");
+        let scratch = Scratch::new(&dir.0).unwrap();
+        let lower_root = dir.0.join("lower");
+        std::fs::create_dir_all(&lower_root).unwrap();
+        let tree = &scratch.0;
+        // 2222 chains of 8 folders and a file: 19998 entries, depth 9.
+        let mut files: Vec<String> = Vec::new();
+        for c in 0..2222 {
+            let mut p = format!("c{c:04}");
+            tree.mkdir(&p, 0o755).unwrap();
+            std::fs::create_dir_all(lower_root.join(&p)).unwrap();
+            for _ in 0..8 {
+                p = format!("{p}/d");
+                tree.mkdir(&p, 0o755).unwrap();
+                std::fs::create_dir_all(lower_root.join(&p)).unwrap();
+            }
+            p = format!("{p}/f");
+            let mut w = tree.create(&p, 0o644, false).unwrap();
+            w.write_all(b"data").unwrap();
+            drop(w);
+            std::fs::write(lower_root.join(&p), b"data").unwrap();
+            files.push(p);
+        }
+        // A few files differ below, so a few entries are kept and the
+        // pass has ancestors to mark.
+        for p in files.iter().step_by(97) {
+            std::fs::write(lower_root.join(p), b"changed").unwrap();
+        }
+        // The lower tree the same as the scratch one: mode, owner, time.
+        let owner = sys::lstat(lower_root.to_str().unwrap()).unwrap();
+        for e in tree.entries() {
+            if e.path.is_empty() {
+                continue;
+            }
+            tree.lchown(&e.path, owner.uid(), owner.gid()).unwrap();
+            let lp = lower_root.join(&e.path);
+            let lp = lp.to_str().unwrap();
+            if matches!(e.kind, TreeKind::Dir) {
+                sys::chmod(lp, 0o755).unwrap();
+            } else {
+                sys::chmod(lp, 0o644).unwrap();
+                let t = std::time::UNIX_EPOCH
+                    + std::time::Duration::from_nanos(u64::try_from(e.mtime).unwrap());
+                let f = std::fs::OpenOptions::new().write(true).open(lp).unwrap();
+                f.set_times(std::fs::FileTimes::new().set_modified(t))
+                    .unwrap();
+            }
+        }
+        let lower = Lower::default();
+        let mut times = Vec::new();
+        for run in 0..3 {
+            let t = std::time::Instant::now();
+            let layer = layer_of(&scratch, &lower, &lower_root).unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            times.push(ms);
+            println!(
+                "BENCH layer_of run={run} ms={ms:.1} kept={}",
+                layer.entries.len()
+            );
+        }
+        println!("BENCH layer_of median_ms={:.1}", median(times));
+    }
+
+    /// (b) same_as_below over a COPY of several large files whose lower
+    /// copies are identical: the bytes the read holds at once.
+    #[test]
+    #[ignore]
+    fn bench_same_as_below_large() {
+        let dir = BenchDir::new("same-below");
+        let sizes = [8u64 << 20, 16 << 20, 32 << 20, 64 << 20];
+        let mut cases: Vec<(CopyEntry, CopyKind, String)> = Vec::new();
+        for (i, size) in sizes.iter().enumerate() {
+            let up = dir.0.join(format!("up{i}"));
+            let mut f = std::fs::File::create(&up).unwrap();
+            let mut h = Sha256::new();
+            let buf = vec![b'x'; 1 << 20];
+            let mut left = *size;
+            while left > 0 {
+                let n = usize::try_from(left.min(buf.len() as u64)).unwrap();
+                f.write_all(&buf[..n]).unwrap();
+                h.update(&buf[..n]);
+                left -= n as u64;
+            }
+            drop(f);
+            let lo = dir.0.join(format!("lo{i}"));
+            std::fs::hard_link(&up, &lo).unwrap();
+            let below_path = lo.to_str().unwrap().to_owned();
+            let below = sys::lstat(&below_path).unwrap();
+            let kind = CopyKind::File(Content::Context {
+                path: up,
+                sha256: Digest::from_hash(h.finalize().as_slice()),
+            });
+            let entry = CopyEntry {
+                path: format!("f{i}"),
+                mode: below.perm(),
+                uid: below.uid(),
+                gid: below.gid(),
+                mtime: below.mtime().tv_sec,
+                kind: kind.clone(),
+                xattrs: Vec::new(),
+            };
+            cases.push((entry, kind, below_path));
+        }
+        println!("BENCH same_as_below hwm_start_kib={}", vm_hwm_kib());
+        let mut times = Vec::new();
+        for run in 0..3 {
+            let t = std::time::Instant::now();
+            for (e, kind, below_path) in &cases {
+                let below = sys::lstat(below_path).unwrap();
+                assert!(same_as_below(e, kind, &below, below_path));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            times.push(ms);
+            println!(
+                "BENCH same_as_below run={run} ms={ms:.1} hwm_kib={}",
+                vm_hwm_kib()
+            );
+        }
+        println!(
+            "BENCH same_as_below median_ms={:.1} hwm_end_kib={}",
+            median(times),
+            vm_hwm_kib()
+        );
+    }
+
+    /// A/B benchmark, not a test of behavior: the ignore file's work
+    /// before the plan, on a context with a 1 MiB `.dockerignore`. Prints
+    /// the three runs and their median: time, opens of the context, reads
+    /// of the file.
+    #[test]
+    #[ignore = "benchmark, run with --ignored --nocapture"]
+    fn bench_dockerignore_before_the_plan() {
+        use std::time::Instant;
+        let dir =
+            std::env::temp_dir().join(format!("kiri-bench-dockerignore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut data = Vec::with_capacity(1 << 20);
+        let mut i = 0usize;
+        while data.len() < (1 << 20) {
+            data.extend_from_slice(format!("dir{}/file{i}.txt\n", i % 97).as_bytes());
+            i += 1;
+        }
+        std::fs::write(dir.join(".dockerignore"), &data).unwrap();
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            ignore_counts::reset();
+            let began = Instant::now();
+            let (patterns, big) = dockerignore(&dir, "Dockerfile", None, &[], None);
+            let took = began.elapsed();
+            let (opens, reads, read_ok) = ignore_counts::take();
+            assert!(big.is_none());
+            runs.push((took, opens, reads, read_ok, patterns.len()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (took, opens, reads, read_ok, n) in &runs {
+            println!(
+                "bench dockerignore: {took:?}, opens {opens}, reads {reads} ({read_ok} ok), patterns {n}"
+            );
+        }
+        runs.sort_by_key(|r| r.0);
+        let (took, opens, reads, read_ok, n) = &runs[1];
+        println!(
+            "bench dockerignore median: {took:?}, opens {opens}, reads {reads} ({read_ok} ok), patterns {n}"
+        );
     }
 }

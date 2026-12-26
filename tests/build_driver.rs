@@ -3084,3 +3084,96 @@ fn an_ssh_mounts_key_ignores_config_only_edits_and_follows_its_options() {
         assert!(run(&opts, "LABEL l=1\n", mount), "an ssh option is not in the key: {mount:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A/B benchmarks for the build-scheduling pass: ignored, each prints one
+// `AB ...` line, run before and after the change and compared (median of
+// several runs). Run with:
+//   cargo test --profile fast -p kiri-forge --test build_driver -- --ignored --nocapture ab_bench
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs[xs.len() / 2]
+}
+
+/// (a) A chain of stages, each built on and copying from the one before:
+/// every base, every job's needs and every `COPY --from` used to copy the
+/// whole StageResult.
+#[test]
+#[ignore = "benchmark"]
+fn ab_bench_stage_results() {
+    const LAYERS: usize = 300;
+    const STAGES: usize = 50;
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    let mut df = String::from("FROM base:1 AS s0\n");
+    for i in 0..LAYERS {
+        let cmd = format!("make {i}");
+        b.script(&cmd, &[(&format!("f{i}")[..], b"x")]);
+        df.push_str(&format!("RUN {cmd}\n"));
+    }
+    for i in 1..STAGES {
+        let cmd = format!("use {i}");
+        b.script(&cmd, &[]);
+        df.push_str(&format!("FROM s{} AS s{i}\nRUN {cmd}\nCOPY --from=s{} /f{} /c{i}\n", i - 1, i - 1, i % LAYERS));
+    }
+    // The cold build fills the cache; the warm builds are what is measured.
+    b.build(&df);
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let t = std::time::Instant::now();
+        let (built, _) = b.build(&df);
+        times.push(t.elapsed().as_secs_f64());
+        std::hint::black_box(built);
+    }
+    let min = times.iter().cloned().fold(f64::INFINITY, f64::min);
+    eprintln!("AB stage-results: warm build min {:.3} ms, median {:.3} ms ({LAYERS} layers, {STAGES} stages)", min * 1e3, median(times) * 1e3);
+}
+
+/// (c) A bind mount of the context: its key should go through the context
+/// view's per-COPY index and memo (its counters), not a fresh walk. The
+/// first build fills the index; the counters are of the second.
+#[test]
+#[ignore = "benchmark"]
+fn ab_bench_context_bind_checksum() {
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    for i in 0..100 {
+        b.file(&format!("d{}/f{i}", i % 10), format!("x{i}").as_bytes());
+    }
+    b.script("use", &[]);
+    let opts = Options { mount_kinds: ["bind-context"].map(String::from).into(), ..b.opts() };
+    let df = "FROM base:1\nRUN --mount=type=bind,target=/m use\n";
+    let (r, text) = b.build_with(df, &opts);
+    assert!(matches!(r, Ok(Outcome::Built(_))), "{r:?}\n{text}");
+    kiri_forge::timing::start();
+    let (r, text) = b.build_with(df, &opts);
+    assert!(matches!(r, Ok(Outcome::Built(_))), "{r:?}\n{text}");
+    let st = kiri_forge::timing::take().unwrap();
+    let c = |n: &str| st.get(n).map_or(0, |s| s.count);
+    eprintln!(
+        "AB bind: key-from-index={} key-from-memory={} key-entries-read={} key-dirs={}",
+        c("key-from-index"),
+        c("key-from-memory"),
+        c("key-entries-read"),
+        c("key-dirs")
+    );
+}
+
+/// (d) A build that exports no cache keeps a trace of every step anyway.
+#[test]
+#[ignore = "benchmark"]
+fn ab_bench_traces_without_cache_to() {
+    let b = Bench::new(&[base("docker.io/library/base:1")]);
+    let mut df = String::from("FROM base:1\n");
+    for i in 0..100 {
+        let cmd = format!("r{i}");
+        b.script(&cmd, &[]);
+        df.push_str(&format!("RUN {cmd}\n"));
+    }
+    let (built, _) = b.build(&df);
+    let traces = &built.cache_traces;
+    let bytes: usize = traces
+        .iter()
+        .map(|t| std::mem::size_of::<kiri_forge::cache::ExportedTrace>() + t.entry.config_change.capacity() + t.entry.layer.as_ref().map_or(0, |l| l.as_str().len()))
+        .sum();
+    eprintln!("AB traces: {} traces, {} B kept, {} steps", traces.len(), bytes, built.steps.len());
+}

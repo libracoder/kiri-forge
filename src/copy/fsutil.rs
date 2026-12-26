@@ -36,6 +36,10 @@ use super::{
 
 const DEFAULT_DIRECTORY_MODE: u32 = 0o755;
 
+/// The extended attributes of a file: name and value, as `listxattr` and
+/// `getxattr` return them.
+type Xattrs = Vec<(String, Vec<u8>)>;
+
 pub(crate) fn path_str(p: &Path) -> Result<&str, Error> {
     p.to_str()
         .ok_or_else(|| Error::msg(format!("path is not UTF-8: {}", p.display())))
@@ -633,6 +637,9 @@ impl<'a> Copier<'a> {
             }
             ensure_empty_file_target(target)?;
         }
+        // The xattrs a regular file's copy read, if it copied one: the
+        // same list is written to the target (None when unreadable).
+        let mut file_xattrs: Option<Option<Xattrs>> = None;
         match fi.fmt() {
             sys::S_IFDIR => {
                 let (created, names) =
@@ -658,8 +665,10 @@ impl<'a> Copier<'a> {
                         Error::link("link", &link, target, e).wrap("failed to create hard link")
                     })?;
                 } else {
-                    self.copy_file(src, target, &fi)
-                        .map_err(|e| e.wrap("failed to copy files"))?;
+                    file_xattrs = Some(
+                        self.copy_file(src, target, &fi)
+                            .map_err(|e| e.wrap("failed to copy files"))?,
+                    );
                 }
             }
             sys::S_IFLNK => {
@@ -689,7 +698,10 @@ impl<'a> Copier<'a> {
         if include {
             self.copy_file_info(&fi, target)
                 .map_err(|e| e.wrap("failed to copy file info"))?;
-            copy_xattrs(target, src, self.vis);
+            match &file_xattrs {
+                Some(x) => copy_xattr_values(target, x.as_deref()),
+                None => copy_xattrs(target, src, self.vis),
+            }
         }
         Ok(None)
     }
@@ -807,11 +819,24 @@ impl<'a> Copier<'a> {
         Ok((created, names))
     }
 
-    fn copy_file(&self, source: &str, target: &str, fi: &Stat) -> Result<(), Error> {
+    fn copy_file(
+        &self,
+        source: &str,
+        target: &str,
+        fi: &Stat,
+    ) -> Result<Option<Xattrs>, Error> {
         let ctx_file = self
             .vis
             .context_file(source)
             .map_err(|e| Error::path("open", source, e))?;
+        // The source's xattrs are read once: the header hash and the copy
+        // both use them (None when they cannot be read: no cached hash
+        // then, and a copy that cannot set xattrs is not an error).
+        let xattrs: Option<Xattrs> = self.vis.llistxattr(source).ok().map(|keys| {
+            keys.into_iter()
+                .filter_map(|k| self.vis.lgetxattr(source, &k).ok().map(|v| (k, v)))
+                .collect()
+        });
         // A file an index vouches for at this stat is taken by path, not
         // read: its digest is the one the key was made of, and the layer
         // writer checks its bytes against the vouched sha256.
@@ -821,12 +846,14 @@ impl<'a> Copier<'a> {
                 .map_err(|f| Error::io(f.op, target, &f.err))?
         {
             cache.insert(source, fi, d);
-            return Ok(());
+            return Ok(xattrs);
         }
         // The bytes that are copied are the bytes that are hashed: one
         // read feeds both, so a cache key can never describe other content
         // than what the layer holds.
-        let mut hasher = self.hashes.map(|_| FileHasher::new(source, fi, self.vis));
+        let mut hasher = self
+            .hashes
+            .map(|_| FileHasher::with_xattrs(source, fi, self.vis, xattrs.as_deref()));
         let mut each = |b: &[u8]| {
             if let Some(h) = &mut hasher {
                 h.update(b);
@@ -858,7 +885,7 @@ impl<'a> Copier<'a> {
                 cache.insert(source, fi, d);
             }
         }
-        Ok(())
+        Ok(xattrs)
     }
 
     fn copy_file_info(&self, fi: &Stat, name: &str) -> Result<(), Error> {
@@ -964,6 +991,13 @@ fn copy_xattrs(dst: &str, src: &str, vis: Visible) {
         if let Ok(v) = vis.lgetxattr(src, &k) {
             let _ = sys::lsetxattr(dst, &k, &v);
         }
+    }
+}
+
+/// [`copy_xattrs`] from a source's xattrs already read (by its copy).
+fn copy_xattr_values(dst: &str, xattrs: Option<&[(String, Vec<u8>)]>) {
+    for (k, v) in xattrs.unwrap_or_default() {
+        let _ = sys::lsetxattr(dst, k, v);
     }
 }
 
@@ -1106,6 +1140,7 @@ fn rm_path(root: &str, src: &str, allow_not_found: bool) -> Result<(), Error> {
 #[cfg(test)]
 mod sent_tests {
     use super::as_sent;
+    use crate::copy::{CopyAction, HashCache};
 
     #[test]
     fn context_times_come_out_as_buildkit_sets_them() {
@@ -1121,5 +1156,42 @@ mod sent_tests {
         assert_eq!(t(8589934592), 8589934592);
         assert_eq!(t(9300000000), -2147483648);
         assert_eq!(t(-3_000_000_000), -2147483648);
+    }
+
+    /// Benchmark (not a test): the xattr calls a copy of N files with K
+    /// xattrs each makes on its source, read through a context handle (so
+    /// the probe counts them). Run alone, for quiet counts:
+    /// `cargo test --profile fast -p kiri-forge --lib -- --ignored --exact copy::fsutil::sent_tests::bench_xattr_calls_of_a_copy --nocapture --test-threads=1`
+    /// and take the median of the runs printed.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_xattr_calls_of_a_copy() {
+        const N: usize = 500;
+        const K: usize = 2;
+        let base = std::env::temp_dir().join(format!("kiri-xattr-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("m")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for i in 0..N {
+            let p = src.join(format!("m/f{i:03}"));
+            std::fs::write(&p, format!("{i}\n")).unwrap();
+            for k in 0..K {
+                // The portable wrapper: on macOS setxattr takes a flags argument.
+                crate::copy::sys::lsetxattr(p.to_str().unwrap(), &format!("user.bench{k}"), &[b'v'; 4]).unwrap();
+            }
+        }
+        let root = crate::context::Root::open(&src, None, &[]).unwrap();
+        let action = CopyAction { src: ".".into(), dest: ".".into(), dir_copy_contents: true, create_dest_path: true, ..Default::default() };
+        for run in 0..3 {
+            let d = dst.join(format!("run{run}"));
+            std::fs::create_dir_all(&d).unwrap();
+            crate::context::probe::start(std::time::Duration::ZERO);
+            crate::copy::copy_in_context(&root, &d, &action, None, Some(&HashCache::new()), None).unwrap();
+            let n = crate::context::probe::take();
+            eprintln!("bench_xattr run {run}: {} xattr calls for {N} files with {K} xattrs each ({n:?})", n.xattr);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

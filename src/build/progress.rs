@@ -9,6 +9,7 @@
 //! Licence texts and upstream notices are in NOTICE, section "Code ported
 //! into Kiri".
 
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use crate::ports::Stream;
@@ -88,11 +89,11 @@ impl OwnedEvent {
 /// the end of the events).
 #[derive(Debug)]
 pub struct Plain {
-    started: Vec<(usize, Instant)>,
+    started: HashMap<usize, Instant>,
     partial: Vec<u8>,
-    numbers: Vec<(usize, usize)>,
+    numbers: HashMap<usize, usize>,
     /// Text held back behind base images whose last line is not known yet.
-    held: Vec<Held>,
+    held: VecDeque<Held>,
     resolving: Vec<usize>,
 }
 
@@ -111,16 +112,16 @@ impl Default for Plain {
 
 impl Plain {
     pub fn new() -> Plain {
-        Plain { started: Vec::new(), partial: Vec::new(), numbers: Vec::new(), held: Vec::new(), resolving: Vec::new() }
+        Plain { started: HashMap::new(), partial: Vec::new(), numbers: HashMap::new(), held: VecDeque::new(), resolving: Vec::new() }
     }
 
     /// The number vertex `v` is printed with.
     fn number(&mut self, v: usize) -> usize {
-        if let Some((_, n)) = self.numbers.iter().find(|(k, _)| *k == v) {
+        if let Some(n) = self.numbers.get(&v) {
             return *n;
         }
         let n = self.numbers.len() + 1;
-        self.numbers.push((v, n));
+        self.numbers.insert(v, n);
         n
     }
 
@@ -149,7 +150,7 @@ impl Plain {
             let text = self.flush(vertex);
             let n = self.number(vertex);
             self.hold(text);
-            self.held.push(Held::Open(vertex, n, seconds));
+            self.held.push_back(Held::Open(vertex, n, seconds));
             return out;
         }
         let text = self.render_now(e);
@@ -165,13 +166,13 @@ impl Plain {
     /// first that is still open.
     fn release(&mut self, all: bool) -> String {
         let mut out = String::new();
-        while let Some(h) = self.held.first() {
+        while let Some(h) = self.held.front() {
             match *h {
                 Held::Text(ref t) => out.push_str(t),
                 Held::Open(_, n, seconds) if all => out.push_str(&format!("#{n} DONE {seconds:.1}s\n\n")),
                 Held::Open(..) => break,
             }
-            self.held.remove(0);
+            self.held.pop_front();
         }
         out
     }
@@ -180,9 +181,9 @@ impl Plain {
         if text.is_empty() {
             return;
         }
-        match self.held.last_mut() {
+        match self.held.back_mut() {
             Some(Held::Text(t)) => t.push_str(&text),
-            _ => self.held.push(Held::Text(text)),
+            _ => self.held.push_back(Held::Text(text)),
         }
     }
 
@@ -195,7 +196,7 @@ impl Plain {
         match *e {
             Event::Announce { .. } => String::new(),
             Event::Start { vertex, name } => {
-                self.started.push((vertex, Instant::now()));
+                self.started.insert(vertex, Instant::now());
                 let n = self.number(vertex);
                 format!("#{n} {name}\n")
             }
@@ -205,13 +206,17 @@ impl Plain {
             }
             Event::Log { vertex, data, .. } => {
                 self.partial.extend_from_slice(data);
-                let secs = self.started.iter().rev().find(|(v, _)| *v == vertex).map_or(0.0, |(_, t)| t.elapsed().as_secs_f64());
+                let secs = self.started.get(&vertex).map_or(0.0, |t| t.elapsed().as_secs_f64());
                 let vertex = self.number(vertex);
                 let mut out = String::new();
-                while let Some(nl) = self.partial.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = self.partial.drain(..=nl).collect();
-                    out.push_str(&format!("#{vertex} {} {}\n", log_time(secs), String::from_utf8_lossy(&line[..line.len() - 1])));
+                // Whole lines by index; the buffer is cut once at the end.
+                let mut used = 0;
+                while let Some(i) = self.partial[used..].iter().position(|b| *b == b'\n') {
+                    let line = &self.partial[used..used + i];
+                    out.push_str(&format!("#{vertex} {} {}\n", log_time(secs), String::from_utf8_lossy(line)));
+                    used += i + 1;
                 }
+                self.partial.drain(..used);
                 out
             }
             Event::Status { vertex, text } => {
@@ -308,5 +313,41 @@ fn log_time(s: f64) -> String {
         format!("{s:.2}")
     } else {
         format!("{s:.1}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A/B: 1 MB of logs in 80-byte lines through `Plain::render`. Every
+    /// line used to be drained from the front of the partial buffer.
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_plain_render_one_mb_of_lines() {
+        let mut data = Vec::with_capacity(1 << 20);
+        let line = [b'x'; 79];
+        while data.len() < (1 << 20) {
+            data.extend_from_slice(&line);
+            data.push(b'\n');
+        }
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let mut p = Plain::new();
+            p.render(&Event::Start {
+                vertex: 1,
+                name: "RUN x",
+            });
+            let t = std::time::Instant::now();
+            let out = p.render(&Event::Log {
+                vertex: 1,
+                stream: Stream::Stdout,
+                data: &data,
+            });
+            times.push(t.elapsed());
+            std::hint::black_box(out);
+        }
+        times.sort();
+        eprintln!("bench Plain::render 1 MB of 80-byte lines: {:?}", times[1]);
     }
 }

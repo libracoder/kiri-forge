@@ -184,24 +184,27 @@ fn seal(b: &mut [u8; BLOCK]) {
     b[155] = b' ';
 }
 
+/// `put_str`, cutting to ASCII first only when the header is PAX's (the
+/// USTAR header is all ASCII already, so the common case copies once).
+fn put_clean(field: &mut [u8], s: &[u8], to_ascii: bool) {
+    if !to_ascii || ascii(s) {
+        return put_str(field, s);
+    }
+    let cut: Vec<u8> = s.iter().copied().filter(|c| *c < 0x80).collect();
+    put_str(field, &cut);
+}
+
 /// Go's `templateV7Plus`.
 fn template(e: &Entry<'_>, name: &[u8], to_ascii: bool) -> [u8; BLOCK] {
     let mut b = [0u8; BLOCK];
-    let clean = |s: &[u8]| -> Vec<u8> {
-        if to_ascii {
-            s.iter().copied().filter(|c| *c < 0x80).collect()
-        } else {
-            s.to_vec()
-        }
-    };
-    put_str(&mut b[0..100], &clean(name));
+    put_clean(&mut b[0..100], name, to_ascii);
     put_octal(&mut b[100..108], i128::from(e.mode));
     put_octal(&mut b[108..116], i128::from(e.uid));
     put_octal(&mut b[116..124], i128::from(e.gid));
     put_octal(&mut b[124..136], i128::from(e.size));
     put_octal(&mut b[136..148], i128::from(e.mtime));
     b[156] = e.kind.flag();
-    put_str(&mut b[157..257], &clean(e.link));
+    put_clean(&mut b[157..257], e.link, to_ascii);
     // uname and gname stay empty: names are never looked up.
     b[265] = 0;
     b[297] = 0;
@@ -353,22 +356,23 @@ pub fn write_spliced(
         {
             return Err(Error::Refused(format!("bad path in a copy: {:?}", e.path)));
         }
-        let (kind, link, size, name) = match &e.kind {
-            CopyKind::Dir => (Kind::Dir, &b""[..], 0, format!("{}/", e.path)),
-            CopyKind::File(Content::Inline(bytes)) => {
+        // known_size parses the digest and looks through the previous layer,
+        // the held bytes and the read-ahead: ask it once, not twice.
+        let known = match &e.kind {
+            CopyKind::File(Content::Context { sha256, .. } | Content::InContext { sha256, .. }) => {
+                out.known_size(sha256)
+            }
+            _ => None,
+        };
+        let (kind, link, size, name) = match (known, &e.kind) {
+            (_, CopyKind::Dir) => (Kind::Dir, &b""[..], 0, format!("{}/", e.path)),
+            (_, CopyKind::File(Content::Inline(bytes))) => {
                 (Kind::File, &b""[..], bytes.len() as u64, e.path.clone())
             }
-            CopyKind::File(Content::Context { sha256, .. } | Content::InContext { sha256, .. })
-                if out.known_size(sha256).is_some() =>
-            {
-                (
-                    Kind::File,
-                    &b""[..],
-                    out.known_size(sha256).unwrap_or(0),
-                    e.path.clone(),
-                )
+            (Some(size), CopyKind::File(Content::Context { .. } | Content::InContext { .. })) => {
+                (Kind::File, &b""[..], size, e.path.clone())
             }
-            CopyKind::File(Content::Context { path, .. }) => {
+            (_, CopyKind::File(Content::Context { path, .. })) => {
                 let _p = crate::context::probe::call(crate::context::probe::Op::Stat);
                 let m = std::fs::symlink_metadata(path)?;
                 if !m.is_file() {
@@ -379,7 +383,7 @@ pub fn write_spliced(
                 }
                 (Kind::File, &b""[..], m.len(), e.path.clone())
             }
-            CopyKind::File(Content::InContext { root, rel, .. }) => {
+            (_, CopyKind::File(Content::InContext { root, rel, .. })) => {
                 let st = root.lstat(rel.as_os_str().as_bytes())?;
                 #[allow(clippy::unnecessary_cast)]
                 let is_file = (st.st_mode as u32 & libc::S_IFMT as u32) == (libc::S_IFREG as u32);
@@ -394,15 +398,19 @@ pub fn write_spliced(
                 let size = st.st_size as u64;
                 (Kind::File, &b""[..], size, e.path.clone())
             }
-            CopyKind::Symlink { target } => (Kind::Symlink, target.as_bytes(), 0, e.path.clone()),
-            CopyKind::Hardlink { target } => (Kind::HardLink, target.as_bytes(), 0, e.path.clone()),
-            CopyKind::Device { block, .. } => (
+            (_, CopyKind::Symlink { target }) => {
+                (Kind::Symlink, target.as_bytes(), 0, e.path.clone())
+            }
+            (_, CopyKind::Hardlink { target }) => {
+                (Kind::HardLink, target.as_bytes(), 0, e.path.clone())
+            }
+            (_, CopyKind::Device { block, .. }) => (
                 if *block { Kind::Block } else { Kind::Char },
                 &b""[..],
                 0,
                 e.path.clone(),
             ),
-            CopyKind::Fifo => (Kind::Fifo, &b""[..], 0, e.path.clone()),
+            (_, CopyKind::Fifo) => (Kind::Fifo, &b""[..], 0, e.path.clone()),
         };
         let (devmajor, devminor) = match e.kind {
             CopyKind::Device { major, minor, .. } => (major, minor),
@@ -473,6 +481,8 @@ pub fn non_cap_xattr_lines(copy: &CopyLayer) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::ports::{CopyEntry, Digest};
+    #[cfg(feature = "bench-alloc")]
+    use crate::testalloc::ALLOCS;
     use std::io::Read as _;
 
     fn file<'a>(name: &'a [u8], size: u64) -> Entry<'a> {
@@ -810,6 +820,52 @@ mod tests {
                 (b'6', Some(0), Some(0), 0)
             ]
         );
+    }
+
+    /// Times `header()` and counts its allocations: `N` calls per sample,
+    /// `SAMPLES` samples, the output buffer reused as the layer writer
+    /// reuses it; the median sample is printed (one run of this machine
+    /// varies by ten percent or more).
+    #[cfg(feature = "bench-alloc")]
+    fn measure(what: &str, e: &Entry<'_>) {
+        const N: usize = 1_000_000;
+        const SAMPLES: usize = 5;
+        let mut out = Vec::with_capacity(3 * BLOCK);
+        header(&mut out, std::hint::black_box(e));
+        let mut times = Vec::with_capacity(SAMPLES);
+        let mut allocs = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            out.clear();
+            let a = ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            let mut len = 0;
+            for _ in 0..N {
+                out.clear();
+                header(&mut out, std::hint::black_box(e));
+                len += out.len();
+            }
+            times.push(start.elapsed());
+            allocs.push(ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - a);
+            std::hint::black_box(len);
+        }
+        times.sort();
+        allocs.sort();
+        println!(
+            "{what}: median {:.1} ns/header over {SAMPLES} x {N}, {:.1} allocs/header",
+            times[SAMPLES / 2].as_nanos() as f64 / N as f64,
+            allocs[SAMPLES / 2] as f64 / N as f64
+        );
+    }
+
+    #[cfg(feature = "bench-alloc")]
+    #[test]
+    #[ignore = "benchmark: cargo test --profile fast -p kiri-forge --lib bench_header -- --ignored --nocapture"]
+    fn bench_header() {
+        let mut link = file(b"usr/lib/x86_64-linux-gnu/libc.so.6", 0);
+        link.kind = Kind::Symlink;
+        link.link = b"libc-2.39.so";
+        measure("file", &file(b"usr/lib/x86_64-linux-gnu/libc.so.6", 4096));
+        measure("symlink", &link);
     }
 
     #[test]

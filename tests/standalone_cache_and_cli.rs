@@ -1188,6 +1188,8 @@ fn build_with_store<R: StepRunner>(
     let mut opts = build::Options::for_engine(host_port_platform());
     opts.work = work;
     opts.export_cache = true;
+    // Its cache_traces feed the export below.
+    opts.collect_traces = true;
     let res = build::build(
         dockerfile,
         context,

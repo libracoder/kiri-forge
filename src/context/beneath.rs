@@ -121,30 +121,292 @@ fn last() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// Descriptor-relative fallback for Linux kernels older than 5.6 (or seccomp
+/// environments where `openat2` returns `ENOSYS`/`EPERM`). Walks `path`
+/// component by component holding an open directory descriptor (`O_PATH`),
+/// reads each symlink directly from its `O_PATH | O_NOFOLLOW` descriptor via
+/// `readlinkat(fd, "")`, rejects any intermediate or final `/proc`, `/dev`, or
+/// `/sys` path (both lexically and by `fstatfs`), and returns the validated
+/// descriptor directly (or opens with `openat(..., flags | O_NOFOLLOW)` and
+/// confirms matching `(st_dev, st_ino)` for readable opens) so no path-swap
+/// TOCTOU exists between validation and opening.
+#[cfg(target_os = "linux")]
+fn open_no_magiclinks_fallback(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
+    use std::collections::VecDeque;
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    if super::index::lexical_virtual_fs(path) {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+
+    let check_virtual_fs = |fd: &OwnedFd| -> io::Result<()> {
+        // SAFETY: zeroed statfs buffer; valid fd.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+            return Err(last());
+        }
+        const SYSFS_MAGIC: i64 = 0x6265_6572;
+        #[allow(clippy::unnecessary_cast)]
+        if matches!(fs.f_type as i64, x if x == libc::PROC_SUPER_MAGIC as i64 || x == SYSFS_MAGIC) {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        Ok(())
+    };
+
+    let fstat_fd = |fd: &OwnedFd| -> io::Result<libc::stat> {
+        // SAFETY: zeroed stat buffer; valid fd.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(last());
+        }
+        Ok(st)
+    };
+
+    let readlink_fd = |fd: &OwnedFd| -> io::Result<PathBuf> {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            // SAFETY: Linux 2.6.39+ supports empty pathname on O_PATH|O_NOFOLLOW symlink fd.
+            let n = unsafe {
+                libc::readlinkat(
+                    fd.as_raw_fd(),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(last());
+            }
+            let n = n as usize;
+            if n < buf.len() {
+                return Ok(PathBuf::from(OsStr::from_bytes(&buf[..n])));
+            }
+            if buf.len() >= 65_536 {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    };
+
+    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => queue.push_back("..".into()),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
+            Component::Prefix(p) => queue.push_back(p.as_os_str().to_os_string()),
+        }
+    }
+
+    let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let (mut dir_fd, mut cur) = if path.is_absolute() {
+        // SAFETY: NUL-terminated literal.
+        let root_fd = own(unsafe { libc::open(c"/".as_ptr(), dir_flags) })?;
+        (root_fd, PathBuf::from("/"))
+    } else {
+        // SAFETY: NUL-terminated literal.
+        let cwd_fd = own(unsafe { libc::open(c".".as_ptr(), dir_flags) })?;
+        (cwd_fd, std::env::current_dir()?)
+    };
+
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == ".." {
+            cur.pop();
+            if super::index::lexical_virtual_fs(&cur) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            // SAFETY: valid dir_fd and NUL-terminated literal.
+            let next_dir = own(unsafe { libc::openat(dir_fd.as_raw_fd(), c"..".as_ptr(), dir_flags) })?;
+            check_virtual_fs(&next_dir)?;
+            dir_fd = next_dir;
+            continue;
+        }
+
+        let candidate_path = cur.join(&part);
+        if super::index::lexical_virtual_fs(&candidate_path) {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let c_part = cstr(part.as_bytes())?;
+        // SAFETY: valid dir_fd and NUL-terminated c_part.
+        let entry_fd = own(unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        let st = fstat_fd(&entry_fd)?;
+        #[allow(clippy::unnecessary_cast)]
+        let kind = (st.st_mode as u32) & (libc::S_IFMT as u32);
+        #[allow(clippy::unnecessary_cast)]
+        if kind == libc::S_IFLNK as u32 {
+            hops += 1;
+            if hops > 40 {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = readlink_fd(&entry_fd)?;
+            let next_base = if target.is_absolute() {
+                PathBuf::from("/")
+            } else {
+                cur.clone()
+            };
+            if super::index::lexical_virtual_fs(&next_base.join(&target)) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let mut rest = VecDeque::new();
+            for c in target.components() {
+                match c {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::ParentDir => rest.push_back("..".into()),
+                    Component::Normal(s) => rest.push_back(s.to_os_string()),
+                    Component::Prefix(p) => rest.push_back(p.as_os_str().to_os_string()),
+                }
+            }
+            while let Some(p) = queue.pop_front() {
+                rest.push_back(p);
+            }
+            if target.is_absolute() {
+                // SAFETY: NUL-terminated literal.
+                dir_fd = own(unsafe { libc::open(c"/".as_ptr(), dir_flags) })?;
+                cur = PathBuf::from("/");
+            }
+            queue = rest;
+            continue;
+        }
+
+        check_virtual_fs(&entry_fd)?;
+        if queue.is_empty() {
+            if (flags & libc::O_PATH) != 0 {
+                #[allow(clippy::unnecessary_cast)]
+                if (flags & libc::O_DIRECTORY) != 0 && kind != libc::S_IFDIR as u32 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                return Ok(entry_fd);
+            }
+            // SAFETY: valid dir_fd and NUL-terminated c_part; O_NOFOLLOW blocks symlink swaps.
+            let opened = own(unsafe {
+                libc::openat(dir_fd.as_raw_fd(), c_part.as_ptr(), flags | libc::O_NOFOLLOW)
+            })?;
+            let st2 = fstat_fd(&opened)?;
+            if (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            check_virtual_fs(&opened)?;
+            return Ok(opened);
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        if kind != libc::S_IFDIR as u32 {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        cur = candidate_path;
+        dir_fd = entry_fd;
+    }
+
+    // Reached when the path (or its final symlink) resolved to `dir_fd` itself (e.g. `/` or `.`).
+    check_virtual_fs(&dir_fd)?;
+    if (flags & libc::O_PATH) != 0 {
+        return Ok(dir_fd);
+    }
+    // SAFETY: valid dir_fd and NUL-terminated literal.
+    own(unsafe { libc::openat(dir_fd.as_raw_fd(), c".".as_ptr(), flags | libc::O_NOFOLLOW) })
+}
+
 impl Root {
     /// Opens the context folder `path` as `caller` (links in `path` itself
-    /// are followed, as the client follows them), and refuses it if it is,
-    /// holds or lies in `/proc`, `/dev`, `/sys` or one of `refused`.
+    /// are followed, as the client follows them, except procfs/fd magic links),
+    /// and refuses it if it is, holds or lies in `/proc`, `/dev`, `/sys` or
+    /// one of `refused`.
     pub fn open(
         path: &Path,
         caller: Option<Caller>,
         refused: &[PathBuf],
     ) -> Result<Root, ContextError> {
+        Self::open_verified(path, caller, refused, None)
+    }
+
+    /// Like [`Root::open`], and when `expected_dev_ino` is `Some((dev, ino))`,
+    /// verifies with `fstat` that the opened descriptor matches the exact
+    /// device and inode checked by the engine (closing path-swap races).
+    pub fn open_verified(
+        path: &Path,
+        caller: Option<Caller>,
+        refused: &[PathBuf],
+        expected_dev_ino: Option<(u64, u64)>,
+    ) -> Result<Root, ContextError> {
+        if super::index::lexical_virtual_fs(path) {
+            return Err(ContextError::Refused(path.to_path_buf()));
+        }
         let caller = caller.filter(needs_switch);
         let c = cstr(path.as_os_str().as_bytes()).map_err(|e| ContextError::Io(path.into(), e))?;
+        let flags = ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC;
         let fd = with(caller.as_ref(), || {
-            // SAFETY: c is NUL-terminated; the result is checked.
-            let fd =
-                unsafe { libc::open(c.as_ptr(), ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(last());
+            #[cfg(target_os = "linux")]
+            let fd = {
+                // SAFETY: zeroed storage is a valid open_how.
+                let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+                how.flags = flags as u64;
+                how.resolve = libc::RESOLVE_NO_MAGICLINKS;
+                // SAFETY: NUL-terminated path and valid open_how pointer.
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat2,
+                        libc::AT_FDCWD,
+                        c.as_ptr(),
+                        &how as *const libc::open_how,
+                        std::mem::size_of::<libc::open_how>(),
+                    )
+                };
+                match own(r as libc::c_int) {
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                        // Before Linux 5.6: walk component by component with open
+                        // directory descriptors so no symlink can traverse `/proc`,
+                        // `/dev`, or `/sys` and no path-swap TOCTOU exists.
+                        open_no_magiclinks_fallback(path, flags)?
+                    }
+                    r => r?,
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            // SAFETY: c is NUL-terminated; checked by own.
+            let fd = own(unsafe { libc::open(c.as_ptr(), flags) })?;
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: zeroed storage for fstatfs.
+                let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: valid descriptor and out pointer.
+                if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+                    return Err(last());
+                }
+                const SYSFS_MAGIC: i64 = 0x6265_6572;
+                #[allow(clippy::unnecessary_cast)]
+                if matches!(fs.f_type as i64, x if x == libc::PROC_SUPER_MAGIC as i64 || x == SYSFS_MAGIC) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "virtual filesystem cannot be a build context",
+                    ));
+                }
             }
-            // SAFETY: a descriptor just opened and owned by nobody else.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+                // SAFETY: zeroed stat buffer; valid descriptor.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+                    return Err(last());
+                }
+                if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "build context changed between mount-namespace check and open",
+                    ));
+                }
+            }
+            Ok(fd)
         })
         .map_err(|e| ContextError::Io(path.into(), e))?;
         let real = real_path(&fd)
-            .or_else(|_| std::fs::canonicalize(path))
+            .or_else(|_| with(caller.as_ref(), || std::fs::canonicalize(path)))
             .map_err(|e| ContextError::Io(path.into(), e))?;
         if refused_root(&real, refused) {
             return Err(ContextError::Refused(real));
@@ -805,8 +1067,60 @@ impl Drop for Walking<'_> {
 /// no magic link (`/proc/self/fd/N`, `/dev/fd/N`) on the way: there "self"
 /// is the engine, whose own files a client never had.
 pub fn read_as(caller: Option<&Caller>, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_as_checked(caller, path, &[], limit)
+}
+
+/// Reads a regular file as `caller`, additionally refusing any path whose
+/// lexical or resolved location lies in `/proc`, `/dev`, `/sys` or `refused`.
+pub fn read_as_checked(
+    caller: Option<&Caller>,
+    path: &Path,
+    refused: &[PathBuf],
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    read_as_checked_verified(caller, path, refused, None, limit)
+}
+
+/// Like [`read_as_checked`], and when `expected_dev_ino` is `Some((dev, ino))`,
+/// verifies with `fstat` that the opened file matches the exact inode verified
+/// by the engine (closing path-swap races).
+pub fn read_as_checked_verified(
+    caller: Option<&Caller>,
+    path: &Path,
+    refused: &[PathBuf],
+    expected_dev_ino: Option<(u64, u64)>,
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    if super::index::lexical_virtual_fs(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let caller = caller.filter(|c| needs_switch(c));
     let f = with(caller, || open_named(path))?;
+    if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+        // SAFETY: zeroed stat buffer; valid descriptor.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Err(last());
+        }
+        if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dockerfile changed between mount-namespace check and open",
+            ));
+        }
+    }
+    if !refused.is_empty() {
+        let real = real_path_raw(f.as_raw_fd())?;
+        if refused_root(&real, refused) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} cannot be read", real.display()),
+            ));
+        }
+    }
     let mut out = Vec::new();
     io::Read::read_to_end(&mut io::Read::take(&f, limit.saturating_add(1)), &mut out)?;
     Ok(out)
@@ -836,16 +1150,16 @@ fn open_named(path: &Path) -> io::Result<std::fs::File> {
         };
         match own(r as libc::c_int) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                // Before Linux 5.6: refuse a path that leads into /proc,
-                // /sys or /dev by its name or where its links end.
-                let real = std::fs::canonicalize(path)?;
-                if [path, real.as_path()].iter().any(|p| {
-                    p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")
-                }) {
-                    return Err(not_regular());
-                }
-                // SAFETY: a NUL-terminated path; checked by own.
-                own(unsafe { libc::open(c.as_ptr(), flags) })?
+                // Before Linux 5.6: descriptor-relative traversal blocks `/proc`,
+                // `/sys`, and `/dev` hops without a check-then-open TOCTOU while
+                // preserving genuine `ENOENT`/`EACCES` errors.
+                open_no_magiclinks_fallback(path, flags).map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        not_regular()
+                    } else {
+                        e
+                    }
+                })?
             }
             r => r?,
         }
@@ -1151,22 +1465,28 @@ pub(crate) fn force_component_walk(on: bool) {
     WALK_ONLY.with(|w| w.set(on));
 }
 
-/// The real path of an open folder.
+/// The real path of an open descriptor (folder or file), derived solely from
+/// the descriptor itself without re-resolving any pathname.
 #[cfg(target_os = "linux")]
-fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+fn real_path_raw(fd: std::os::fd::RawFd) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
+fn real_path_raw(fd: std::os::fd::RawFd) -> io::Result<PathBuf> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes into buf.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
         return Err(last());
     }
     let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     buf.truncate(n);
     Ok(PathBuf::from(OsStr::from_bytes(&buf)))
+}
+
+/// The real path of an open folder.
+fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
+    real_path_raw(fd.as_raw_fd())
 }
 
 /// Asks for the size, then the bytes; again if they grew in between.
@@ -1292,12 +1612,63 @@ mod creds {
 
     use super::Caller;
 
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct CapData {
+        pub(super) effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    pub(super) const CAP_SYS_PTRACE_BIT: u32 = 1 << 19;
+
+    pub(super) fn capget() -> io::Result<[CapData; 2]> {
+        let mut hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        // SAFETY: `hdr` and `data` match the kernel v3 capability ABI for this thread (pid 0).
+        if unsafe { libc::syscall(libc::SYS_capget, &mut hdr as *mut CapHeader, data.as_mut_ptr()) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+
+    fn capset(data: &[CapData; 2]) -> io::Result<()> {
+        let hdr = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        // SAFETY: `hdr` and `data` match the kernel v3 capability ABI for this thread (pid 0).
+        if unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// The thread's own credentials, put back on drop.
     pub(super) struct Switched {
         fsuid: u32,
         fsgid: u32,
         /// The groups to put back, once they were changed.
         groups: Option<Vec<libc::gid_t>>,
+        /// Saved capabilities when `CAP_SYS_PTRACE` was dropped from effective.
+        caps: Option<[CapData; 2]>,
     }
 
     fn setfsuid(id: u32) -> u32 {
@@ -1349,15 +1720,17 @@ mod creds {
                     format!("cannot read the build context as uid {}", c.uid),
                 )
             };
+            let saved_caps = capget().map_err(|_| refuse())?;
             // Groups and gid first: setting them needs the capabilities a
             // fsuid other than 0 takes away. Nothing has changed if the
             // groups cannot be set; from then on, drop puts everything back.
             let (fsuid, fsgid) = (setfsuid(QUERY), setfsgid(QUERY));
             setgroups(&c.groups).map_err(|_| refuse())?;
-            let back = Switched {
+            let mut back = Switched {
                 fsuid,
                 fsgid,
                 groups: Some(saved),
+                caps: None,
             };
             setfsgid(c.gid);
             if setfsgid(QUERY) != c.gid {
@@ -1367,6 +1740,15 @@ mod creds {
             if setfsuid(QUERY) != c.uid {
                 return Err(refuse());
             }
+            // `setfsuid` clears `CAP_FS_MASK`, not `CAP_SYS_PTRACE`. Drop
+            // `CAP_SYS_PTRACE` from the thread's effective set while switched
+            // so another user's `/proc/<pid>/root` or `/cwd` cannot be opened.
+            if (saved_caps[0].effective & CAP_SYS_PTRACE_BIT) != 0 {
+                let mut cur = capget().map_err(|_| refuse())?;
+                cur[0].effective &= !CAP_SYS_PTRACE_BIT;
+                capset(&cur).map_err(|_| refuse())?;
+                back.caps = Some(saved_caps);
+            }
             Ok(back)
         }
     }
@@ -1375,11 +1757,13 @@ mod creds {
         fn drop(&mut self) {
             setfsuid(self.fsuid);
             setfsgid(self.fsgid);
+            let caps_err = self.caps.as_ref().is_some_and(|c| capset(c).is_err());
             // A thread that cannot get its own credentials back must not
             // go on to write anything.
             if setfsuid(QUERY) != self.fsuid
                 || setfsgid(QUERY) != self.fsgid
                 || self.groups.as_ref().is_some_and(|g| setgroups(g).is_err())
+                || caps_err
             {
                 std::process::abort();
             }
@@ -1901,5 +2285,122 @@ mod tests {
             let md = e.unwrap().metadata().unwrap();
             assert_eq!((md.uid(), md.gid()), (0, 0));
         }
+    }
+
+    #[test]
+    fn root_open_refuses_proc_magic_links_and_lexical_virtual_fs() {
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/proc/self/root/tmp")));
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/tmp/../proc/1/root")));
+        assert!(super::super::index::lexical_virtual_fs(Path::new("/sys/fs/cgroup")));
+        assert!(!super::super::index::lexical_virtual_fs(Path::new("/tmp/proc-data")));
+
+        assert!(matches!(
+            Root::open(Path::new("/proc/self/root/tmp"), None, &[]),
+            Err(ContextError::Refused(_))
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let t = tmp("magiclink");
+            let link = t.0.join("hop");
+            std::os::unix::fs::symlink("/proc/self/root/tmp", &link).unwrap();
+            let err = Root::open(&link, None, &[]).unwrap_err();
+            assert!(
+                matches!(err, ContextError::Io(_, _) | ContextError::Refused(_)),
+                "symlink through /proc/self/root must be refused, got {err:?}"
+            );
+            // Relative and chained symlinks must also be refused by open_no_magiclinks_fallback.
+            let rel_link = t.0.join("rel-hop");
+            std::os::unix::fs::symlink("../../../../../../../../../../proc/self/root/tmp", &rel_link)
+                .unwrap();
+            assert_eq!(
+                open_no_magiclinks_fallback(&rel_link, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            let chain = t.0.join("chain-hop");
+            std::os::unix::fs::symlink(&rel_link, &chain).unwrap();
+            assert_eq!(
+                open_no_magiclinks_fallback(&chain, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+            // Valid directory and regular file open cleanly via the fallback.
+            let ok_file = t.0.join("ok.df");
+            std::fs::write(&ok_file, b"FROM scratch\n").unwrap();
+            assert!(
+                open_no_magiclinks_fallback(&t.0, ROOT_FLAGS | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .is_ok()
+            );
+            assert!(
+                open_no_magiclinks_fallback(&ok_file, libc::O_RDONLY | libc::O_CLOEXEC).is_ok()
+            );
+            // Genuine missing file preserves ENOENT.
+            assert_eq!(
+                open_no_magiclinks_fallback(&t.0.join("missing.df"), libc::O_RDONLY | libc::O_CLOEXEC)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+    }
+
+    #[test]
+    fn read_as_checked_refuses_dockerfile_in_refused_dir_and_symlinks() {
+        let t = tmp("df-refused");
+        let secret_dir = t.0.join("engine-state");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("secret.txt");
+        std::fs::write(&secret_file, b"top-secret").unwrap();
+        let link = t.0.join("Dockerfile");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+
+        let err1 = read_as_checked(None, &secret_file, std::slice::from_ref(&secret_dir), 4096)
+            .unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::PermissionDenied);
+
+        let err2 = read_as_checked(None, &link, std::slice::from_ref(&secret_dir), 4096)
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
+
+        let ok_file = t.0.join("ok.df");
+        std::fs::write(&ok_file, b"FROM scratch\n").unwrap();
+        assert_eq!(
+            read_as_checked(None, &ok_file, std::slice::from_ref(&secret_dir), 4096).unwrap(),
+            b"FROM scratch\n"
+        );
+        // Mismatched expected (dev, ino) refuses both Root::open_verified and read_as_checked_verified.
+        assert!(Root::open_verified(&t.0, None, &[], Some((0, 0))).is_err());
+        let err3 = read_as_checked_verified(None, &ok_file, &[], Some((0, 0)), 4096).unwrap_err();
+        assert_eq!(err3.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn switched_drops_cap_sys_ptrace_and_restores_on_exit() {
+        if !is_root() {
+            return;
+        }
+        let before = super::creds::capget().unwrap();
+        let had_ptrace = (before[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0;
+        let caller = Caller {
+            uid: U,
+            gid: U,
+            groups: vec![G],
+        };
+        let inside_has_ptrace = with(Some(&caller), || {
+            let cur = super::creds::capget()?;
+            Ok((cur[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0)
+        })
+        .unwrap();
+        assert!(!inside_has_ptrace, "CAP_SYS_PTRACE must be cleared while switched");
+        let after = super::creds::capget().unwrap();
+        assert_eq!(
+            (after[0].effective & super::creds::CAP_SYS_PTRACE_BIT) != 0,
+            had_ptrace,
+            "CAP_SYS_PTRACE must be restored on drop"
+        );
     }
 }

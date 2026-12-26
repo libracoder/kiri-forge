@@ -531,8 +531,9 @@ impl<'a> Splicer<'a> {
 
     /// The size of the body with this sha256 in the previous layer, or of
     /// the bytes the key's read kept ([`crate::held`]), for a header
-    /// written before its body: such a body is taken from there and
-    /// checked, so the file itself need not be looked at.
+    /// written before its body: such a body is taken from there by its
+    /// sha256 and its length checked, so the file itself need not be
+    /// looked at.
     pub fn known_size(&self, sha256: &Digest) -> Option<u64> {
         let sha = sha_bytes(sha256).ok()?;
         if let Some(n) = self
@@ -663,15 +664,24 @@ impl<'a> Splicer<'a> {
     }
 
     /// Writes the body from the bytes the key's read kept, if it kept
-    /// these: checked against the sha256 as a body from the previous layer
-    /// is.
+    /// these: they are under the sha256 the key was made of, so only
+    /// their length is checked, as for a body read ahead (a debug build
+    /// rehashes them).
     fn copy_held(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
         let Some(body) = crate::held::find(sha) else {
             return Ok(false);
         };
-        if body.len() as u64 != size || Sha256::digest(&body).as_slice() != sha {
+        if body.len() as u64 != size {
             return Ok(false);
         }
+        // The read hashed these bytes under this key, so rehashing in
+        // release would cost what holding them saved; debug builds and
+        // tests pay it to catch a body filed under the wrong key.
+        debug_assert_eq!(
+            Sha256::digest(&body).as_slice(),
+            sha,
+            "the held body is not the one under its key"
+        );
         self.out.write_all(&body)?;
         self.note(*sha, size);
         self.pos += size;
@@ -1558,5 +1568,61 @@ mod tests {
         let bad = [Run { prev: usize::MAX, new: 0, len: 2 }];
         let err = write_entries(&mut s, &entries, &bad, &mut |_, _| Ok(())).unwrap_err();
         assert!(matches!(err, Error::Mismatch(_)), "{err:?}");
+    }
+
+    /// How long finding a held body takes for 10k files of 64 KiB whose
+    /// bytes the key's read kept: a first build's COPY of a big context.
+    /// Ignored: it is a benchmark, run by hand with
+    /// `cargo test --profile fast -p kiri-forge --lib -- --ignored --nocapture bench_held`.
+    #[test]
+    #[ignore]
+    fn bench_held_find() {
+        use std::time::Instant;
+        const FILES: usize = 10_000;
+        const SIZE: usize = 64 << 10;
+        // How many builds are live at once (each its own store), as a
+        // build server has: HELD_BUILDS=8.
+        let builds: usize = std::env::var("HELD_BUILDS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0 && FILES.is_multiple_of(n)).unwrap_or(1);
+        let each = FILES / builds;
+        let stores: Vec<_> = (0..builds).map(|_| crate::held::Held::new()).collect();
+        let mut shas = Vec::new();
+        for (k, h) in stores.iter().enumerate() {
+            shas.extend(h.fill_for_bench(k * each, each, SIZE));
+        }
+        let mut rounds = Vec::new();
+        for _ in 0..10 {
+            let t = Instant::now();
+            for _ in 0..10 {
+                for sha in &shas {
+                    assert!(crate::held::find(sha).is_some());
+                }
+            }
+            rounds.push(t.elapsed());
+        }
+        rounds.sort();
+        eprintln!("{FILES} held bodies of {SIZE} B in {builds} live builds: find {:?} per {} calls", rounds[5], FILES * 10);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_held_copy() {
+        use std::time::Instant;
+        const FILES: usize = 10_000;
+        const SIZE: usize = 64 << 10;
+        let held = crate::held::Held::new();
+        let shas = held.fill_for_bench(0, FILES, SIZE);
+        let mut rounds = Vec::new();
+        for _ in 0..3 {
+            let mut out = io::sink();
+            let mut s = Splicer::new(&mut out, None);
+            let t = Instant::now();
+            for sha in &shas {
+                assert!(s.copy_held(sha, SIZE as u64).unwrap());
+            }
+            rounds.push(t.elapsed());
+            s.finish().unwrap();
+        }
+        rounds.sort();
+        eprintln!("{FILES} held bodies of {SIZE} B: copy_held {:?}", rounds[1]);
     }
 }

@@ -128,9 +128,35 @@ impl From<WalkError> for ContextError {
     }
 }
 
+/// Whether the lexical form of `path` (resolving `.` and `..` without touching
+/// the filesystem) names or lies beneath `/proc`, `/dev`, or `/sys`. Checking
+/// this before opening or canonicalizing blocks `/proc/<pid>/root/...` magic
+/// links even when the target path resolves elsewhere.
+pub fn lexical_virtual_fs(path: &Path) -> bool {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => norm.push(p.as_os_str()),
+            Component::RootDir => norm.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::Normal(s) => norm.push(s),
+        }
+    }
+    ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|v| norm == Path::new(v) || norm.starts_with(v))
+}
+
 /// The real path of a context folder, or an error if it is (or holds, or
 /// lies in) `/proc`, `/dev`, `/sys` or one of `refused`.
 pub fn check_root(root: &Path, refused: &[PathBuf]) -> Result<PathBuf, ContextError> {
+    if lexical_virtual_fs(root) {
+        return Err(ContextError::Refused(root.to_path_buf()));
+    }
     let real = std::fs::canonicalize(root).map_err(|e| ContextError::Io(root.into(), e))?;
     if refused_root(&real, refused) {
         return Err(ContextError::Refused(real));
@@ -172,7 +198,7 @@ fn same_content_stat(md: &std::fs::Metadata, e: &Entry) -> bool {
 /// on the way, not only for the last name).
 pub fn hash_file(full: &Path, walked: &Entry, sink: &mut dyn Write) -> io::Result<Hashed> {
     let f = open_real(full).map_err(|e| if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) { replaced() } else { e })?;
-    hash_open(f, walked, sink)
+    hash_open(f, walked, sink, &mut vec![0u8; HASH_BUF])
 }
 
 /// Opens the file at the absolute path `full` beneath /, with no link
@@ -191,13 +217,22 @@ pub fn open_real(full: &Path) -> io::Result<std::fs::File> {
 /// [`hash_file`] for the file at `rel` in a context opened as a [`Root`]:
 /// opened beneath it, as its caller.
 pub fn hash_in(root: &super::Root, rel: &Path, walked: &Entry, sink: &mut dyn Write) -> io::Result<Hashed> {
+    hash_in_buf(root, rel, walked, sink, &mut vec![0u8; HASH_BUF])
+}
+
+/// [`hash_in`] reading through `buf`, so a loop over many files allocates
+/// one buffer, not one per file.
+fn hash_in_buf(root: &super::Root, rel: &Path, walked: &Entry, sink: &mut dyn Write, buf: &mut [u8]) -> io::Result<Hashed> {
     // a link anywhere on the way (ELOOP), or a folder on the way that is
     // no longer one (ENOTDIR): not the walked file
     let f = root.open_file(rel).map_err(|e| if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) { replaced() } else { e })?;
-    hash_open(f, walked, sink)
+    hash_open(f, walked, sink, buf)
 }
 
-fn hash_open(mut f: std::fs::File, walked: &Entry, sink: &mut dyn Write) -> io::Result<Hashed> {
+/// Size of the read buffer: one read per syscall for most files.
+const HASH_BUF: usize = 256 * 1024;
+
+fn hash_open(mut f: std::fs::File, walked: &Entry, sink: &mut dyn Write, buf: &mut [u8]) -> io::Result<Hashed> {
     use super::probe::{Op, call};
     let before = {
         let _p = call(Op::Stat);
@@ -208,12 +243,11 @@ fn hash_open(mut f: std::fs::File, walked: &Entry, sink: &mut dyn Write) -> io::
     }
     let mut stable = same_content_stat(&before, walked);
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
     let mut n: u64 = 0;
     loop {
         let r = {
             let _p = call(Op::Read);
-            f.read(&mut buf)
+            f.read(buf)
         };
         let k = match r {
             Ok(0) => break,
@@ -264,19 +298,31 @@ fn same_stat(i: &IndexEntry, e: &Entry) -> bool {
 fn hash_all(root: &super::Root, entries: &[Entry], todo: &[usize], threads: usize) -> Vec<(usize, io::Result<Hashed>)> {
     // each thread opens as the caller (the switch is per thread and per
     // open), and reads what it opened
-    let one = |i: usize| (i, hash_in(root, entries[i].rel_path(), &entries[i], &mut io::sink()));
+    let one = |i: usize, buf: &mut [u8]| (i, hash_in_buf(root, entries[i].rel_path(), &entries[i], &mut io::sink(), buf));
     if threads <= 1 || todo.len() < 2 {
-        return todo.iter().map(|&i| one(i)).collect();
+        let mut buf = vec![0u8; HASH_BUF];
+        return todo.iter().map(|&i| one(i, &mut buf)).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
-        let mut out = Vec::new();
-        loop {
-            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(&i) = todo.get(k) else { break };
-            out.push(one(i));
+        // one read buffer per worker, not one per file
+        let mut buf = vec![0u8; HASH_BUF];
+        let mut run = || {
+            let mut out = Vec::new();
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&i) = todo.get(k) else { break };
+                out.push(one(i, &mut buf));
+            }
+            out
+        };
+        // hold the caller's credentials for the whole batch: each open then
+        // makes no switch of its own. A switch that fails leaves the reads
+        // to open as before (one switch per file).
+        match root.scope(|| Ok(run())) {
+            Ok(out) => out,
+            Err(_) => run(),
         }
-        out
     };
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.min(todo.len())).filter_map(|_| std::thread::Builder::new().name("kiri-hash".into()).spawn_scoped(s, work).ok()).collect();
@@ -575,12 +621,7 @@ mod tests {
     fn refuses_proc_dev_sys_and_state() {
         for p in ["/proc", "/proc/self", "/dev", "/sys", "/sys/kernel", "/"] {
             let r = check_root(Path::new(p), &[]);
-            if Path::new(p).exists() {
-                assert!(matches!(r, Err(ContextError::Refused(_))), "{p}");
-            } else {
-                // macOS has no /proc or /sys: there is nothing to build from.
-                assert!(matches!(r, Err(ContextError::Io(..))), "{p}");
-            }
+            assert!(matches!(r, Err(ContextError::Refused(_))), "{p}: {r:?}");
         }
         let t = Tmp::new();
         let state = t.0.join("state");

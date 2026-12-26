@@ -158,6 +158,30 @@ impl HashCache {
 /// (`NewFileHash`, `v1TarHeaderSelect`): the name is left empty, the
 /// mtime is not part of it.
 fn file_header(path: &str, st: &Stat, vis: Visible) -> Result<Vec<u8>, Error> {
+    let mut xattrs: Vec<(String, Vec<u8>)> = Vec::new();
+    let keys = vis.llistxattr(path).map_err(|e| {
+        // a file the caller may not read fails as its open does, also
+        // where the xattr list is refused first (macOS)
+        if e == libc::EACCES
+            && st.fmt() == sys::S_IFREG
+            && let Err(o) = vis.open(path)
+        {
+            return Error::io("open", path, &o);
+        }
+        Error::path("llistxattr", path, e)
+    })?;
+    for k in keys {
+        if (k == "security.capability" || (!k.starts_with("security.") && !k.starts_with("system.")))
+            && let Ok(v) = vis.lgetxattr(path, &k) {
+                xattrs.push((k, v));
+            }
+    }
+    file_header_with(path, st, vis, &xattrs)
+}
+
+/// [`file_header`] from xattrs already read: a copy reads a file's xattrs
+/// once and uses them for its hash and for the copy.
+fn file_header_with(path: &str, st: &Stat, vis: Visible, xattrs: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Error> {
     let fmt = st.fmt();
     let mut mode = st.perm() as i64;
     let (typeflag, size, link) = match fmt {
@@ -176,24 +200,11 @@ fn file_header(path: &str, st: &Stat, vis: Visible) -> Result<Vec<u8>, Error> {
     // The device numbers are never filled in: setUnixOpt tests the type
     // with `Mode&S_IFLNK == 0`, and S_IFLNK shares a bit with S_IFCHR and
     // S_IFBLK, so for devices that test fails and they hash as 0, 0.
-    let mut xattrs: Vec<(String, Vec<u8>)> = Vec::new();
-    let keys = vis.llistxattr(path).map_err(|e| {
-        // a file the caller may not read fails as its open does, also
-        // where the xattr list is refused first (macOS)
-        if e == libc::EACCES
-            && fmt == sys::S_IFREG
-            && let Err(o) = vis.open(path)
-        {
-            return Error::io("open", path, &o);
-        }
-        Error::path("llistxattr", path, e)
-    })?;
-    for k in keys {
-        if (k == "security.capability" || (!k.starts_with("security.") && !k.starts_with("system.")))
-            && let Ok(v) = vis.lgetxattr(path, &k) {
-                xattrs.push((k, v));
-            }
-    }
+    let mut xattrs: Vec<(&str, &[u8])> = xattrs
+        .iter()
+        .filter(|(k, _)| k == "security.capability" || (!k.starts_with("security.") && !k.starts_with("system.")))
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
     xattrs.sort();
     // The build context (and a named context folder) reaches BuildKit with
     // every owner 0:0 (its client's `resetUIDAndGID`), so whose checkout it
@@ -219,19 +230,13 @@ fn file_header(path: &str, st: &Stat, vis: Visible) -> Result<Vec<u8>, Error> {
     }
     for (k, v) in xattrs {
         h.extend_from_slice(k.as_bytes());
-        h.extend_from_slice(&v);
+        h.extend_from_slice(v);
     }
     Ok(h)
 }
 
 fn hex_digest(h: Sha256) -> String {
-    let d = h.finalize();
-    let mut s = String::with_capacity(71);
-    s.push_str("sha256:");
-    for b in d.iter() {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    format!("sha256:{}", crate::ports::hex(&h.finalize()))
 }
 
 /// The checksum of one file built up from the bytes a copy reads.
@@ -240,10 +245,12 @@ pub(crate) struct FileHasher {
 }
 
 impl FileHasher {
-    pub(crate) fn new(path: &str, st: &Stat, vis: Visible) -> FileHasher {
+    /// A hasher over a file's tarsum header, from xattrs already read
+    /// (`None` when they could not be: then there is no cached hash).
+    pub(crate) fn with_xattrs(path: &str, st: &Stat, vis: Visible, xattrs: Option<&[(String, Vec<u8>)]>) -> FileHasher {
         // a header that cannot be built (xattrs unreadable) just means no
         // cached hash; the checksum then reads the file itself
-        let h = file_header(path, st, vis).ok().map(|hdr| {
+        let h = xattrs.and_then(|x| file_header_with(path, st, vis, x).ok()).map(|hdr| {
             let mut h = Sha256::new();
             h.update(&hdr);
             h
@@ -644,7 +651,7 @@ impl Context<'_> {
                 fn_ = format!("{orig_prefix}{after}");
             }
             while let Some(&last) = parents.last() {
-                if fn_.starts_with(&format!("{}/", out[last].path)) {
+                if under(&fn_, &out[last].path) {
                     break;
                 }
                 parents.pop();
@@ -672,7 +679,7 @@ impl Context<'_> {
             let mut maybe = Included { path: fn_.clone(), record: None, included: false, inc: MatchInfo::default(), exc: MatchInfo::default(), follow_links: parent.is_none() && opts.follow_links };
             let mut should_include;
             if opts.wildcard {
-                if !p.is_empty() && (last_matched.is_empty() || !fn_.starts_with(&format!("{last_matched}/"))) {
+                if !p.is_empty() && (last_matched.is_empty() || !under(&fn_, &last_matched)) {
                     let m = match_pattern(&p, &fn_).map_err(|_| Error::msg(gopath::BAD_PATTERN))?;
                     if !m {
                         match advance(self, &mut cursor) {
@@ -683,16 +690,14 @@ impl Context<'_> {
                     }
                     last_matched = fn_.clone();
                 }
-                let cand = format!("{fn_}/");
-                let cand = cand.strip_prefix(&format!("{last_matched}/")).unwrap_or(&cand);
+                let cand = after(&fn_, &last_matched);
                 let cand = cand.strip_suffix('/').unwrap_or(cand).to_string();
                 should_include = should_include_path(&cand, &inc_pm, &exc_pm, &mut maybe, parent.map(|i| &out[i]))?;
             } else {
-                if !format!("{fn_}/").starts_with(&format!("{p}/")) {
+                if !under(&fn_, &p) {
                     break;
                 }
-                let cand = format!("{fn_}/");
-                let cand = cand.strip_prefix(&format!("{p}/")).unwrap_or(&cand);
+                let cand = after(&fn_, &p);
                 let cand = cand.strip_suffix('/').unwrap_or(cand).to_string();
                 should_include = should_include_path(&cand, &inc_pm, &exc_pm, &mut maybe, parent.map(|i| &out[i]))?;
             }
@@ -743,6 +748,26 @@ fn next_key(k: &[u8]) -> Key {
     let mut n = k.to_vec();
     n.push(0);
     n
+}
+
+/// Whether `p` is `dir` or lies in it (`p`'s next byte is `/`).
+fn under(p: &str, dir: &str) -> bool {
+    p == dir || (p.len() > dir.len() && p.starts_with(dir) && p.as_bytes()[dir.len()] == b'/')
+}
+
+/// `p` after `dir/` (or after a leading `/` when `dir` is empty), as
+/// stripping the prefix and a trailing `/` would give: `p` itself when it
+/// does not lie in `dir`.
+fn after<'p>(p: &'p str, dir: &str) -> &'p str {
+    if dir.is_empty() {
+        p.strip_prefix('/').unwrap_or(p)
+    } else if p == dir {
+        ""
+    } else if under(p, dir) {
+        &p[dir.len() + 1..]
+    } else {
+        p
+    }
 }
 
 fn should_include_path(cand: &str, inc: &Option<PatternMatcher>, exc: &Option<PatternMatcher>, maybe: &mut Included, parent: Option<&Included>) -> Result<bool, Error> {
@@ -1138,4 +1163,83 @@ fn plan_in(root: &std::path::Path, ctx: Option<&crate::context::Root>, selector:
 /// The content checksum of `selector` in `root`, reading every file.
 pub fn checksum(root: &std::path::Path, selector: &str, opts: &ChecksumOpts) -> Result<String, Error> {
     plan_checksum(root, selector, opts)?.digest(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Benchmarks, not tests: run them with
+    //   cargo test --profile fast -p kiri-forge --lib copy -- --ignored bench --nocapture
+    // and take the median of the runs printed.
+
+    /// The prefix helpers are exactly the `format!`-built checks they
+    /// replace.
+    #[test]
+    fn under_and_after_are_the_prefix_checks_they_replace() {
+        let old_under = |p: &str, dir: &str| format!("{p}/").starts_with(&format!("{dir}/"));
+        let old_after = |p: &str, dir: &str| {
+            let cand = format!("{p}/");
+            let cand = cand.strip_prefix(&format!("{dir}/")).unwrap_or(&cand).to_string();
+            cand.strip_suffix('/').unwrap_or(&cand).to_string()
+        };
+        let paths = ["", "/", "a", "/a", "a/b", "/a/b", "ab", "/ab", "/a/", "/a/b/", "/src", "/src/f1", "/srcx/f", "/src/d0001", "/src/d0001/"];
+        let dirs = ["", "/", "a", "/a", "/a/b", "ab", "/src", "/srcx", "/src/d0001"];
+        for p in paths {
+            for d in dirs {
+                assert_eq!(under(p, d), old_under(p, d), "under({p:?}, {d:?})");
+                assert_eq!(after(p, d), old_after(p, d), "after({p:?}, {d:?})");
+            }
+        }
+    }
+
+    /// One million digests formatted.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_hex_digest() {
+        let base = Sha256::new();
+        let t = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..1_000_000u32 {
+            acc += std::hint::black_box(hex_digest(std::hint::black_box(base.clone()))).len();
+        }
+        eprintln!("bench_hex_digest: 1M digests in {:?} ({acc})", t.elapsed());
+    }
+
+    /// `included_paths` over 100k records with an exclude pattern.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_included_paths() {
+        let mut tree: BTreeMap<Key, Record> = BTreeMap::new();
+        // the root record: the benchmark tree is already scanned
+        tree.insert(Vec::new(), Record::new(RecType::Dir));
+        let src = to_key("/src");
+        tree.insert(src.clone(), Record::new(RecType::Dir));
+        let mut h = src;
+        h.push(0);
+        tree.insert(h, Record::new(RecType::DirHeader));
+        for d in 0..1000 {
+            let dir = format!("/src/d{d:04}");
+            let k = to_key(&dir);
+            tree.insert(k.clone(), Record::new(RecType::Dir));
+            let mut h = k;
+            h.push(0);
+            tree.insert(h, Record::new(RecType::DirHeader));
+            for f in 0..100 {
+                let ext = if f % 10 == 0 { "log" } else { "txt" };
+                tree.insert(to_key(&format!("{dir}/f{f:03}.{ext}")), Record::new(RecType::File));
+            }
+        }
+        let opts = ChecksumOpts { exclude_patterns: vec!["*.log".into()], ..Default::default() };
+        let mp = std::env::temp_dir().to_string_lossy().into_owned();
+        let vis = Visible::new(&mp, None);
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let mut cc = Context { mp: mp.clone(), vis, tree: tree.clone() };
+            let t = std::time::Instant::now();
+            let (prefix, included) = cc.included_paths("src", &opts).unwrap();
+            times.push((t.elapsed(), included.len(), prefix));
+        }
+        eprintln!("bench_included_paths: {times:?}");
+    }
 }
