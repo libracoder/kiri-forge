@@ -615,7 +615,7 @@ fn real_run_restores_mount_after_layer_invalidation() {
     let temp = TempDir::new("gha-real-run");
     let ctx = temp.path().join("ctx");
     fs::create_dir(&ctx).unwrap();
-    fs::write(ctx.join("Dockerfile"), "FROM alpine:3\nRUN --mount=type=cache,id=packages,target=/cache echo warm > /cache/package\n").unwrap();
+    fs::write(ctx.join("Dockerfile"), "FROM public.ecr.aws/docker/library/alpine:3\nRUN --mount=type=cache,id=packages,target=/cache echo warm > /cache/package\n").unwrap();
     let first = cli(&ctx, &temp.path().join("a"))
         .arg("--cache-to")
         .arg(server.spec("real"))
@@ -626,7 +626,7 @@ fn real_run_restores_mount_after_layer_invalidation() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    fs::write(ctx.join("Dockerfile"), "FROM alpine:3\nRUN --mount=type=cache,id=packages,target=/cache test \"$(cat /cache/package)\" = warm && cp /cache/package /result\n").unwrap();
+    fs::write(ctx.join("Dockerfile"), "FROM public.ecr.aws/docker/library/alpine:3\nRUN --mount=type=cache,id=packages,target=/cache test \"$(cat /cache/package)\" = warm && cp /cache/package /result\n").unwrap();
     let second = cli(&ctx, &temp.path().join("b"))
         .arg("--cache-from")
         .arg(server.spec("real"))
