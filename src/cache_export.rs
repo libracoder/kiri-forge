@@ -498,6 +498,78 @@ fn collect_export_plan(mode: CacheMode, data: &CacheBuildData) -> (Vec<ExportedT
     (selected, needed_diff_ids)
 }
 
+/// Maps layer diff_ids to blob descriptors from manifests already in a local OCI
+/// layout cache, so a repeated export can reuse blobs instead of recompressing them.
+fn collect_existing_blob_metas(dest: &Path) -> BTreeMap<Digest, BlobMeta> {
+    let mut metas = BTreeMap::new();
+    let blobs_dir = dest.join("blobs/sha256");
+    let Ok(index_bytes) = fs::read(dest.join("index.json")) else {
+        return metas;
+    };
+    let Ok(index) = serde_json::from_slice::<Value>(&index_bytes) else {
+        return metas;
+    };
+    for desc in index["manifests"].as_array().into_iter().flatten() {
+        let Ok(manifest_digest) = Digest::parse(desc["digest"].as_str().unwrap_or_default()) else {
+            continue;
+        };
+        let Ok(manifest_bytes) = fs::read(blobs_dir.join(manifest_digest.hex())) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<Value>(&manifest_bytes) else {
+            continue;
+        };
+        let Ok(config_digest) =
+            Digest::parse(manifest["config"]["digest"].as_str().unwrap_or_default())
+        else {
+            continue;
+        };
+        let Ok(config_bytes) = fs::read(blobs_dir.join(config_digest.hex())) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_slice::<Value>(&config_bytes) else {
+            continue;
+        };
+        let mut manifest_layers: HashMap<Digest, (u64, String)> = HashMap::new();
+        for l in manifest["layers"].as_array().into_iter().flatten() {
+            if let Ok(d) = Digest::parse(l["digest"].as_str().unwrap_or_default()) {
+                manifest_layers.insert(
+                    d,
+                    (
+                        l["size"].as_u64().unwrap_or(0),
+                        l["mediaType"].as_str().unwrap_or(OCI_LAYER_GZIP).to_owned(),
+                    ),
+                );
+            }
+        }
+        for l in config["layers"].as_array().into_iter().flatten() {
+            let (Ok(diff_id), Ok(digest)) = (
+                Digest::parse(l["diff_id"].as_str().unwrap_or_default()),
+                Digest::parse(l["digest"].as_str().unwrap_or_default()),
+            ) else {
+                continue;
+            };
+            let size = l["size"]
+                .as_u64()
+                .or_else(|| manifest_layers.get(&digest).map(|(s, _)| *s))
+                .unwrap_or(0);
+            let media_type = l["media_type"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| manifest_layers.get(&digest).map(|(_, m)| m.clone()))
+                .unwrap_or_else(|| OCI_LAYER_GZIP.to_owned());
+            metas.entry(diff_id.clone()).or_insert(BlobMeta {
+                diff_id,
+                digest,
+                size,
+                media_type,
+                temp_path: None,
+            });
+        }
+    }
+    metas
+}
+
 /// Exports build cache records and layer blobs to an OCI Layout directory (`--cache-to type=local,dest=...`).
 pub fn export_cache_to_local(
     dest: &Path,
@@ -509,11 +581,19 @@ pub fn export_cache_to_local(
     fs::create_dir_all(&blobs_dir)?;
     let (selected, needed_diff_ids) = collect_export_plan(mode, data);
 
+    let existing_metas = collect_existing_blob_metas(dest);
     let mut layer_metas: BTreeMap<Digest, BlobMeta> = BTreeMap::new();
     let mut exported_blobs = 0usize;
     let mut reused_blobs = 0usize;
 
     for diff_id in &needed_diff_ids {
+        if let Some(meta) = existing_metas.get(diff_id)
+            && fs::metadata(blobs_dir.join(meta.digest.hex())).is_ok_and(|m| m.len() == meta.size)
+        {
+            reused_blobs += 1;
+            layer_metas.insert(diff_id.clone(), meta.clone());
+            continue;
+        }
         let tmp_blob = blobs_dir.join(format!(
             ".cache-blob-{}-{}.tmp",
             std::process::id(),
@@ -1648,13 +1728,13 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 struct HashingGzWriter {
-    encoder: GzEncoder<HashingWriter<File>>,
+    encoder: GzEncoder<HashingWriter<io::BufWriter<File>>>,
 }
 
 impl HashingGzWriter {
     fn new(file: File) -> Self {
         let hw = HashingWriter {
-            inner: file,
+            inner: io::BufWriter::with_capacity(256 * 1024, file),
             hasher: Sha256::new(),
             bytes: 0,
         };
