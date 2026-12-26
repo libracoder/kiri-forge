@@ -2653,11 +2653,14 @@ impl ImageSource for Remember<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "bundled")]
     use super::*;
+    #[cfg(feature = "bundled")]
     use crate::standalone::LocalStore;
 
     /// A layer import that breaks after part of the layer reached its temp is
     /// retried as a whole, with a fresh temp, so only the whole layer lands.
+    #[cfg(feature = "bundled")]
     #[test]
     fn an_import_that_breaks_mid_layer_is_retried_with_a_fresh_temp() {
         let root = std::env::temp_dir().join(format!("kiri-import-retry-{}", std::process::id()));
