@@ -1900,7 +1900,7 @@ mod tests {
         }
         std::fs::write(dir.join(".dockerignore"), &ignore).unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
-        let view = ContextView::open(&dir, "Dockerfile", &[], None, &[], None).unwrap();
+        let view = ContextView::open(&dir, "Dockerfile", &[], None, &[], None, None).unwrap();
         let actions: Vec<copy::CopyAction> = (0..4)
             .map(|i| copy::CopyAction {
                 src: format!("src{i}"),
