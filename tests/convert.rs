@@ -777,6 +777,39 @@ fn common_b64(s: &str) -> Vec<u8> {
     common::input_bytes(&json!({ "input_base64": s }))
 }
 
+/// A benchmark, not a test: 10k RUN/ENV instructions and a .dockerignore of
+/// 1000 patterns, three runs, the median printed. Run with
+/// `cargo test --profile fast --test convert -- --ignored convert_bench --nocapture`.
+#[test]
+#[ignore]
+fn convert_bench_10k() {
+    let mut df = String::from("FROM alpine\n");
+    for i in 0..5_000 {
+        df.push_str("RUN echo ");
+        df.push_str(&i.to_string());
+        df.push('\n');
+        // one key, replaced: the stage environment stays small (the RUN steps
+        // charge their whole environment against the conversion's budget)
+        df.push_str("ENV K=v");
+        df.push_str(&i.to_string());
+        df.push('\n');
+    }
+    let mut opts = convert::Options { build_platform: platform::Platform::build_default(), platform: Some(platform::Platform::build_default()), ..convert::Options::default() };
+    for i in 0..1_000 {
+        opts.dockerignore.push(format!("dir{i}/**"));
+    }
+    let images = Images { images: Vec::new() };
+    let mut times: Vec<std::time::Duration> = Vec::new();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let out = convert::convert(df.as_bytes(), &opts, &images);
+        times.push(t.elapsed());
+        out.result.expect("converts");
+    }
+    times.sort();
+    println!("convert_bench_10k median: {:?} (runs: {times:?})", times[1]);
+}
+
 fn plan_of(dockerfile: &str, build_args: &[(&str, &str)]) -> plan::Plan {
     let mut opts = convert::Options { build_platform: platform::Platform::build_default(), platform: Some(platform::Platform::build_default()), ..convert::Options::default() };
     for (k, v) in build_args {

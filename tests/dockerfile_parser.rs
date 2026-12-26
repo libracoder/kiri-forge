@@ -53,6 +53,31 @@ fn detect(d: Option<Detected>) -> Value {
     }
 }
 
+/// A benchmark, not a test: 10k RUN lines parsed, three runs, the median
+/// printed. Run with
+/// `cargo test --profile fast --test dockerfile_parser -- --ignored parse_bench --nocapture`.
+#[test]
+#[ignore]
+fn parse_bench_10k() {
+    use std::time::{Duration, Instant};
+    let mut df = String::new();
+    for i in 0..10_000 {
+        df.push_str("RUN echo ");
+        df.push_str(&i.to_string());
+        df.push_str(" && ls -la /usr/local/bin\n");
+    }
+    let bytes = df.into_bytes();
+    let mut times: Vec<Duration> = Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        let r = parser::parse(&bytes).expect("parses");
+        times.push(t.elapsed());
+        std::hint::black_box(r);
+    }
+    times.sort();
+    println!("parse_bench_10k median: {:?} (runs: {times:?})", times[1]);
+}
+
 #[test]
 fn parser_vectors() {
     let mut score = Score::new("parser.json");

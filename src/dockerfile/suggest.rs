@@ -46,10 +46,11 @@ pub(crate) fn wrap(message: String, val: &str, options: &[&str], case_sensitive:
 }
 
 fn match_case(val: &str, orig: &str) -> String {
-    if orig == orig.to_lowercase() {
+    let c = crate::convert::util::casing(orig);
+    if c.is_lower() {
         return val.to_lowercase();
     }
-    if orig == orig.to_uppercase() {
+    if c.is_upper() {
         return val.to_uppercase();
     }
     val.to_string()

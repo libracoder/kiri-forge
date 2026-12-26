@@ -559,6 +559,9 @@ fn parse_maybe_json(rest: &[u8]) -> Result<(Vec<Node>, bool), String> {
     if rest.is_empty() {
         return Ok((Vec::new(), false));
     }
+    if !starts_json_array(rest) {
+        return Ok((vec![bytes_node(rest)], false));
+    }
     match parse_json(&go_string(rest)) {
         Ok(r) => Ok(r),
         Err(JsonErr::NotStrings) => Err(NOT_STRING_ARRAY.into()),
@@ -567,11 +570,21 @@ fn parse_maybe_json(rest: &[u8]) -> Result<(Vec<Node>, bool), String> {
 }
 
 fn parse_maybe_json_to_list(rest: &[u8]) -> Result<(Vec<Node>, bool), String> {
+    if !starts_json_array(rest) {
+        return Ok((whitespace_nodes(rest), false));
+    }
     match parse_json(&go_string(rest)) {
         Ok(r) => Ok(r),
         Err(JsonErr::NotStrings) => Err(NOT_STRING_ARRAY.into()),
         Err(JsonErr::NotJson) => Ok((whitespace_nodes(rest), false)),
     }
+}
+
+/// Whether `parse_json` would even look at `rest` as an array: what the
+/// conversion of the bytes to a string and its trim would leave starting
+/// with `[`.
+fn starts_json_array(rest: &[u8]) -> bool {
+    trim_left_space(rest).first() == Some(&b'[')
 }
 
 /// HEALTHCHECK: a type word, then a command like CMD's. Upstream looks at

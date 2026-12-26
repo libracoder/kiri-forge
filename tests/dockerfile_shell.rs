@@ -37,6 +37,29 @@ fn set(s: &std::collections::BTreeSet<String>, m: &mut Map<String, Value>, key: 
     }
 }
 
+/// A benchmark, not a test: 100k nested-expansion words, three runs, the
+/// median printed. Run with
+/// `cargo test --profile fast --test dockerfile_shell -- --ignored process_word_bench --nocapture`.
+#[test]
+#[ignore]
+fn process_word_bench_100k() {
+    use std::time::{Duration, Instant};
+    let lex = Lex::new('\\');
+    let env = Env::from_slice(&["FOO=/usr/local/lib", "BAZ=x"]);
+    let word = "${FOO:-${BAZ:-x}}/usr/local/lib:${FOO}";
+    let mut times: Vec<Duration> = Vec::new();
+    for _ in 0..3 {
+        let _scope = kiri_forge::dockerfile::limits::scope(None);
+        let t = Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(lex.process_word(word, &env).expect("processes"));
+        }
+        times.push(t.elapsed());
+    }
+    times.sort();
+    println!("process_word_bench_100k median: {:?} (runs: {times:?})", times[1]);
+}
+
 #[test]
 fn shell_vectors() {
     let mut score = Score::new("shell.json");
@@ -95,4 +118,48 @@ fn shell_vectors() {
         score.check(&id, &v, &json!({"modes": modes}), &["modes"]);
     }
     score.finish();
+}
+
+/// Not a check: the A/B benchmark of word expansion. Run it alone:
+///   cargo test --profile fast -p kiri-forge --test dockerfile_shell -- --ignored --exact shell_bench_time --nocapture
+#[test]
+#[ignore = "benchmark, not a check"]
+fn shell_bench_time() {
+    let l = Lex::new('\\');
+    let env = Env::from_slice(&["FOO=/usr/local/lib", "BAZ=opt"]);
+    let word = "${FOO:-${BAZ:-x}}/usr/local/lib:${FOO}";
+    // Warm up first: the first runs pay for cold code and allocator state.
+    for _ in 0..1000 {
+        std::hint::black_box(l.process_word(word, &env).unwrap());
+    }
+    let n = 100_000u32;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(l.process_word(word, &env).unwrap());
+    }
+    let d = t.elapsed();
+    println!("shell_bench_time: {n} iterations in {d:?}: {:?} each", d / n);
+}
+
+fn vm_hwm() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(str::to_string))
+        .unwrap_or_else(|| "VmHWM: unavailable".into())
+}
+
+/// Not a check: peak RSS of one 16 MiB word. Run it alone, in a fresh
+/// process, so nothing else pollutes VmHWM:
+///   cargo test --profile fast -p kiri-forge --test dockerfile_shell -- --ignored --exact shell_bench_rss --nocapture
+#[test]
+#[ignore = "benchmark, not a check"]
+fn shell_bench_rss() {
+    let l = Lex::new('\\');
+    let env = Env::from_slice(&["FOO=/usr/local/lib"]);
+    let mut word = "/usr/local/lib".repeat((16 << 20) / 14 + 1);
+    word.truncate(16 << 20);
+    println!("shell_bench_rss: word {} bytes, before: {}", word.len(), vm_hwm());
+    let (r, _) = l.process_word(&word, &env).unwrap();
+    println!("shell_bench_rss: after: {} (result {} bytes)", vm_hwm(), r.len());
+    std::hint::black_box(r);
 }

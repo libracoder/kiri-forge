@@ -123,17 +123,17 @@ impl Lex {
     }
 
     fn process(&self, word: &str, env: &dyn EnvGetter, capture: bool) -> Result<ProcessWordResult, String> {
-        // The word as characters: four bytes each, for as long as it is read.
-        limits::charge(word.len().saturating_mul(std::mem::size_of::<char>())).map_err(|e| format!("failed to process {}: {e}", go_quote(word)))?;
-        let mut chars: Vec<char> = word.chars().collect();
-        // text/scanner skips a byte-order mark at the very start.
-        if chars.first() == Some(&'\u{FEFF}') {
-            chars.remove(0);
-        }
+        // The word is read in place, one character at a time: what is charged
+        // is the text itself, not a copy of it.
+        limits::charge(word.len()).map_err(|e| format!("failed to process {}: {e}", go_quote(word)))?;
+        // text/scanner skips a byte-order mark at the very start; the word
+        // as written is still what errors quote.
+        let input = word.strip_prefix('\u{FEFF}').unwrap_or(word);
         let mut sw = ShellWord {
             lex: self,
-            chars,
+            input,
             pos: 0,
+            peeked: None,
             env,
             raw_escapes: self.raw_escapes,
             capture,
@@ -159,8 +159,12 @@ impl Lex {
 /// outer word's pending text, and the vectors record that.
 struct ShellWord<'a> {
     lex: &'a Lex,
-    chars: Vec<char>,
+    /// The word being expanded.
+    input: &'a str,
+    /// Byte offset into `input`, always on a character boundary.
     pos: usize,
+    /// The character at `pos`, decoded once and kept until `pos` moves.
+    peeked: Option<char>,
     env: &'a dyn EnvGetter,
     raw_escapes: bool,
     capture: bool,
@@ -222,16 +226,18 @@ fn rune_str(c: Option<char>) -> char {
 }
 
 impl ShellWord<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+    fn peek(&mut self) -> Option<char> {
+        if self.peeked.is_none() {
+            self.peeked = self.input.get(self.pos..)?.chars().next();
+        }
+        self.peeked
     }
 
     fn next(&mut self) -> Option<char> {
-        let c = self.peek();
-        if c.is_some() {
-            self.pos += 1;
-        }
-        c
+        let c = self.peek()?;
+        self.peeked = None;
+        self.pos += c.len_utf8();
+        Some(c)
     }
 
     fn get_env(&mut self, name: &str) -> Option<String> {
