@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read as _, Write as _};
+use std::io::{self, BufReader, Read, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -569,19 +569,13 @@ fn validate_request_url(url: &str, insecure_test: bool) -> io::Result<()> {
 }
 
 fn resolve_redirect_url(current_url: &str, location: &str) -> io::Result<String> {
-    if location.starts_with("https://") || location.starts_with("http://") {
-        return Ok(location.to_owned());
-    }
-    if location.starts_with('/') {
-        let (scheme, rest) = current_url
-            .split_once("://")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid base URL"))?;
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        return Ok(format!("{scheme}://{authority}{location}"));
+    let resolved = crate::registry::resolve_location(current_url, location);
+    if resolved.starts_with("https://") || resolved.starts_with("http://") {
+        return Ok(resolved);
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!("unsupported relative redirect Location {location:?} from {current_url}"),
+        format!("unsupported redirect Location {location:?} from {current_url}"),
     ))
 }
 
@@ -667,40 +661,35 @@ fn stream_url_to_file_and_sha256(
 ) -> io::Result<String> {
     validate_request_url(url, insecure_test)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 << 10];
-    let mut total = 0u64;
-
     if insecure_test
         && let Some(file_path) = url.strip_prefix("file://")
     {
-        let mut src = File::open(file_path)?;
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("release archive exceeds {max_bytes} bytes"),
-                ));
-            }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-        }
-        out.sync_all()?;
-        return Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        copy_hashed_limited(File::open(file_path)?, out, max_bytes, &mut hasher)?;
+    } else {
+        let mut resp = open_validated_http_response(url, insecure_test)?;
+        let reader = resp
+            .body_mut()
+            .with_config()
+            .limit(max_bytes + 1)
+            .reader();
+        copy_hashed_limited(reader, out, max_bytes, &mut hasher)?;
     }
+    out.sync_all()?;
+    let digest = hasher.finalize();
+    Ok(hex_lower(digest.as_ref()))
+}
 
-    let mut resp = open_validated_http_response(url, insecure_test)?;
-    let mut reader = resp
-        .body_mut()
-        .with_config()
-        .limit(max_bytes + 1)
-        .reader();
+/// Copies `src` into `out` while hashing it, failing past `max_bytes`.
+fn copy_hashed_limited(
+    mut src: impl Read,
+    out: &mut File,
+    max_bytes: u64,
+    hasher: &mut Sha256,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 256 << 10];
+    let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = src.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -714,8 +703,32 @@ fn stream_url_to_file_and_sha256(
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])?;
     }
-    out.sync_all()?;
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn check_release_filename(filename: &str, rel_url: &str) -> io::Result<()> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid release archive filename in URL: {rel_url}"),
+        ));
+    }
+    Ok(())
 }
 
 fn release_base_and_filename(rel_url: &str, insecure_test: bool) -> io::Result<(&str, &str)> {
@@ -735,18 +748,7 @@ fn release_base_and_filename(rel_url: &str, insecure_test: bool) -> io::Result<(
                 format!("release file URL missing directory: {rel_url}"),
             ));
         };
-        if filename.is_empty()
-            || filename == "."
-            || filename == ".."
-            || filename
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid release archive filename in URL: {rel_url}"),
-            ));
-        }
+        check_release_filename(filename, rel_url)?;
         let base_len = "file:///".len() + dir_part.len();
         return Ok((&rel_url[..base_len], filename));
     }
@@ -789,18 +791,7 @@ fn release_base_and_filename(rel_url: &str, insecure_test: bool) -> io::Result<(
             ));
         }
     };
-    if filename.is_empty()
-        || filename == "."
-        || filename == ".."
-        || filename
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid release archive path in URL: {rel_url}"),
-        ));
-    }
+    check_release_filename(filename, rel_url)?;
     let base_len = match dir_part {
         Some(d) => scheme_prefix.len() + authority.len() + 1 + d.len(),
         None => scheme_prefix.len() + authority.len(),
@@ -1095,6 +1086,39 @@ fn parse_pgp_armor(text: &str, block_kind: &str) -> io::Result<Vec<u8>> {
     Ok(decoded)
 }
 
+/// Decodes an RFC 4880 new-format length from `b` (starting at the length
+/// octet). Returns `(body length, length header size)`.
+fn pgp_new_len(b: &[u8]) -> io::Result<(usize, usize)> {
+    let &b0 = b.first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "truncated OpenPGP packet header",
+        )
+    })?;
+    if b0 < 192 {
+        Ok((usize::from(b0), 1))
+    } else if b0 < 255 {
+        let &b1 = b.get(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "truncated OpenPGP packet length",
+            )
+        })?;
+        Ok((((usize::from(b0) - 192) << 8) + usize::from(b1) + 192, 2))
+    } else {
+        let len_bytes: [u8; 4] = b
+            .get(1..5)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "truncated OpenPGP 4-byte length",
+                )
+            })?;
+        Ok((u32::from_be_bytes(len_bytes) as usize, 5))
+    }
+}
+
 fn parse_pgp_packet(bytes: &[u8]) -> io::Result<(u8, &[u8], &[u8])> {
     let &b0 = bytes
         .first()
@@ -1107,44 +1131,15 @@ fn parse_pgp_packet(bytes: &[u8]) -> io::Result<(u8, &[u8], &[u8])> {
     }
     let (tag, plen, hdr) = if (b0 & 0x40) != 0 {
         let tag = b0 & 0x3f;
-        let &l0 = bytes.get(1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "truncated OpenPGP packet header",
-            )
-        })?;
-        if l0 < 192 {
-            (tag, usize::from(l0), 2usize)
-        } else if l0 < 224 {
-            let &l1 = bytes.get(2).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "truncated OpenPGP packet length",
-                )
-            })?;
-            (
-                tag,
-                ((usize::from(l0) - 192) << 8) + usize::from(l1) + 192,
-                3usize,
-            )
-        } else if l0 == 255 {
-            let len_bytes: [u8; 4] =
-                bytes
-                    .get(2..6)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "truncated OpenPGP 4-byte length",
-                        )
-                    })?;
-            (tag, u32::from_be_bytes(len_bytes) as usize, 6usize)
-        } else {
+        // 224..=254 are partial body lengths, which packets do not support here.
+        if bytes.get(1).is_some_and(|&b| (224..=254).contains(&b)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unsupported OpenPGP partial packet length",
             ));
         }
+        let (plen, hdr) = pgp_new_len(&bytes[1..])?;
+        (tag, plen, hdr + 1)
     } else {
         let tag = (b0 >> 2) & 0x0f;
         match b0 & 0x03 {
@@ -1344,37 +1339,7 @@ fn parse_rsa4096_pubkey_armor(
 fn check_signature_subpackets(subpackets: &[u8], expected_fp: &[u8; 20]) -> io::Result<()> {
     let mut cur = subpackets;
     while !cur.is_empty() {
-        let &b0 = cur.first().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "truncated signature subpacket",
-            )
-        })?;
-        let (slen, hdr) = if b0 < 192 {
-            (usize::from(b0), 1usize)
-        } else if b0 < 255 {
-            let &b1 = cur.get(1).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "truncated signature subpacket",
-                )
-            })?;
-            (
-                ((usize::from(b0) - 192) << 8) + usize::from(b1) + 192,
-                2usize,
-            )
-        } else {
-            let lb: [u8; 4] =
-                cur.get(1..5)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "truncated signature subpacket",
-                        )
-                    })?;
-            (u32::from_be_bytes(lb) as usize, 5usize)
-        };
+        let (slen, hdr) = pgp_new_len(cur)?;
         if slen == 0 || hdr.checked_add(slen).is_none_or(|end| end > cur.len()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1564,10 +1529,19 @@ pub fn verify_sha256sums_entry(
 
 fn verify_remote_gpg_sums(rel: &ForgeRelease, insecure_test: bool) -> io::Result<()> {
     let (base, filename) = release_base_and_filename(&rel.url, insecure_test)?;
-    let sums_url = format!("{base}/SHA256SUMS");
+    let sums = format!("{base}/SHA256SUMS");
     let asc_url = format!("{base}/SHA256SUMS.asc");
-    let sums = fetch_bounded_bytes(&sums_url, MAX_METADATA_BYTES, insecure_test)?;
-    let asc_bytes = fetch_bounded_bytes(&asc_url, MAX_METADATA_BYTES, insecure_test)?;
+    let (sums, asc_bytes) = std::thread::scope(|scope| {
+        let sums = scope.spawn(|| fetch_bounded_bytes(&sums, MAX_METADATA_BYTES, insecure_test));
+        let asc = scope.spawn(|| fetch_bounded_bytes(&asc_url, MAX_METADATA_BYTES, insecure_test));
+        let sums = sums
+            .join()
+            .map_err(|_| io::Error::other("SHA256SUMS fetch thread panicked"))?;
+        let asc = asc
+            .join()
+            .map_err(|_| io::Error::other("SHA256SUMS.asc fetch thread panicked"))?;
+        Ok::<_, io::Error>((sums?, asc?))
+    })?;
     let asc_text = std::str::from_utf8(&asc_bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
