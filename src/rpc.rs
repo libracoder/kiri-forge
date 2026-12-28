@@ -638,12 +638,18 @@ mod tests {
     fn send_frame_writes_exact_length_prefix_and_rejects_oversized_frames() {
         let (a, mut b) = UnixStream::pair().unwrap();
         let value = json!({"small": 1, "blob": "z".repeat(130_000)});
+        // Drain from a separate thread: on macOS the socket buffer is smaller
+        // than the frame, so a blocking reader after send_frame would deadlock.
+        let reader = std::thread::spawn(move || {
+            let mut head = [0u8; 4];
+            b.read_exact(&mut head).unwrap();
+            let len = u32::from_le_bytes(head) as usize;
+            let mut body = vec![0u8; len];
+            b.read_exact(&mut body).unwrap();
+            body
+        });
         send_frame(&a, &value, &[]).unwrap();
-        let mut head = [0u8; 4];
-        b.read_exact(&mut head).unwrap();
-        let len = u32::from_le_bytes(head) as usize;
-        let mut body = vec![0u8; len];
-        b.read_exact(&mut body).unwrap();
+        let body = reader.join().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), value);
 
         let big = json!({"blob": "x".repeat(MAX_FRAME)});
