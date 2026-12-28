@@ -1312,6 +1312,36 @@ fn execute_build(
     }
 }
 
+/// One step's collected output while a golden build runs. Log frames are
+/// appended as bytes and turned into the step's JSON `Value` once at the end,
+/// so a step that writes N bytes costs O(N) instead of O(N²).
+#[derive(Default)]
+struct StepLog {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<String>,
+}
+
+/// The `steps` array of a golden result, in step-name order, keeping the
+/// shape the per-frame `Value` had: `name`, `stdout` and `stderr` always,
+/// `error` only when one happened.
+fn step_logs_to_values(steps: BTreeMap<String, StepLog>) -> Vec<Value> {
+    steps
+        .into_iter()
+        .map(|(name, log)| {
+            let mut step = json!({
+                "name": name,
+                "stdout": String::from_utf8_lossy(&log.stdout),
+                "stderr": String::from_utf8_lossy(&log.stderr),
+            });
+            if let Some(error) = log.error {
+                step["error"] = json!(error);
+            }
+            step
+        })
+        .collect()
+}
+
 fn run_golden_op(
     state: &WorkerState,
     sock: UnixStream,
@@ -1376,13 +1406,11 @@ fn run_golden_op(
         direct_images: Mutex::new(HashMap::new()),
     };
     let mut names: HashMap<usize, String> = HashMap::new();
-    let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+    let mut steps: BTreeMap<String, StepLog> = BTreeMap::new();
     let mut on_event = |e: Event<'_>| match e {
         Event::Start { vertex, name } => {
             names.insert(vertex, name.to_owned());
-            steps
-                .entry(name.to_owned())
-                .or_insert_with(|| json!({"name": name, "stdout": "", "stderr": ""}));
+            steps.entry(name.to_owned()).or_default();
         }
         Event::Log {
             vertex,
@@ -1390,22 +1418,15 @@ fn run_golden_op(
             data,
         } => {
             if let Some(s) = names.get(&vertex).and_then(|n| steps.get_mut(n)) {
-                let key = if stream == Stream::Stdout {
-                    "stdout"
-                } else {
-                    "stderr"
-                };
-                let text = format!(
-                    "{}{}",
-                    s[key].as_str().unwrap_or_default(),
-                    String::from_utf8_lossy(data)
-                );
-                s[key] = json!(text);
+                match stream {
+                    Stream::Stdout => s.stdout.extend_from_slice(data),
+                    Stream::Stderr => s.stderr.extend_from_slice(data),
+                }
             }
         }
         Event::Error { vertex, message } => {
             if let Some(s) = names.get(&vertex).and_then(|n| steps.get_mut(n)) {
-                s["error"] = json!(message);
+                s.error = Some(message.to_owned());
             }
         }
         _ => {}
@@ -1424,7 +1445,7 @@ fn run_golden_op(
     );
     drop(ports);
     let _ = fs::remove_dir_all(&work);
-    let steps_vec: Vec<Value> = steps.into_values().collect();
+    let steps_vec = step_logs_to_values(steps);
     let payload = match result {
         Err(e) => json!({"steps": steps_vec, "error": e.0}),
         Ok(Outcome::Unsupported(why)) => json!({"steps": steps_vec, "unsupported": why}),
@@ -2416,5 +2437,103 @@ mod tests {
         assert!(parse_verified_inodes(&json!({"a": [1]})).is_err());
         assert!(parse_verified_inodes(&json!({"a": "bad"})).is_err());
         assert!(parse_verified_inodes(&json!(123)).is_err());
+    }
+
+    #[test]
+    fn step_logs_to_values_preserves_step_json_contract() {
+        let mut steps: BTreeMap<String, StepLog> = BTreeMap::new();
+        let mut build = StepLog::default();
+        build.stdout.extend_from_slice(b"line 1\n");
+        build.stdout.extend_from_slice(b"line 2\n");
+        build.stderr.extend_from_slice(b"warn\n");
+        steps.insert("build".into(), build);
+
+        let mut test = StepLog::default();
+        test.stdout.extend_from_slice(&[b'a', 0xff, b'b']);
+        test.error = Some("exit 1".into());
+        steps.insert("test".into(), test);
+
+        let values = step_logs_to_values(steps);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["name"], "build");
+        assert_eq!(values[0]["stdout"], "line 1\nline 2\n");
+        assert_eq!(values[0]["stderr"], "warn\n");
+        assert!(values[0].get("error").is_none());
+        assert_eq!(values[1]["name"], "test");
+        assert_eq!(values[1]["stdout"], "a\u{fffd}b");
+        assert_eq!(values[1]["stderr"], "");
+        assert_eq!(values[1]["error"], "exit 1");
+    }
+
+    /// The golden build's step-log handler, old shape: rebuild the whole
+    /// string and repack it into a `Value` on every frame.
+    fn old_step_log_accumulation(total: usize) -> Duration {
+        const CHUNK: usize = 4 << 10;
+        let frame = vec![b'a'; CHUNK];
+        let mut names: HashMap<usize, String> = HashMap::new();
+        names.insert(7, "step".to_owned());
+        let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+        steps.insert(
+            "step".to_owned(),
+            json!({"name": "step", "stdout": "", "stderr": ""}),
+        );
+        let start = Instant::now();
+        for _ in 0..total / CHUNK {
+            if let Some(s) = names.get(&7).and_then(|n| steps.get_mut(n)) {
+                let text = format!(
+                    "{}{}",
+                    s["stdout"].as_str().unwrap_or_default(),
+                    String::from_utf8_lossy(&frame)
+                );
+                s["stdout"] = json!(text);
+            }
+        }
+        let steps_vec: Vec<Value> = steps.into_values().collect();
+        let took = start.elapsed();
+        std::hint::black_box(steps_vec);
+        took
+    }
+
+    fn median3(mut run: impl FnMut() -> Duration) -> Duration {
+        let mut runs = [run(), run(), run()];
+        runs.sort();
+        runs[1]
+    }
+
+    /// The same handler, new shape: append bytes, convert once at the end.
+    fn new_step_log_accumulation(total: usize) -> Duration {
+        const CHUNK: usize = 4 << 10;
+        let frame = vec![b'a'; CHUNK];
+        let mut names: HashMap<usize, String> = HashMap::new();
+        names.insert(7, "step".to_owned());
+        let mut steps: BTreeMap<String, StepLog> = BTreeMap::new();
+        steps.entry("step".to_owned()).or_default();
+        let start = Instant::now();
+        for _ in 0..total / CHUNK {
+            if let Some(s) = names.get(&7).and_then(|n| steps.get_mut(n)) {
+                s.stdout.extend_from_slice(&frame);
+            }
+        }
+        let steps_vec = step_logs_to_values(steps);
+        let took = start.elapsed();
+        std::hint::black_box(steps_vec);
+        took
+    }
+
+    /// Not a check: times log accumulation over 4 and 16 MiB of 4 KiB
+    /// frames, run by hand with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn step_log_accumulation_bench() {
+        for mib in [4usize, 16] {
+            let bytes = mib << 20;
+            let old = median3(|| old_step_log_accumulation(bytes));
+            let new = median3(|| new_step_log_accumulation(bytes));
+            println!(
+                "{mib} MiB: old {:.1} ms, new {:.1} ms",
+                old.as_secs_f64() * 1e3,
+                new.as_secs_f64() * 1e3
+            );
+        }
     }
 }
