@@ -498,12 +498,38 @@ fn collect_export_plan(mode: CacheMode, data: &CacheBuildData) -> (Vec<ExportedT
     (selected, needed_diff_ids)
 }
 
+/// Verifies a local layer blob against its digest and declared size without
+/// loading the whole blob into memory.
+fn valid_local_layer_blob(blobs_dir: &Path, digest: &Digest, expected_size: u64) -> bool {
+    let Ok(mut f) = File::open(blobs_dir.join(digest.hex())) else {
+        return false;
+    };
+    if f.metadata().map(|m| m.len()).unwrap_or(u64::MAX) != expected_size {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    Digest::from_hash(&hasher.finalize()) == *digest
+}
+
 /// Maps layer diff_ids to blob descriptors from manifests already in a local OCI
 /// layout cache, so a repeated export can reuse blobs instead of recompressing them.
+/// Manifest and config blobs are digest-verified and size-capped; an entry without
+/// a valid layer size is skipped rather than matching an empty file on disk.
 fn collect_existing_blob_metas(dest: &Path) -> BTreeMap<Digest, BlobMeta> {
     let mut metas = BTreeMap::new();
-    let blobs_dir = dest.join("blobs/sha256");
-    let Ok(index_bytes) = fs::read(dest.join("index.json")) else {
+    let index_path = dest.join("index.json");
+    if fs::metadata(&index_path).is_ok_and(|m| m.len() > MAX_CACHE_METADATA_BYTES) {
+        return metas;
+    }
+    let Ok(index_bytes) = fs::read(index_path) else {
         return metas;
     };
     let Ok(index) = serde_json::from_slice::<Value>(&index_bytes) else {
@@ -513,7 +539,9 @@ fn collect_existing_blob_metas(dest: &Path) -> BTreeMap<Digest, BlobMeta> {
         let Ok(manifest_digest) = Digest::parse(desc["digest"].as_str().unwrap_or_default()) else {
             continue;
         };
-        let Ok(manifest_bytes) = fs::read(blobs_dir.join(manifest_digest.hex())) else {
+        let Ok(manifest_bytes) =
+            read_verified_local_blob(dest, &manifest_digest, desc["size"].as_u64())
+        else {
             continue;
         };
         let Ok(manifest) = serde_json::from_slice::<Value>(&manifest_bytes) else {
@@ -524,19 +552,23 @@ fn collect_existing_blob_metas(dest: &Path) -> BTreeMap<Digest, BlobMeta> {
         else {
             continue;
         };
-        let Ok(config_bytes) = fs::read(blobs_dir.join(config_digest.hex())) else {
+        let Ok(config_bytes) = read_verified_local_blob(
+            dest,
+            &config_digest,
+            manifest["config"]["size"].as_u64(),
+        ) else {
             continue;
         };
         let Ok(config) = serde_json::from_slice::<Value>(&config_bytes) else {
             continue;
         };
-        let mut manifest_layers: HashMap<Digest, (u64, String)> = HashMap::new();
+        let mut manifest_layers: HashMap<Digest, (Option<u64>, String)> = HashMap::new();
         for l in manifest["layers"].as_array().into_iter().flatten() {
             if let Ok(d) = Digest::parse(l["digest"].as_str().unwrap_or_default()) {
                 manifest_layers.insert(
                     d,
                     (
-                        l["size"].as_u64().unwrap_or(0),
+                        l["size"].as_u64(),
                         l["mediaType"].as_str().unwrap_or(OCI_LAYER_GZIP).to_owned(),
                     ),
                 );
@@ -549,10 +581,12 @@ fn collect_existing_blob_metas(dest: &Path) -> BTreeMap<Digest, BlobMeta> {
             ) else {
                 continue;
             };
-            let size = l["size"]
+            let Some(size) = l["size"]
                 .as_u64()
-                .or_else(|| manifest_layers.get(&digest).map(|(s, _)| *s))
-                .unwrap_or(0);
+                .or_else(|| manifest_layers.get(&digest).and_then(|(s, _)| *s))
+            else {
+                continue;
+            };
             let media_type = l["media_type"]
                 .as_str()
                 .map(str::to_owned)
@@ -588,7 +622,7 @@ pub fn export_cache_to_local(
 
     for diff_id in &needed_diff_ids {
         if let Some(meta) = existing_metas.get(diff_id)
-            && fs::metadata(blobs_dir.join(meta.digest.hex())).is_ok_and(|m| m.len() == meta.size)
+            && valid_local_layer_blob(&blobs_dir, &meta.digest, meta.size)
         {
             reused_blobs += 1;
             layer_metas.insert(diff_id.clone(), meta.clone());
@@ -613,7 +647,7 @@ pub fn export_cache_to_local(
             }
         };
         let final_blob = blobs_dir.join(blob_digest.hex());
-        if final_blob.is_file() && fs::metadata(&final_blob).is_ok_and(|m| m.len() == size) {
+        if valid_local_layer_blob(&blobs_dir, &blob_digest, size) {
             let _ = fs::remove_file(&tmp_blob);
             reused_blobs += 1;
         } else {
@@ -2144,5 +2178,189 @@ mod tests {
         collect_kept_blobs_from_index(&dir.0, &cyclic_idx, &mut keep, &mut visited, 0);
         assert!(keep.contains(&self_hex));
         assert!(visited.contains(&self_hex));
+    }
+
+    /// The blob named by the most recent manifest in `dest/index.json`, after
+    /// checking that its digest and sizes agree with both config and manifest.
+    fn current_cache_blob(dest: &Path) -> PathBuf {
+        let idx: Value =
+            serde_json::from_slice(&fs::read(dest.join("index.json")).unwrap()).unwrap();
+        let m_dig = Digest::parse(
+            idx["manifests"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["digest"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&read_verified_local_blob(dest, &m_dig, None).unwrap()).unwrap();
+        let cfg_dig = Digest::parse(manifest["config"]["digest"].as_str().unwrap()).unwrap();
+        let config: Value =
+            serde_json::from_slice(&read_verified_local_blob(dest, &cfg_dig, None).unwrap())
+                .unwrap();
+        let blob_dig = Digest::parse(config["layers"][0]["digest"].as_str().unwrap()).unwrap();
+        let blob_path = dest.join("blobs/sha256").join(blob_dig.hex());
+        let bytes = fs::read(&blob_path).unwrap();
+        assert_eq!(Digest::of(&bytes), blob_dig, "blob must hash to its digest");
+        assert_eq!(config["layers"][0]["size"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(manifest["layers"][0]["digest"].as_str(), Some(blob_dig.as_str()));
+        assert_eq!(manifest["layers"][0]["size"].as_u64(), Some(bytes.len() as u64));
+        blob_path
+    }
+
+    /// Replaces `index.json` with one valid-digest cache manifest whose layer
+    /// descriptors declare `declared_size` (or omit size when `None`).
+    fn write_cache_manifest_for_test(
+        dest: &Path,
+        diff: &Digest,
+        blob_digest: &Digest,
+        declared_size: Option<u64>,
+    ) -> Digest {
+        let blobs = dest.join("blobs/sha256");
+        let mut cfg_layer = json!({
+            "diff_id": diff.as_str(),
+            "digest": blob_digest.as_str(),
+            "media_type": OCI_LAYER_GZIP,
+        });
+        let mut man_layer = json!({
+            "mediaType": OCI_LAYER_GZIP,
+            "digest": blob_digest.as_str(),
+        });
+        if let Some(sz) = declared_size {
+            cfg_layer["size"] = json!(sz);
+            man_layer["size"] = json!(sz);
+        }
+        let cfg_bytes = serde_json::to_vec(&json!({
+            "schema": FORGE_CACHE_SCHEMA,
+            "layers": [cfg_layer],
+            "records": [],
+        }))
+        .unwrap();
+        let cfg_dig = Digest::of(&cfg_bytes);
+        fs::write(blobs.join(cfg_dig.hex()), &cfg_bytes).unwrap();
+        let man_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": CACHE_CONFIG_MEDIA_TYPE,
+                "digest": cfg_dig.as_str(),
+                "size": cfg_bytes.len(),
+            },
+            "layers": [man_layer],
+        }))
+        .unwrap();
+        let man_dig = Digest::of(&man_bytes);
+        fs::write(blobs.join(man_dig.hex()), &man_bytes).unwrap();
+        let idx = json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": [{
+                "mediaType": OCI_MANIFEST,
+                "digest": man_dig.as_str(),
+                "size": man_bytes.len(),
+            }],
+        });
+        fs::write(dest.join("index.json"), serde_json::to_vec(&idx).unwrap()).unwrap();
+        man_dig
+    }
+
+    #[test]
+    fn local_export_reuses_verified_blobs_and_regenerates_damaged_ones() {
+        let dir = CeTempDir::new("reuse-verified");
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+        let tar = simple_tar_bytes("cached.txt", b"payload-for-reuse");
+        let diff = Digest::of(&tar);
+        store
+            .import_layer(&diff, &mut |w| {
+                w.write_all(&tar)?;
+                Ok(())
+            })
+            .unwrap();
+        let data = CacheBuildData {
+            traces: vec![ExportedTrace {
+                key: CacheKey::from_hex(&"33".repeat(32)).unwrap(),
+                entry: CacheEntry {
+                    layer: Some(diff.clone()),
+                    config_change: String::new(),
+                },
+                in_target_chain: true,
+            }],
+            target_layers: vec![diff.clone()],
+            all_layers: Vec::new(),
+        };
+        let dest = dir.0.join("oci-cache");
+        let blobs = dest.join("blobs/sha256");
+
+        let first = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((first.exported_blobs, first.reused_blobs), (1, 0), "{first:?}");
+        let blob_path = current_cache_blob(&dest);
+        let valid_blob = fs::read(&blob_path).unwrap();
+        let blob_digest = Digest::of(&valid_blob);
+
+        // A regular repeat export reuses the verified blob without recompressing.
+        let second = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((second.exported_blobs, second.reused_blobs), (0, 1), "{second:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+
+        // Same-size corruption of the layer file: length matches the descriptor,
+        // but the digest does not, so it must be regenerated.
+        let mut tampered = valid_blob.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        fs::write(&blob_path, &tampered).unwrap();
+        let third = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((third.exported_blobs, third.reused_blobs), (1, 0), "{third:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+
+        // Damaged size in otherwise digest-valid config/manifest metadata, with
+        // a corrupted blob: stale metadata must not be trusted, so regenerate.
+        write_cache_manifest_for_test(&dest, &diff, &blob_digest, Some(valid_blob.len() as u64 + 7));
+        assert_eq!(
+            collect_existing_blob_metas(&dest).get(&diff).map(|m| m.size),
+            Some(valid_blob.len() as u64 + 7)
+        );
+        fs::write(&blob_path, &tampered).unwrap();
+        let fourth = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((fourth.exported_blobs, fourth.reused_blobs), (1, 0), "{fourth:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+
+        // Missing size in both descriptors must be skipped, not treated as 0 bytes.
+        write_cache_manifest_for_test(&dest, &diff, &blob_digest, None);
+        assert!(
+            collect_existing_blob_metas(&dest).is_empty(),
+            "descriptors without a valid size must be skipped"
+        );
+        fs::write(&blob_path, &tampered).unwrap();
+        let fifth = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((fifth.exported_blobs, fifth.reused_blobs), (1, 0), "{fifth:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+
+        // Corrupt config blob (valid digest in manifest, wrong bytes on disk).
+        write_cache_manifest_for_test(&dest, &diff, &blob_digest, Some(valid_blob.len() as u64));
+        let cfg_dig = {
+            let idx: Value =
+                serde_json::from_slice(&fs::read(dest.join("index.json")).unwrap()).unwrap();
+            let m_dig = Digest::parse(idx["manifests"].as_array().unwrap()[0]["digest"].as_str().unwrap()).unwrap();
+            let m_bytes = read_verified_local_blob(&dest, &m_dig, None).unwrap();
+            let m: Value = serde_json::from_slice(&m_bytes).unwrap();
+            Digest::parse(m["config"]["digest"].as_str().unwrap()).unwrap()
+        };
+        let cfg_path = blobs.join(cfg_dig.hex());
+        let mut cfg_bytes = fs::read(&cfg_path).unwrap();
+        *cfg_bytes.last_mut().unwrap() ^= 0x01;
+        fs::write(&cfg_path, &cfg_bytes).unwrap();
+        fs::write(&blob_path, &tampered).unwrap();
+        assert!(collect_existing_blob_metas(&dest).is_empty());
+        let sixth = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((sixth.exported_blobs, sixth.reused_blobs), (1, 0), "{sixth:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
     }
 }

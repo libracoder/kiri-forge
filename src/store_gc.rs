@@ -784,15 +784,25 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
                     .cmp(&b.last_used.unwrap_or(0))
                     .then_with(|| a.key.cmp(&b.key))
             });
-            // Evict in batches: every eviction rescans the whole store (layers,
-            // unpacked*, compressed, images, step records) in
-            // `remove_unreferenced_layers` and again in `compute_du_inner`, so one
-            // rescan per batch keeps this O(store + steps) instead of
-            // O(steps * store).
+            // One batch of `cache.remove` + `remove_unreferenced_layers` +
+            // `compute_du_inner` rescans the whole store, so keep that to one
+            // rescan per batch. Within a batch, precompute each step's exclusive
+            // on-disk footprint and lower `cur` by it after every step, so
+            // eviction stops at the first step that meets the limit instead of
+            // wiping all 256 steps of the batch.
+            let mut footprint = StepFootprint::new(paths, &records, &read_images(&paths.images));
             const STEP_BATCH: usize = 256;
             let mut start = 0;
             while start < records.len() && cur > limit {
-                let end = records.len().min(start + STEP_BATCH);
+                let mut est_cur = cur;
+                let mut end = start;
+                while end < records.len()
+                    && end - start < STEP_BATCH
+                    && est_cur > limit
+                {
+                    est_cur = est_cur.saturating_sub(footprint.reclaim_for_step(&records[end]));
+                    end += 1;
+                }
                 let keys: Vec<CacheKey> = records[start..end].iter().map(|r| r.key).collect();
                 start = end;
                 let removed = cache.remove(&keys)?;
@@ -854,6 +864,100 @@ pub fn prune_store(paths: &StatePaths, opts: &PruneOptions) -> Result<PruneRepor
     report.total_after = compute_du_inner(paths, &cache)?.total_bytes;
     report.reclaimed_bytes = report.total_before.saturating_sub(report.total_after);
     Ok(report)
+}
+
+/// Exclusive on-disk bytes a step's eviction can reclaim, precomputed with one
+/// pass over the store's directories so `--keep-storage` can decide when to stop
+/// without a full `compute_du_inner` per step.
+struct StepFootprint {
+    /// How many live cache records or images still name each layer.
+    layer_users: HashMap<Digest, usize>,
+    /// Size of `<store>/layers/<hex>.tar`.
+    layer_tar_bytes: HashMap<Digest, u64>,
+    /// Total bytes under every `unpacked*` root for a layer's hex name
+    /// (including `.done`, `.wh` and `.lock` sidecars).
+    unpacked_bytes: HashMap<String, u64>,
+    /// Total bytes under `compressed/` for a layer's digest.
+    compressed_bytes: HashMap<Digest, u64>,
+}
+
+impl StepFootprint {
+    fn new(paths: &StatePaths, records: &[crate::cache::CacheRecord], images: &[StoredImage]) -> Self {
+        let mut layer_users: HashMap<Digest, usize> = HashMap::new();
+        for rec in records {
+            if let Some(d) = &rec.entry.layer {
+                *layer_users.entry(d.clone()).or_insert(0) += 1;
+            }
+        }
+        for img in images {
+            for d in &img.layers {
+                *layer_users.entry(d.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut layer_tar_bytes: HashMap<Digest, u64> = HashMap::new();
+        if let Ok(rd) = fs::read_dir(&paths.layers) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(hex) = name.strip_suffix(".tar")
+                    && let Ok(d) = Digest::parse(&format!("sha256:{hex}"))
+                    && let Ok(m) = fs::symlink_metadata(entry.path())
+                {
+                    layer_tar_bytes.insert(d, m.len());
+                }
+            }
+        }
+        let mut unpacked_bytes: HashMap<String, u64> = HashMap::new();
+        for uroot in unpacked_roots(paths) {
+            if let Ok(rd) = fs::read_dir(&uroot) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let hex = name
+                        .strip_suffix(".done")
+                        .or_else(|| name.strip_suffix(".wh"))
+                        .or_else(|| name.strip_suffix(".lock"))
+                        .unwrap_or(&name);
+                    *unpacked_bytes.entry(hex.to_owned()).or_insert(0) +=
+                        tree_bytes(&entry.path());
+                }
+            }
+        }
+        let mut compressed_bytes: HashMap<Digest, u64> = HashMap::new();
+        if let Ok(rd) = fs::read_dir(&paths.compressed) {
+            for entry in rd.flatten() {
+                if let Some(d) = compressed_name_digest(&entry.file_name().to_string_lossy()) {
+                    *compressed_bytes.entry(d).or_insert(0) += tree_bytes(&entry.path());
+                }
+            }
+        }
+        Self {
+            layer_users,
+            layer_tar_bytes,
+            unpacked_bytes,
+            compressed_bytes,
+        }
+    }
+
+    /// Bytes reclaimed when this step is evicted in order; decrements the layer
+    /// users so a layer shared with later steps or images is counted only once.
+    fn reclaim_for_step(&mut self, rec: &crate::cache::CacheRecord) -> u64 {
+        let Some(d) = &rec.entry.layer else {
+            return 0;
+        };
+        let remaining = self
+            .layer_users
+            .get_mut(d)
+            .map(|n| {
+                *n = n.saturating_sub(1);
+                *n
+            })
+            .unwrap_or(0);
+        if remaining > 0 {
+            return 0;
+        }
+        self.layer_tar_bytes.get(d).copied().unwrap_or(0)
+            + self.unpacked_bytes.get(d.hex()).copied().unwrap_or(0)
+            + self.compressed_bytes.get(d).copied().unwrap_or(0)
+    }
 }
 
 fn remove_unreferenced_layers(
@@ -1926,6 +2030,158 @@ mod tests {
         );
         assert!(!unpacked_shared.exists(), "idle prune must reclaim orphaned unpacked dir");
         assert!(!live_pend.exists(), "idle prune must reclaim leftover pend-* dir");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_storage_stops_at_the_first_step_that_meets_the_limit() {
+        use crate::cache::CacheEntry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kf-gc-limit-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = ensure_state_paths(Some(&dir)).unwrap();
+        let cache = StepCache::open(&paths.steps).unwrap();
+        let mut index_lines = String::new();
+        for i in 0..200u64 {
+            let layer = Digest::of(format!("limit-step-{i}").as_bytes());
+            fs::write(
+                paths.layers.join(format!("{}.tar", layer.hex())),
+                vec![b'L'; 64 * 1024],
+            )
+            .unwrap();
+            index_lines.push_str(&format!("{layer}\n"));
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            cache
+                .record(
+                    CacheKey(key),
+                    CacheEntry {
+                        layer: Some(layer),
+                        config_change: String::new(),
+                    },
+                )
+                .unwrap();
+        }
+        fs::write(paths.store.join("layers.index"), index_lines).unwrap();
+        drop(cache);
+
+        let before = compute_du(&paths).unwrap().total_bytes;
+        let limit = before - 1000;
+        let report = prune_store(
+            &paths,
+            &PruneOptions {
+                all: false,
+                keep_storage: Some(limit),
+                include_images: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.removed_steps, 1,
+            "a limit 1000 bytes below usage must evict only the oldest step: {report:?}"
+        );
+        assert_eq!(report.removed_layers, 1, "{report:?}");
+        assert!(
+            report.total_after <= limit,
+            "usage must meet the limit: {} > {limit}",
+            report.total_after
+        );
+        assert!(
+            report.total_after >= limit.saturating_sub(64 * 1024),
+            "must not overshoot by extra steps: {} vs limit {limit}",
+            report.total_after
+        );
+        let oldest = Digest::of(b"limit-step-0");
+        let second = Digest::of(b"limit-step-1");
+        assert!(!paths.layers.join(format!("{}.tar", oldest.hex())).is_file());
+        assert!(paths.layers.join(format!("{}.tar", second.hex())).is_file());
+        assert_eq!(StepCache::open(&paths.steps).unwrap().len(), 199);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_images_loop_removes_all_refs_for_every_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "kf-gc-img-refs-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut paths = ensure_state_paths(Some(&dir)).unwrap();
+        // `LocalStore::open_for_prune` chmods `<store>/images` to 0700, so use
+        // an alternate directory to make image-record removal fail and reach
+        // the `--include-images` loop.
+        let alt_images = dir.join("alt-images");
+        fs::create_dir_all(&alt_images).unwrap();
+        paths.images = alt_images.clone();
+        let mut index_lines = String::new();
+        for i in 0..6u64 {
+            let layer = Digest::of(format!("ref-image-layer-{i}").as_bytes());
+            fs::write(
+                paths.layers.join(format!("{}.tar", layer.hex())),
+                vec![b'i'; 4096],
+            )
+            .unwrap();
+            index_lines.push_str(&format!("{layer}\n"));
+            let id = Digest::of(format!("ref-image-{i}").as_bytes());
+            fs::write(
+                alt_images.join(format!("{}.json", id.hex())),
+                serde_json::to_vec(&json!({
+                    "id": id.as_str(),
+                    "layers": [layer.as_str()],
+                    "config_b64": "",
+                    "created_at": i,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            for r in 0..2 {
+                let ref_id = Digest::of(format!("ref-{i}-{r}").as_bytes());
+                let (id_field, manifests) = if r == 0 {
+                    (id.as_str().to_owned(), Vec::new())
+                } else {
+                    (Digest::of(format!("other-{i}").as_bytes()).as_str().to_owned(), vec![id.as_str()])
+                };
+                fs::write(
+                    paths.refs.join(format!("{}.json", ref_id.hex())),
+                    serde_json::to_vec(&json!({
+                        "ref": format!("test/img{i}:v{r}"),
+                        "familiar": format!("test/img{i}:v{r}"),
+                        "id": id_field,
+                        "manifests": manifests,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(paths.store.join("layers.index"), index_lines).unwrap();
+        // Read-only images dir forces `fs::remove_file` on image records to fail,
+        // which is the only way `--include-images` reaches its per-image loop.
+        fs::set_permissions(&alt_images, fs::Permissions::from_mode(0o555)).unwrap();
+        let report = prune_store(
+            &paths,
+            &PruneOptions {
+                all: false,
+                keep_storage: Some(1),
+                include_images: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            report.total_after > 1,
+            "images dir is read-only so usage must stay above the limit: {report:?}"
+        );
+        assert_eq!(
+            read_refs(&paths.refs).len(),
+            0,
+            "cached refs list must drop every ref of every visited image"
+        );
+        let _ = fs::set_permissions(&alt_images, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&dir);
     }
 
