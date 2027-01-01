@@ -1566,8 +1566,35 @@ fn verify_remote_gpg_sums(rel: &ForgeRelease, insecure_test: bool) -> io::Result
     let (base, filename) = release_base_and_filename(&rel.url, insecure_test)?;
     let sums_url = format!("{base}/SHA256SUMS");
     let asc_url = format!("{base}/SHA256SUMS.asc");
-    let sums = fetch_bounded_bytes(&sums_url, MAX_METADATA_BYTES, insecure_test)?;
-    let asc_bytes = fetch_bounded_bytes(&asc_url, MAX_METADATA_BYTES, insecure_test)?;
+    let (sums, asc_bytes) = std::thread::scope(|scope| {
+        // `scope.spawn` panics when thread creation fails, which aborts the
+        // process in release builds (`panic = "abort"`). Builders return an
+        // io::Error instead, so any worker that cannot be started simply has
+        // its fetch done on this thread as a sequential fallback.
+        let sums_thread = std::thread::Builder::new()
+            .name("kiri-sha256sums".into())
+            .spawn_scoped(scope, || {
+                fetch_bounded_bytes(&sums_url, MAX_METADATA_BYTES, insecure_test)
+            });
+        let asc_thread = std::thread::Builder::new()
+            .name("kiri-sha256sums-asc".into())
+            .spawn_scoped(scope, || {
+                fetch_bounded_bytes(&asc_url, MAX_METADATA_BYTES, insecure_test)
+            });
+        let sums = match sums_thread {
+            Ok(handle) => handle
+                .join()
+                .map_err(|_| io::Error::other("SHA256SUMS fetch thread panicked"))??,
+            Err(_) => fetch_bounded_bytes(&sums_url, MAX_METADATA_BYTES, insecure_test)?,
+        };
+        let asc = match asc_thread {
+            Ok(handle) => handle
+                .join()
+                .map_err(|_| io::Error::other("SHA256SUMS.asc fetch thread panicked"))??,
+            Err(_) => fetch_bounded_bytes(&asc_url, MAX_METADATA_BYTES, insecure_test)?,
+        };
+        Ok::<_, io::Error>((sums, asc))
+    })?;
     let asc_text = std::str::from_utf8(&asc_bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -2206,6 +2233,62 @@ aZpjwjTqlQim0SoR4FehVGlZ
             );
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_redirect_locations_and_rejects_disallowed_schemes() {
+        let base = "https://download.runkiri.com/forge/0.2.0/feed.json?sig=1";
+        assert_eq!(
+            resolve_redirect_url(base, "https://github.com/libracoder/kiri-forge/release").unwrap(),
+            "https://github.com/libracoder/kiri-forge/release"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "http://127.0.0.1:8080/feed.json").unwrap(),
+            "http://127.0.0.1:8080/feed.json"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "/forge/0.2.1/feed.json").unwrap(),
+            "https://download.runkiri.com/forge/0.2.1/feed.json"
+        );
+        // Leading `//...` starts with `/` so it stays on the current origin as a path.
+        assert_eq!(
+            resolve_redirect_url(base, "//objects.githubusercontent.com/asset").unwrap(),
+            "https://download.runkiri.com//objects.githubusercontent.com/asset"
+        );
+        // Bare relative, empty, and non-HTTP(S) Location headers are refused.
+        for bad in [
+            "feed-v2.json",
+            "",
+            "ftp://download.runkiri.com/feed.json",
+            "file:///etc/passwd",
+            "gopher://download.runkiri.com/1/feed.json",
+        ] {
+            assert_eq!(
+                resolve_redirect_url(base, bad).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "unexpectedly accepted Location {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_remote_gpg_sums_fetches_via_fallible_spawn() {
+        let tmp = std::env::temp_dir()
+            .join(format!("kiri-forge-gpg-sums-{}", crate::private::random_hex(6)));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("SHA256SUMS"), b"deadbeef  kiri-forge-0.2.0.tar.gz\n").unwrap();
+        fs::write(tmp.join("SHA256SUMS.asc"), b"not a valid signature\n").unwrap();
+        let rel = ForgeRelease {
+            version: "0.2.0".into(),
+            url: format!("file://{}/kiri-forge-0.2.0.tar.gz", tmp.display()),
+            sha256: "deadbeef".into(),
+            notes: String::new(),
+            notes_url: String::new(),
+            size: 10,
+        };
+        let err = verify_remote_gpg_sums(&rel, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

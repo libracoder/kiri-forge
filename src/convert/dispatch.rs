@@ -250,8 +250,7 @@ impl Converter<'_> {
         self.states[d].cmd_is_onbuild = cmd.is_onbuild;
         let loc = cmd.command.info.location.clone();
         self.expand_command(d, &cfg, &loc, &mut cmd.command.instruction)?;
-        let ins = cmd.command.instruction.clone();
-        match &ins {
+        match &cmd.command.instruction {
             Instruction::Maintainer(c) => {
                 self.states[d].image.author = c.maintainer.clone();
                 let h = self.history(d, format!("MAINTAINER {}", c.maintainer), false);

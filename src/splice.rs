@@ -1514,6 +1514,29 @@ mod tests {
         assert_eq!(got_bodies, full_bodies);
     }
 
+    /// `copy_held` takes a body from the context view's held bytes by its
+    /// sha256, checking its length and (in debug builds) its hash; a missing
+    /// key or a different length must leave the layer untouched.
+    #[test]
+    fn copy_held_takes_the_held_body_by_its_sha256() {
+        let held = crate::held::Held::new();
+        let body = b"the bytes the context read hashed".to_vec();
+        let sha: [u8; 32] = Sha256::digest(&body).into();
+        held.offer(sha, body.clone());
+        let mut out = Vec::new();
+        let mut s = Splicer::new(&mut out, None);
+        assert!(s.copy_held(&sha, body.len() as u64).unwrap());
+        s.finish().unwrap();
+        assert_eq!(out, body);
+
+        let mut out = Vec::new();
+        let mut s = Splicer::new(&mut out, None);
+        assert!(!s.copy_held(&sha, body.len() as u64 + 1).unwrap(), "a different length is not this body");
+        assert!(!s.copy_held(&[0xab; 32], body.len() as u64).unwrap(), "no body under this key");
+        s.finish().unwrap();
+        assert!(out.is_empty(), "refused bodies must not be written");
+    }
+
     #[test]
     fn bodies_round_trip() {
         let mut b = Bodies::default();

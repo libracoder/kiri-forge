@@ -2058,19 +2058,36 @@ pub(crate) fn decompress_blob_slice(
 ) -> Result<(), Error> {
     let head = &blob[..blob.len().min(4)];
     let kind = detect_layer_compression(media_type, head)?;
-    let reader = BufReader::with_capacity(64 << 10, blob);
+    let reader = BufReader::with_capacity(256 << 10, blob);
+    let mut buf = vec![0u8; 256 << 10];
     match kind {
         CompressionKind::Gzip => {
-            io::copy(&mut CheckedGz::new(reader), out).map_err(map_decompress_io)?;
+            copy_large(&mut CheckedGz::new(reader), out, &mut buf).map_err(map_decompress_io)?;
         }
         CompressionKind::Zstd => {
-            io::copy(&mut CheckedZstd::new(reader), out).map_err(map_decompress_io)?;
+            copy_large(&mut CheckedZstd::new(reader), out, &mut buf).map_err(map_decompress_io)?;
         }
         CompressionKind::Tar => {
             out.write_all(blob)?;
         }
     }
     Ok(())
+}
+
+/// `io::copy` with a caller-supplied buffer: same semantics, but a 256 KiB
+/// buffer turns thousands of tiny writes into a few large ones.
+fn copy_large(mut src: impl Read, out: &mut dyn Write, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = match src.read(buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(&buf[..n])?;
+        total += n as u64;
+    }
 }
 
 fn map_decompress_io(e: io::Error) -> Error {
@@ -2747,8 +2764,12 @@ impl RegistryClient {
 
     fn credentials_for(&self, registry: &str) -> Option<Credentials> {
         let key = server_auth_key(registry);
-        let mut memo = self.creds_memo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = memo.get(&key) {
+        if let Some(found) = self
+            .creds_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return found.clone();
         }
         let prefer_http = !is_docker_hub(registry) && self.config.is_insecure(registry);
@@ -2759,8 +2780,12 @@ impl RegistryClient {
             prefer_http,
             Some(&self.helper_list_memo),
         );
-        memo.insert(key, loaded.clone());
-        loaded
+        self.creds_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert(loaded)
+            .clone()
     }
 
     fn host_cache_key(&self, api_host: &str) -> (String, bool) {
@@ -3787,7 +3812,26 @@ impl RegistryClient {
         rref: &RegistryRef,
         layer: &LayerBlob,
         abort: Option<&AtomicBool>,
+        mut tee: Option<&mut dyn Write>,
     ) -> Result<bool, Error> {
+        /// Counts what reached `out` so a retry never appends to a partial copy.
+        struct CountingWriter<'a> {
+            inner: &'a mut dyn Write,
+            bytes: u64,
+        }
+
+        impl Write for CountingWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.bytes += n as u64;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
         const MAX_LAYER_ATTEMPTS: u32 = 3;
         for attempt in 0..MAX_LAYER_ATTEMPTS {
             if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -3798,9 +3842,21 @@ impl RegistryClient {
                 media_type: layer.media_type.clone(), size: layer.size,
                 backend: Arc::new(self.clone()),
             });
-            match store.materialize_layer(&layer.diff_id) {
-                Ok(_) => return Ok(true),
-                Err(e @ Error::Io(_)) if attempt + 1 < MAX_LAYER_ATTEMPTS => {
+            let mut counted = tee
+                .as_mut()
+                .map(|inner| CountingWriter { inner: &mut **inner as &mut dyn Write, bytes: 0 });
+            let res = match counted.as_mut() {
+                Some(w) => store.materialize_layer_tee(&layer.diff_id, w),
+                None => store.materialize_layer(&layer.diff_id).map(|()| false),
+            };
+            match res {
+                Ok(teed) => return Ok(teed),
+                // Retrying is only safe while nothing was copied into `out`:
+                // the tee streams the tar, so a partial copy cannot be rewound.
+                Err(e @ Error::Io(_))
+                    if attempt + 1 < MAX_LAYER_ATTEMPTS
+                        && counted.as_ref().is_none_or(|w| w.bytes == 0) =>
+                {
                     let _ = e;
                     std::thread::sleep(Duration::from_millis(250 * u64::from(attempt + 1)));
                 }
@@ -3857,7 +3913,7 @@ impl RegistryClient {
                             return;
                         };
                         if let Err(e) =
-                            self.import_layer_with_retry(store, rref, layer, Some(&failed))
+                            self.import_layer_with_retry(store, rref, layer, Some(&failed), None)
                         {
                             failed.store(true, Ordering::Relaxed);
                             first_err
@@ -4917,12 +4973,28 @@ impl RegistrySource {
         layer: &LayerBlob,
         abort: Option<&AtomicBool>,
     ) -> Result<(), Error> {
+        self.pull_layer_once_tee(store, rref, layer, abort, None)
+            .map(drop)
+    }
+
+    /// [`Self::pull_layer_once`], also copying the layer into `out` while this
+    /// call performs the download. Returns `true` when `out` received the
+    /// layer, `false` when the layer was already stored (or another call
+    /// stored it), in which case `out` is untouched and must be read back.
+    fn pull_layer_once_tee(
+        &self,
+        store: &LocalStore,
+        rref: &RegistryRef,
+        layer: &LayerBlob,
+        abort: Option<&AtomicBool>,
+        mut tee: Option<&mut dyn Write>,
+    ) -> Result<bool, Error> {
         loop {
             if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Ok(());
+                return Ok(false);
             }
             if store.find_layer(&layer.diff_id)?.is_some() {
-                return Ok(());
+                return Ok(false);
             }
             let existing = {
                 let mut map = self
@@ -4948,7 +5020,7 @@ impl RegistrySource {
                         guard = flight.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                     match guard.as_ref() {
-                        Some(InFlightOutcome::Stored) => return Ok(()),
+                        Some(InFlightOutcome::Stored) => return Ok(false),
                         Some(InFlightOutcome::Aborted) => continue,
                         Some(InFlightOutcome::Failed(msg))
                             if flight.leader.registry == rref.registry
@@ -4994,19 +5066,21 @@ impl RegistrySource {
                     };
                     if store.find_layer(&layer.diff_id)?.is_some() {
                         guard.result = Some(InFlightOutcome::Stored);
-                        return Ok(());
+                        return Ok(false);
                     }
+                    let tee_ref: Option<&mut dyn Write> =
+                        tee.as_mut().map(|w| &mut **w as &mut dyn Write);
                     match self
                         .client
-                        .import_layer_with_retry(store, rref, layer, abort)
+                        .import_layer_with_retry(store, rref, layer, abort, tee_ref)
                     {
                         Ok(true) => {
                             guard.result = Some(InFlightOutcome::Stored);
-                            return Ok(());
+                            return Ok(true);
                         }
                         Ok(false) => {
                             guard.result = Some(InFlightOutcome::Aborted);
-                            return Ok(());
+                            return Ok(false);
                         }
                         Err(e) => {
                             guard.result = Some(InFlightOutcome::Failed(e.to_string()));
@@ -5159,22 +5233,29 @@ impl ImageSource for RegistrySource {
                             }
                         });
                     }
-                    let res = self.pull_layer_once(store, &rref, layer, None);
+                    let res =
+                        self.pull_layer_once_tee(store, &rref, layer, None, Some(&mut *out));
                     if res.is_err() {
                         failed.store(true, Ordering::Relaxed);
                     }
                     res
                 });
 
-                fg_res?;
+                let teed = fg_res?;
                 if let Some(e) = bg_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
                     return Err(e);
                 }
-            } else {
-                self.pull_layer_once(store, &rref, layer, None)?;
+                store.flush()?;
+                if !teed {
+                    store.read_layer(&LayerId(layer.diff_id.to_string()), out)?;
+                }
+                return Ok(());
             }
+            let teed = self.pull_layer_once_tee(store, &rref, layer, None, Some(out))?;
             store.flush()?;
-            store.read_layer(&LayerId(layer.diff_id.to_string()), out)?;
+            if !teed {
+                store.read_layer(&LayerId(layer.diff_id.to_string()), out)?;
+            }
             return Ok(());
         }
 
@@ -5703,6 +5784,160 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Manual A/B benchmark of the pull path (`RegistrySource` + `LocalStore`):
+    /// one 64 MiB layer through `fetch_layer`, reporting `/proc/self/io`
+    /// (rchar/wchar/read_bytes/write_bytes) and wall time, median of 3 runs.
+    ///
+    /// `cargo test --profile fast -p kiri-forge --lib bench_pull_layer -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "manual 64 MiB pull-path benchmark"]
+    fn bench_pull_layer_io() {
+        use std::net::TcpListener;
+        use std::os::unix::io::AsRawFd;
+
+        fn proc_io() -> [u64; 4] {
+            // rchar, wchar, read_bytes, write_bytes
+            let mut v = [0u64; 4];
+            let text = std::fs::read_to_string("/proc/self/io").unwrap();
+            for line in text.lines() {
+                let Some((k, n)) = line.split_once(':') else { continue };
+                let n: u64 = n.trim().parse().unwrap();
+                match k {
+                    "rchar" => v[0] = n,
+                    "wchar" => v[1] = n,
+                    "read_bytes" => v[2] = n,
+                    "write_bytes" => v[3] = n,
+                    _ => {}
+                }
+            }
+            v
+        }
+
+        let mut payload = vec![0u8; 64 << 20];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in payload.chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+        }
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&payload).unwrap();
+            e.finish().unwrap()
+        };
+        let layer = LayerBlob {
+            digest: Digest::of(&gz),
+            media_type: OCI_LAYER_GZIP.to_owned(),
+            size: gz.len() as u64,
+            diff_id: Digest::of(&payload),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let gz_c = gz.clone();
+        let digest_path = format!("/v2/org/repo-bench/blobs/{}", layer.digest);
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.starts_with("GET /v2/ ") {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else if first.starts_with(&format!("GET {digest_path} ")) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gz_c.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&gz_c);
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "kf-bench-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let mut cfg = RegistryConfig::default();
+        cfg.insecure_hosts.insert(addr.to_string());
+        let img = ResolvedImage {
+            reference: format!("{addr}/org/repo-bench:v1"),
+            root_digest: Digest::of(b"root-bench"),
+            manifest_digest: Digest::of(b"man-bench"),
+            config_digest: Digest::of(b"cfg-bench"),
+            layers: vec![layer.clone()],
+        };
+
+        let mut rows: Vec<(Duration, [u64; 4])> = Vec::new();
+        for run in 0..3 {
+            let root = base.join(format!("run{run}"));
+            let store = Arc::new(LocalStore::open(&root).unwrap());
+            let src = RegistrySource::new(RegistryClient::new(cfg.clone()), Some(Arc::clone(&store)));
+            let out_path = base.join(format!("out{run}.tar"));
+            let mut out = io::BufWriter::new(File::create(&out_path).unwrap());
+            let before = proc_io();
+            let t0 = Instant::now();
+            src.fetch_layer(&img, &layer, &mut out).unwrap();
+            let dt = t0.elapsed();
+            out.flush().unwrap();
+            drop(out);
+            // Force writeback so write_bytes reflects this run's writes.
+            if let Ok(d) = File::open(&root) {
+                // SAFETY: `d` is a valid open descriptor for the duration of the call.
+                unsafe { libc::syncfs(d.as_raw_fd()) };
+            }
+            let after = proc_io();
+            let delta = [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2],
+                after[3] - before[3],
+            ];
+            eprintln!(
+                "run {run}: {:?} rchar={} wchar={} read_bytes={} write_bytes={}",
+                dt, delta[0], delta[1], delta[2], delta[3]
+            );
+            assert_eq!(
+                fs::metadata(&out_path).unwrap().len(),
+                payload.len() as u64,
+                "the layer reached `out` whole"
+            );
+            rows.push((dt, delta));
+            drop(store);
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_file(&out_path);
+        }
+        rows.sort_by_key(|(d, _)| *d);
+        let (dt, d) = &rows[1];
+        let mib = |n: u64| format!("{:.1}", n as f64 / (1 << 20) as f64);
+        eprintln!(
+            "MEDIAN: {dt:?} rchar={} MiB wchar={} MiB read_bytes={} MiB write_bytes={} MiB",
+            mib(d[0]), mib(d[1]), mib(d[2]), mib(d[3])
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -6278,5 +6513,126 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    /// A: two 0.4 s credential helpers, two threads, two registries.
+    /// Whole-mutex `credentials_for` serializes them (~0.8 s); a
+    /// double-checked memo lets both helpers run at once (~0.4 s).
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "timing benchmark: run with --ignored --nocapture"]
+    fn bench_credentials_for_two_helpers_run_in_parallel() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "kf-cred-bench-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for (helper, user) in [("slowone", "u-one"), ("slowtwo", "u-two")] {
+            let p = bin_dir.join(format!("docker-credential-{helper}"));
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\n\
+                     sleep 0.4\n\
+                     [ \"${{1:-}}\" = get ] || exit 1\n\
+                     cat >/dev/null\n\
+                     printf '%s' '{{\"Username\":\"{user}\",\"Secret\":\"pw-{user}\"}}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            root.join("config.json"),
+            serde_json::to_vec(&json!({
+                "credHelpers": { "one.test": "slowone", "two.test": "slowtwo" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let run_once = || {
+            let client = Arc::new(RegistryClient::new(RegistryConfig {
+                docker_config_dir: Some(root.clone()),
+                ..RegistryConfig::default()
+            }));
+            let start = Instant::now();
+            let workers: Vec<_> = ["one.test", "two.test"]
+                .into_iter()
+                .map(|reg| {
+                    let client = Arc::clone(&client);
+                    std::thread::spawn(move || client.credentials_for(reg))
+                })
+                .collect();
+            let got: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            let elapsed = start.elapsed();
+            assert_eq!(got[0].as_ref().unwrap().username, "u-one");
+            assert_eq!(got[1].as_ref().unwrap().username, "u-two");
+            elapsed
+        };
+
+        let mut runs = [run_once(), run_once(), run_once()];
+        runs.sort();
+        eprintln!(
+            "BENCH credentials_for 2x0.4s helpers on 2 threads: median {:?} (runs {:?})",
+            runs[1], runs
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A: 32 MiB of gzip output into a write-counting sink. `io::copy` writes
+    /// its 8 KiB buffer (~4096 calls); a 256 KiB read buffer cuts that ~32x.
+    #[test]
+    #[ignore = "timing benchmark: run with --ignored --nocapture"]
+    fn bench_decompress_gzip_32mib_write_calls() {
+        struct CountingWriter {
+            writes: usize,
+            bytes: u64,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes += buf.len() as u64;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        const SIZE: usize = 32 << 20;
+        let mut raw = Vec::with_capacity(SIZE);
+        let mut x = 0x1234_5678u32;
+        while raw.len() < SIZE {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            raw.extend_from_slice(&x.to_le_bytes());
+        }
+        raw.truncate(SIZE);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let blob = enc.finish().unwrap();
+
+        let media_type = "application/vnd.oci.image.layer.v1.tar+gzip";
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            let mut out = CountingWriter { writes: 0, bytes: 0 };
+            let start = Instant::now();
+            super::decompress_blob_slice(media_type, &blob, &mut out).unwrap();
+            samples.push((start.elapsed(), out.writes, out.bytes));
+        }
+        samples.sort_by_key(|s| s.0);
+        let (median, writes, bytes) = samples[1];
+        assert_eq!(bytes, SIZE as u64);
+        eprintln!(
+            "BENCH decompress_blob_slice gzip 32 MiB: median {median:?}, writes {writes} (runs: {}, {}, {})",
+            samples[0].1, samples[1].1, samples[2].1
+        );
     }
 }

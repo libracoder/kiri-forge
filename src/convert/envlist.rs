@@ -63,6 +63,11 @@ impl EnvList {
     pub fn key_list(&self) -> Vec<String> {
         self.items.iter().map(|(k, _)| k.clone()).collect()
     }
+
+    /// Every entry, key and value, in order; no copies.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.items.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
 }
 
 impl EnvGetter for EnvList {

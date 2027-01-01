@@ -176,6 +176,9 @@ struct DState {
     image: Image,
     build_args: Vec<KeyValuePairOptional>,
     workdir_set: bool,
+    /// Set once the stage copied its base's state; a later ONBUILD round
+    /// does not copy it again.
+    initialized: bool,
     cmd: Tracker,
     entrypoint: Tracker,
     healthcheck: Tracker,
@@ -211,6 +214,7 @@ impl DState {
             image: Image::default(),
             build_args: Vec::new(),
             workdir_set: false,
+            initialized: false,
             cmd: Tracker::default(),
             entrypoint: Tracker::default(),
             healthcheck: Tracker::default(),
@@ -340,6 +344,13 @@ impl<'a> Converter<'a> {
             Some(p) => (p.clone(), false),
             None => (build_platforms[0].clone(), true),
         };
+        let (ignore, ignore_error) = match (!opts.dockerignore.is_empty())
+            .then(|| crate::context::PatternMatcher::new(&opts.dockerignore))
+        {
+            Some(Ok(m)) => (Some(m), None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+            None => (None, None),
+        };
         Converter {
             opts,
             images,
@@ -361,8 +372,8 @@ impl<'a> Converter<'a> {
             context_lookups: Vec::new(),
             lookups: 0,
             instructions: 0,
-            ignore: Some(&opts.dockerignore).filter(|p| !p.is_empty()).and_then(|p| crate::context::PatternMatcher::new(p).ok()),
-            ignore_error: Some(&opts.dockerignore).filter(|p| !p.is_empty()).and_then(|p| crate::context::PatternMatcher::new(p).err()).map(|e| e.to_string()),
+            ignore,
+            ignore_error,
         }
     }
 
@@ -452,7 +463,7 @@ impl<'a> Converter<'a> {
         // dependencies: the final graph is checked again before anything is
         // dispatched or built.
         self.validate_circular_dependency(true)?;
-        let ctx_paths = self.dispatch_stages(&reachable)?;
+        let ctx_paths = self.dispatch_stages(&reachable, target)?;
         self.finalize_result_image(target)?;
         Ok(self.make_plan(target, &reachable, ctx_paths))
     }
@@ -497,39 +508,32 @@ impl<'a> Converter<'a> {
     }
 
     fn validate_command_casing(&mut self, stages: &[instructions::Stage]) {
-        let consistent = |s: &str| s == s.to_lowercase() || s == s.to_uppercase();
+        // Each instruction word's case, counted first and checked after:
+        // computed once, not once per use.
+        let mut words: Vec<(&str, &[Range], util::Casing)> = Vec::new();
         let (mut lower, mut upper) = (0, 0);
-        let mut count = |s: &str| {
-            if consistent(s) {
-                if s == s.to_lowercase() {
-                    lower += 1;
-                } else {
-                    upper += 1;
-                }
-            }
-        };
         for s in stages {
-            count(&s.orig_cmd);
-            for c in &s.commands {
-                count(&c.info.name);
+            let cmds = s.commands.iter().map(|c| (c.info.name.as_str(), c.info.location.as_slice()));
+            for (name, loc) in std::iter::once((s.orig_cmd.as_str(), s.location.as_slice())).chain(cmds) {
+                let c = util::casing(name);
+                match c {
+                    util::Casing::Lower => lower += 1,
+                    util::Casing::Upper => upper += 1,
+                    util::Casing::Mixed => {}
+                }
+                words.push((name, loc, c));
             }
         }
         let majority_lower = lower > upper;
-        let check = |name: &str, loc: &[Range], lint: &mut Linter| {
-            let correct = if majority_lower && name.to_lowercase() != name {
+        for (name, loc, c) in words {
+            let correct = if majority_lower && !c.is_lower() {
                 "lowercase"
-            } else if !majority_lower && name.to_uppercase() != name {
+            } else if !majority_lower && !c.is_upper() {
                 "uppercase"
             } else {
-                return;
+                continue;
             };
-            lint.run(&linter::CONSISTENT_INSTRUCTION_CASING, loc.to_vec(), Some(linter::msg::consistent_instruction_casing(name, correct)));
-        };
-        for s in stages {
-            check(&s.orig_cmd, &s.location, &mut self.lint);
-            for c in &s.commands {
-                check(&c.info.name, &c.info.location, &mut self.lint);
-            }
+            self.lint.run(&linter::CONSISTENT_INSTRUCTION_CASING, loc.to_vec(), Some(linter::msg::consistent_instruction_casing(name, correct)));
         }
     }
 
@@ -859,7 +863,7 @@ impl<'a> Converter<'a> {
         let mut i = 0;
         while i < self.states.len() {
             crate::dockerfile::limits::check().map_err(Error::new)?;
-            let cmds = self.states[i].stage.commands.clone();
+            let cmds = std::mem::take(&mut self.states[i].stage.commands);
             let mut out = Vec::with_capacity(cmds.len());
             for c in cmds {
                 let loc = c.info.location.clone();
@@ -978,7 +982,7 @@ impl<'a> Converter<'a> {
             let reachable = self.resolve_reachable_stages(target)?;
             let mut new_deps = false;
             for &d in &reachable {
-                self.init_state(d)?;
+                self.init_state(d, false)?;
                 let mut onbuilds = self.states[d].image.config.on_build.clone();
                 if let (Some(b), false) = (self.states[d].base, self.states[d].on_build_init) {
                     for c in &self.states[b].commands {
@@ -1007,8 +1011,18 @@ impl<'a> Converter<'a> {
     /// The image (its environment, labels, history...) and the build args
     /// are copied here and charged to the budget before they are; the step
     /// environment is shared until changed (EnvList counts its copy).
-    fn init_state(&mut self, d: usize) -> Result<(), Error> {
+    ///
+    /// Resolving the stages runs this every ONBUILD round, and dispatch
+    /// runs it again; nothing is copied twice: a round skips a stage whose
+    /// base has not changed, and the last stage starting from a base takes
+    /// its state over (`reuse_base`) instead of copying it. Taking still
+    /// pays the charge: the budget bounds the state a stage inherits from
+    /// its base, not just the allocations a clone happens to make.
+    fn init_state(&mut self, d: usize, reuse_base: bool) -> Result<(), Error> {
         let Some(b) = self.states[d].base else { return Ok(()) };
+        if self.states[d].initialized && !self.states[b].dispatched {
+            return Ok(());
+        }
         let (img, args) = (&self.states[b].image, &self.states[b].build_args);
         // each arg: the struct and its three strings, as the allocator rounds them
         let arg = |a: &instructions::KeyValuePairOptional| std::mem::size_of_val(a) + a.key.len() + a.value.as_ref().map_or(0, String::len) + a.doc_comment.len() + 48;
@@ -1017,10 +1031,15 @@ impl<'a> Converter<'a> {
         crate::dockerfile::limits::charge(bytes).map_err(|e| err_at(e, &loc))?;
         let st = self.states[b].st.clone();
         let platform = self.states[b].platform.clone();
-        let image = self.states[b].image.clone();
         let workdir_set = self.states[b].workdir_set;
-        let build_args = self.states[b].build_args.clone();
         let base_history = self.states[b].base_history;
+        let (image, build_args) = if reuse_base {
+            let image = std::mem::take(&mut self.states[b].image);
+            let build_args = std::mem::take(&mut self.states[b].build_args);
+            (image, build_args)
+        } else {
+            (self.states[b].image.clone(), self.states[b].build_args.clone())
+        };
         let ds = &mut self.states[d];
         ds.st = st;
         ds.platform = platform;
@@ -1028,7 +1047,8 @@ impl<'a> Converter<'a> {
         ds.base_history = base_history;
         ds.image.config.on_build.clear();
         ds.workdir_set = workdir_set;
-        ds.build_args.extend(build_args);
+        ds.build_args = build_args;
+        ds.initialized = true;
         Ok(())
     }
 
@@ -1288,9 +1308,18 @@ impl<'a> Converter<'a> {
         self.build_platforms.iter().find(|p| &p.os == os && &p.architecture == arch).cloned().unwrap_or_else(|| target.clone())
     }
 
-    fn dispatch_stages(&mut self, reachable: &BTreeSet<usize>) -> Result<BTreeSet<String>, Error> {
+    fn dispatch_stages(&mut self, reachable: &BTreeSet<usize>, target: usize) -> Result<BTreeSet<String>, Error> {
         if let Some(e) = &self.ignore_error {
             return Err(Error::new(e.clone()));
+        }
+        // How many stages start from each one: the last of them can take
+        // the base's state over instead of copying it (nothing reads a
+        // stage's image after its last child, but the target's).
+        let mut base_children = vec![0usize; self.states.len()];
+        for s in &self.states {
+            if let Some(b) = s.base {
+                base_children[b] += 1;
+            }
         }
         let mut ctx_paths = BTreeSet::new();
         for d in 0..self.states.len() {
@@ -1298,7 +1327,14 @@ impl<'a> Converter<'a> {
                 continue;
             }
             crate::dockerfile::limits::check().map_err(|e| err_at(e, &self.states[d].stage.location))?;
-            self.init_state(d)?;
+            let reuse_base = match self.states[d].base {
+                Some(b) => {
+                    base_children[b] = base_children[b].saturating_sub(1);
+                    base_children[b] == 0 && b != target
+                }
+                None => false,
+            };
+            self.init_state(d, reuse_base)?;
             let tp = self.target_platform.clone();
             let ds = &mut self.states[d];
             ds.dispatched = true;
@@ -1323,8 +1359,7 @@ impl<'a> Converter<'a> {
                 self.states[d].st.user = user.clone();
                 self.states[d].image.config.user = user;
             }
-            let cmds = self.states[d].commands.clone();
-            for cmd in cmds {
+            for cmd in std::mem::take(&mut self.states[d].commands) {
                 let loc = cmd.command.info.location.clone();
                 crate::dockerfile::limits::check().map_err(|e| Error::new(e).with_location(loc.clone()))?;
                 self.dispatch(d, cmd).map_err(|e| e.with_location(loc.clone()))?;
@@ -1518,26 +1553,26 @@ fn prefix_command(ds: &mut DState, s: &str, prefix_platform: bool, platform: Opt
 fn format_target_platform(base: &Platform, env: &EnvList) -> String {
     let mut t = Platform::default();
     let mut set = false;
-    for k in env.key_list() {
-        let v = env.value(&k).unwrap_or("").to_string();
-        match k.as_str() {
+    // one pass over the entries: a key is never searched again
+    for (k, v) in env.iter() {
+        match k {
             "TARGETPLATFORM" => {
-                if let Ok(p) = platform::parse(&v) {
+                if let Ok(p) = platform::parse(v) {
                     t = p;
                     set = true;
                     break;
                 }
             }
             "TARGETOS" => {
-                t.os = v;
+                t.os = v.to_string();
                 set = true;
             }
             "TARGETARCH" => {
-                t.architecture = v;
+                t.architecture = v.to_string();
                 set = true;
             }
             "TARGETVARIANT" => {
-                t.variant = v;
+                t.variant = v.to_string();
                 set = true;
             }
             _ => {}
@@ -1575,5 +1610,50 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_673_354_096), "2023-01-10T12:34:56Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    /// (c) casing: 10k stages whose instruction words mix case, so every
+    /// entry takes the full lower/upper comparison.
+    #[test]
+    #[ignore]
+    fn casing_bench() {
+        use crate::dockerfile::instructions::{ArgCommand, Command, CommandInfo, Instruction};
+
+        struct NoImages;
+        impl ImageSource for NoImages {
+            fn resolve(&self, _: &str, _: &ports::Platform) -> Result<ports::ResolvedImage, ports::Error> {
+                unreachable!()
+            }
+            fn fetch_config(&self, _: &ports::ResolvedImage) -> Result<Vec<u8>, ports::Error> {
+                unreachable!()
+            }
+            fn fetch_layer(&self, _: &ports::ResolvedImage, _: &ports::LayerBlob, _: &mut dyn std::io::Write) -> Result<(), ports::Error> {
+                unreachable!()
+            }
+        }
+
+        let opts = Options { build_platform: Platform::build_default(), ..Options::default() };
+        let images = NoImages;
+        let mut c = Converter::new(&opts, &images);
+        // Only the casing work is timed, not the warnings it would report.
+        c.lint = Linter::new(LintConfig { skip_all: true, ..LintConfig::default() });
+        let words = ["FROM", "from", "FrOm", "RUN", "run", "RuN"];
+        let mut stages = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            let mut st = instructions::Stage { orig_cmd: words[i % 3].to_string(), ..instructions::Stage::default() };
+            st.commands.push(Command {
+                info: CommandInfo { name: words[3 + i % 3].to_string(), ..CommandInfo::default() },
+                instruction: Instruction::Arg(ArgCommand { args: Vec::new() }),
+            });
+            stages.push(st);
+        }
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            c.validate_command_casing(&stages);
+            times.push(t.elapsed());
+        }
+        times.sort();
+        println!("(c) casing 10k stages: median {:?} all {:?}", times[7], times);
     }
 }

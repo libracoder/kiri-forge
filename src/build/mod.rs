@@ -1404,7 +1404,9 @@ impl<'a> Driver<'a, '_> {
 
     fn import(&self, image: &ResolvedImage, blob: &LayerBlob) -> Result<LayerId, Error> {
         let images = self.ports.images;
-        self.ports.store.import_layer(&blob.diff_id, &mut |out| images.fetch_layer(image, blob, out))
+        import_layer_retrying(self.ports.store, &blob.diff_id, |out| {
+            images.fetch_layer(image, blob, out)
+        })
     }
 
     /// The image the converter resolved for `reference` (`name@root digest`).
@@ -2416,6 +2418,27 @@ impl<'a> Driver<'a, '_> {
     }
 }
 
+/// Imports one layer, retrying the whole import on a transient I/O error.
+/// The tee into the import temp cannot be rewound, so every attempt must get
+/// a fresh temp (which `import_layer` makes on each call); a layer an earlier
+/// attempt already stored is read back from the store by `fetch_layer`.
+fn import_layer_retrying(
+    store: &dyn LayerStore,
+    diff_id: &Digest,
+    mut fill: impl FnMut(&mut dyn std::io::Write) -> Result<(), Error>,
+) -> Result<LayerId, Error> {
+    const MAX_ATTEMPTS: u32 = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match store.import_layer(diff_id, &mut fill) {
+            Err(Error::Io(_)) if attempt < MAX_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(250 * u64::from(attempt)));
+            }
+            r => return r,
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
 /// A writer that only hashes.
 struct HashSink(sha2::Sha256);
 
@@ -2707,6 +2730,36 @@ impl ImageSource for Remember<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "bundled")]
+    use crate::standalone::LocalStore;
+
+    /// A layer import that breaks after part of the layer reached its temp is
+    /// retried as a whole, with a fresh temp, so only the whole layer lands.
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn an_import_that_breaks_mid_layer_is_retried_with_a_fresh_temp() {
+        let root = std::env::temp_dir().join(format!("kiri-import-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LocalStore::open(&root).unwrap();
+        let payload = b"layer payload ".repeat(256);
+        let diff_id = Digest::of(&payload);
+        let attempts = std::cell::Cell::new(0u32);
+        let id = import_layer_retrying(&store, &diff_id, |out| {
+            let n = attempts.get();
+            attempts.set(n + 1);
+            if n == 0 {
+                out.write_all(&payload[..32])?;
+                return Err(Error::Io(std::io::Error::other("connection reset")));
+            }
+            out.write_all(&payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(id, LayerId(diff_id.to_string()));
+        assert_eq!(attempts.get(), 2, "the failed attempt, then a whole one");
+        assert!(store.find_layer(&diff_id).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A stage that reads `deps` with COPY --from, one action each.
     fn dep_stage(i: usize, deps: &[usize]) -> plan::Stage {

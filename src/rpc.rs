@@ -32,6 +32,8 @@ pub const MAX_FDS: usize = 16;
 
 /// Minimal RFC 4648 standard Base64 encoder and decoder.
 pub mod b64 {
+    use std::borrow::Cow;
+
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(data: &[u8]) -> String {
@@ -67,10 +69,18 @@ pub mod b64 {
                 _ => None,
             }
         };
-        let clean: Vec<u8> = s
+        let clean: Cow<'_, [u8]> = if s
             .bytes()
-            .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
-            .collect();
+            .any(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            Cow::Owned(
+                s.bytes()
+                    .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(s.as_bytes())
+        };
         if !clean.len().is_multiple_of(4) {
             return None;
         }
@@ -128,16 +138,17 @@ pub fn send_frame(sock: &UnixStream, value: &Value, fds: &[RawFd]) -> io::Result
             format!("too many SCM_RIGHTS descriptors: {} > {MAX_FDS}", fds.len()),
         ));
     }
-    let body = serde_json::to_vec(value).map_err(io::Error::other)?;
-    if body.len() > MAX_FRAME {
+    let mut wire = Vec::with_capacity(4 + 128);
+    wire.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut wire, value).map_err(io::Error::other)?;
+    let body_len = wire.len() - 4;
+    if body_len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("frame too large: {} > {MAX_FRAME}", body.len()),
+            format!("frame too large: {body_len} > {MAX_FRAME}"),
         ));
     }
-    let mut wire = Vec::with_capacity(4 + body.len());
-    wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    wire.extend_from_slice(&body);
+    wire[..4].copy_from_slice(&(body_len as u32).to_le_bytes());
 
     if fds.is_empty() {
         let mut s = sock;
@@ -607,5 +618,142 @@ mod tests {
         chan.finish(&json!({"done": "built", "id": "sha256:00"}))
             .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn b64_decode_accepts_whitespace_and_rejects_invalid_input() {
+        let raw = b"hello kiri forge\x00\xff";
+        let encoded = b64::encode(raw);
+        assert_eq!(b64::decode(&encoded).as_deref(), Some(&raw[..]));
+        let spaced = format!(" {}\r\n\t {} ", &encoded[..4], &encoded[4..]);
+        assert_eq!(b64::decode(&spaced).as_deref(), Some(&raw[..]));
+        assert_eq!(b64::decode(""), Some(Vec::new()));
+        assert_eq!(b64::decode("YWJj"), Some(b"abc".to_vec()));
+        assert_eq!(b64::decode("YWJ"), None);
+        assert_eq!(b64::decode("YWJ!"), None);
+        assert_eq!(b64::decode("Y=Jj"), None);
+    }
+
+    #[test]
+    fn send_frame_writes_exact_length_prefix_and_rejects_oversized_frames() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let value = json!({"small": 1, "blob": "z".repeat(130_000)});
+        // Drain from a separate thread: on macOS the socket buffer is smaller
+        // than the frame, so a blocking reader after send_frame would deadlock.
+        let reader = std::thread::spawn(move || {
+            let mut head = [0u8; 4];
+            b.read_exact(&mut head).unwrap();
+            let len = u32::from_le_bytes(head) as usize;
+            let mut body = vec![0u8; len];
+            b.read_exact(&mut body).unwrap();
+            body
+        });
+        send_frame(&a, &value, &[]).unwrap();
+        let body = reader.join().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), value);
+
+        let big = json!({"blob": "x".repeat(MAX_FRAME)});
+        let err = send_frame(&a, &big, &[]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("frame too large"));
+    }
+
+    // Manual A/B benchmark, run with:
+    //   cargo test --profile fast --lib rpc -- --ignored --nocapture bench_
+    // The reader thread only drains frames (no JSON parse) so the timing shows
+    // the send path, not the peer's deserialization. Median of 3 runs.
+    #[test]
+    #[ignore = "manual A/B benchmark"]
+    fn bench_send_frame_and_b64_decode() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        // CPU time of the calling thread: wall time on a socket pair is
+        // dominated by blocking on the reader, CPU shows the actual work.
+        let thread_cpu = || -> Option<Duration> {
+            #[cfg(target_os = "linux")]
+            {
+                let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+                // SAFETY: getrusage fills a rusage we own; RUSAGE_THREAD is the caller.
+                if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) } == 0 {
+                    let secs = ru.ru_utime.tv_sec as u64 + ru.ru_stime.tv_sec as u64;
+                    let usecs = ru.ru_utime.tv_usec as u64 + ru.ru_stime.tv_usec as u64;
+                    return Some(Duration::from_secs(secs) + Duration::from_micros(usecs));
+                }
+                None
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        };
+
+        const FRAMES: usize = 100;
+        let value = json!({"blob": "x".repeat(16 << 20)});
+
+        let run_send = || -> (Duration, Option<Duration>) {
+            let (a, b) = UnixStream::pair().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut sock = b;
+                let mut head = [0u8; 4];
+                let mut body = Vec::new();
+                let mut frames = 0usize;
+                while sock.read_exact(&mut head).is_ok() {
+                    let len = u32::from_le_bytes(head) as usize;
+                    assert!(len <= MAX_FRAME);
+                    body.resize(len, 0);
+                    sock.read_exact(&mut body).unwrap();
+                    frames += 1;
+                }
+                frames
+            });
+            let start = Instant::now();
+            let cpu_start = thread_cpu();
+            for _ in 0..FRAMES {
+                send_frame(&a, &value, &[]).unwrap();
+            }
+            let elapsed = start.elapsed();
+            let cpu = thread_cpu().zip(cpu_start).map(|(end, start)| end.saturating_sub(start));
+            drop(a);
+            assert_eq!(reader.join().unwrap(), FRAMES);
+            (elapsed, cpu)
+        };
+
+        let runs: Vec<_> = (0..3).map(|_| run_send()).collect();
+        let mut send_ms: Vec<f64> = runs.iter().map(|(w, _)| w.as_secs_f64() * 1e3).collect();
+        let mut send_cpu_ms: Vec<f64> = runs
+            .iter()
+            .filter_map(|(_, c)| c.map(|c| c.as_secs_f64() * 1e3))
+            .collect();
+        send_ms.sort_by(f64::total_cmp);
+        send_cpu_ms.sort_by(f64::total_cmp);
+
+        let raw: Vec<u8> = (0..(1 << 20)).map(|i| (i * 31 + 7) as u8).collect();
+        let enc = b64::encode(&raw);
+        let mut decode_ms: Vec<f64> = (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                for _ in 0..10 {
+                    black_box(b64::decode(black_box(&enc)).unwrap());
+                }
+                start.elapsed().as_secs_f64() * 1e3 / 10.0
+            })
+            .collect();
+        decode_ms.sort_by(f64::total_cmp);
+
+        println!(
+            "BENCH send_frame {FRAMES}x16MiB: wall runs {send_ms:?} ms, median {:.1} ms",
+            send_ms[1]
+        );
+        if !send_cpu_ms.is_empty() {
+            println!(
+                "BENCH send_frame {FRAMES}x16MiB: cpu runs {send_cpu_ms:?} ms, median {:.1} ms",
+                send_cpu_ms[send_cpu_ms.len() / 2]
+            );
+        }
+        println!(
+            "BENCH b64::decode 1MiB: runs {decode_ms:?} ms, median {:.2} ms",
+            decode_ms[1]
+        );
     }
 }

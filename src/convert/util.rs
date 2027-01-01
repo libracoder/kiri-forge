@@ -128,6 +128,40 @@ pub fn to_slash_os(p: &str, os: &str) -> String {
     to_slash(p, os)
 }
 
+/// The case of a string: all lowercase, all uppercase, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Casing {
+    Lower,
+    Upper,
+    Mixed,
+}
+
+impl Casing {
+    /// Whether the string is unchanged by lowercasing.
+    pub fn is_lower(self) -> bool {
+        matches!(self, Casing::Lower)
+    }
+
+    /// Whether the string is unchanged by uppercasing.
+    pub fn is_upper(self) -> bool {
+        matches!(self, Casing::Upper)
+    }
+}
+
+/// The case of `s`, computed once: the lowercase check comes first, so a
+/// string with no letters (digits) is [`Casing::Lower`], as the checks that
+/// compared `s == s.to_lowercase() || s == s.to_uppercase()` and then took
+/// the lowercase branch counted it.
+pub fn casing(s: &str) -> Casing {
+    if s == s.to_lowercase() {
+        Casing::Lower
+    } else if s == s.to_uppercase() {
+        Casing::Upper
+    } else {
+        Casing::Mixed
+    }
+}
+
 const SIGNALS: &[&str] = &[
     "ABRT", "ALRM", "BUS", "CHLD", "CLD", "CONT", "FPE", "HUP", "ILL", "INT", "IO", "IOT", "KILL", "PIPE", "POLL", "PROF", "PWR", "QUIT", "SEGV", "STKFLT", "STOP", "SYS", "TERM", "TRAP", "TSTP", "TTIN", "TTOU", "URG", "USR1",
     "USR2", "VTALRM", "WINCH", "XCPU", "XFSZ", "RTMIN", "RTMIN+1", "RTMIN+2", "RTMIN+3", "RTMIN+4", "RTMIN+5", "RTMIN+6", "RTMIN+7", "RTMIN+8", "RTMIN+9", "RTMIN+10", "RTMIN+11", "RTMIN+12", "RTMIN+13", "RTMIN+14", "RTMIN+15",
@@ -207,5 +241,16 @@ mod tests {
         assert_eq!(suggest("one", &o, true), None);
         assert_eq!(suggest("BUILT", &o, false).as_deref(), Some("BUILD"));
         assert_eq!(suggest("zzzzzz", &o, true), None);
+    }
+
+    #[test]
+    fn casing_is_lower_upper_or_mixed() {
+        assert_eq!(casing("FROM"), Casing::Upper);
+        assert_eq!(casing("from"), Casing::Lower);
+        assert_eq!(casing("FrOm"), Casing::Mixed);
+        // no letters: the lowercase check comes first, as it always did
+        assert_eq!(casing("123"), Casing::Lower);
+        assert!(casing("123").is_lower() && !casing("123").is_upper());
+        assert!(!Casing::Mixed.is_lower() && !Casing::Mixed.is_upper());
     }
 }

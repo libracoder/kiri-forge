@@ -739,16 +739,14 @@ fn from_case_matches_as_case(command: &str, args: &[String]) -> bool {
     if args.len() < 3 {
         return true;
     }
-    let lower = command == command.to_lowercase();
-    let upper = command == command.to_uppercase();
-    if !lower && !upper {
-        // Mixed casing is ConsistentInstructionCasing's business.
-        return true;
-    }
-    if lower {
+    let c = crate::convert::util::casing(command);
+    if c.is_lower() {
         args[1] == args[1].to_lowercase()
-    } else {
+    } else if c.is_upper() {
         args[1] == args[1].to_uppercase()
+    } else {
+        // Mixed casing is ConsistentInstructionCasing's business.
+        true
     }
 }
 
@@ -1166,13 +1164,13 @@ impl BFlags {
                 Some((n, v)) => (n, Some(v)),
                 None => (body, None),
             };
-            let flag_name = format!("--{arg}");
+            let flag_name = || format!("--{arg}");
             let Some(i) = self.flags.iter().position(|f| f.name == arg) else {
                 let names: Vec<&str> = self.flags.iter().map(|f| f.name).collect();
-                return Err(suggest::wrap(format!("unknown flag: {flag_name}"), arg, &names, true));
+                return Err(suggest::wrap(format!("unknown flag: {}", flag_name()), arg, &names, true));
             };
             if self.used.contains(&i) && self.flags[i].kind != FlagType::Strings {
-                return Err(format!("duplicate flag specified: {flag_name}"));
+                return Err(format!("duplicate flag specified: {}", flag_name()));
             }
             if !self.used.contains(&i) {
                 self.used.push(i);
@@ -1181,22 +1179,22 @@ impl BFlags {
             match flag.kind {
                 FlagType::Bool => {
                     if value == Some("") {
-                        return Err(format!("missing a value on flag: {flag_name}"));
+                        return Err(format!("missing a value on flag: {}", flag_name()));
                     }
                     let v = value.unwrap_or("");
                     match v.to_lowercase().as_str() {
                         "true" | "" => flag.value = "true".into(),
                         "false" => flag.value = "false".into(),
-                        _ => return Err(format!("expecting boolean value for flag {flag_name}, not: {v}")),
+                        _ => return Err(format!("expecting boolean value for flag {}, not: {v}", flag_name())),
                     }
                 }
                 FlagType::String => match value {
                     Some(v) => flag.value = v.to_string(),
-                    None => return Err(format!("missing a value on flag: {flag_name}")),
+                    None => return Err(format!("missing a value on flag: {}", flag_name())),
                 },
                 FlagType::Strings => match value {
                     Some(v) => flag.values.push(v.to_string()),
-                    None => return Err(format!("missing a value on flag: {flag_name}")),
+                    None => return Err(format!("missing a value on flag: {}", flag_name())),
                 },
             }
         }
@@ -1474,4 +1472,27 @@ pub fn parse_device(spec: &str) -> Result<Device, String> {
         }
     }
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (d) flag_name: 10k `--mount` flags parsed, where the `--name` text is
+    /// only ever needed on an error.
+    #[test]
+    #[ignore]
+    fn flag_name_bench() {
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let args: Vec<String> = (0..10_000).map(|i| format!("--mount=type=cache,target=/x{i}")).collect();
+            let mut f = BFlags::new(args);
+            f.add_strings("mount");
+            let t = std::time::Instant::now();
+            f.parse().unwrap();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        println!("(d) 10k flags: median {:?} all {:?}", times[7], times);
+    }
 }
