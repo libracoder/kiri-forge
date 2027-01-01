@@ -2251,12 +2251,12 @@ aZpjwjTqlQim0SoR4FehVGlZ
             resolve_redirect_url(base, "/forge/0.2.1/feed.json").unwrap(),
             "https://download.runkiri.com/forge/0.2.1/feed.json"
         );
-        // A bare relative Location and an empty Location are refused on purpose:
-        // a redirect must not silently move to a URL the allowlist did not name.
+        // Leading `//...` starts with `/` so it stays on the current origin as a path.
         assert_eq!(
             resolve_redirect_url(base, "//objects.githubusercontent.com/asset").unwrap(),
             "https://download.runkiri.com//objects.githubusercontent.com/asset"
         );
+        // Bare relative, empty, and non-HTTP(S) Location headers are refused.
         for bad in [
             "feed-v2.json",
             "",
@@ -2292,4 +2292,3 @@ aZpjwjTqlQim0SoR4FehVGlZ
         let _ = fs::remove_dir_all(&tmp);
     }
 }
-

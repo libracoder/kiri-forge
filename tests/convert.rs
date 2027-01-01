@@ -885,3 +885,127 @@ fn arg_after_env_wins_in_run() {
     assert!(r.env.contains(&"A=arg".to_string()), "{:?}", r.env);
     assert!(p.image.config.env.contains(&"A=env".to_string()));
 }
+
+/// A base with ENV and ARG has two children, so the last one takes the
+/// base's state over (`reuse_base`) and the first one must keep the copy it
+/// inherited: both children's RUNs see the base's env and build args, and
+/// their history texts carry the inherited build args.
+#[test]
+fn sibling_stages_inherit_env_and_build_args_before_reuse_base() {
+    let p = plan_of(
+        "FROM alpine AS base\n\
+         ENV BASE_ENV=from-base\n\
+         ARG BASE_ARG=from-arg\n\
+         FROM base AS b1\n\
+         RUN echo $BASE_ENV $BASE_ARG\n\
+         FROM base AS b2\n\
+         COPY --from=b1 /marker /marker\n\
+         RUN echo $BASE_ENV $BASE_ARG\n",
+        &[],
+    );
+    assert_eq!(p.stages.len(), 3, "{:?}", p.stages.iter().map(|s| &s.name).collect::<Vec<_>>());
+    assert_eq!(p.stages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["base", "b1", "b2"]);
+    for name in ["b1", "b2"] {
+        let st = p.stages.iter().find(|s| s.name == name).expect("sibling stage");
+        let run = st.steps.iter().rev().find(|s| matches!(s.op, Some(plan::Op::Run(_)))).expect("a RUN");
+        let Some(plan::Op::Run(r)) = &run.op else { unreachable!() };
+        assert!(r.env.contains(&"BASE_ENV=from-base".to_string()), "{name}: {:?}", r.env);
+        assert!(r.env.contains(&"BASE_ARG=from-arg".to_string()), "{name}: {:?}", r.env);
+        let hist = run.history.as_ref().expect("RUN history");
+        assert_eq!(hist.created_by, "RUN |1 BASE_ARG=from-arg /bin/sh -c echo $BASE_ENV $BASE_ARG # buildkit", "{name}");
+    }
+    assert!(p.image.config.env.contains(&"BASE_ENV=from-base".to_string()), "{:?}", p.image.config.env);
+    assert!(!p.image.config.env.contains(&"BASE_ARG=from-arg".to_string()), "ARG is not part of the image env");
+}
+
+fn convert_with_images(dockerfile: &str, images: &Images) -> plan::Plan {
+    let opts = convert::Options { build_platform: platform::Platform::build_default(), platform: Some(platform::Platform::build_default()), ..convert::Options::default() };
+    convert::convert(dockerfile.as_bytes(), &opts, images).result.expect("converts")
+}
+
+/// ONBUILD triggers that name another image add a reachable stage in the next
+/// round; that image's own triggers add one more. Across the rounds the
+/// `initialized` guard must not copy a base's state twice or re-run its
+/// triggers, so the plan, its history and every stage's env stay stable.
+#[test]
+fn onbuild_resolution_over_multiple_rounds_does_not_duplicate_state() {
+    let config = |env: &[(&str, &str)], onbuild: &[&str]| -> Vec<u8> {
+        let mut e = vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()];
+        e.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+        serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "Env": e, "OnBuild": onbuild },
+            "rootfs": {"type": "layers", "diff_ids": ["sha256:1111111111111111111111111111111111111111111111111111111111111111"]},
+            "history": [{"created_by": "/bin/sh -c #(nop) base layer"}]
+        }))
+        .unwrap()
+    };
+    let images = Images {
+        images: vec![
+            ("helper-img:1".into(), config(&[], &[
+                "ENV HELPER_TRIGGER=1",
+                "COPY --from=extra-img:1 /e /e",
+            ])),
+            ("base-img:1".into(), config(&[], &[
+                "ENV BASE_TRIGGER=1",
+                "COPY --from=mid /m /m",
+            ])),
+            ("extra-img:1".into(), config(&[], &["ENV EXTRA_TRIGGER=1"])),
+        ],
+    };
+    let df = "\
+FROM helper-img:1 AS helper
+ONBUILD ENV FROM_HELPER=1
+FROM helper AS mid
+FROM base-img:1 AS base
+RUN echo base
+FROM base AS final
+RUN echo $BASE_TRIGGER
+";
+    let p = convert_with_images(df, &images);
+    assert_eq!(p.stages.len(), 5, "{:?}", p.stages.iter().map(|s| &s.name).collect::<Vec<_>>());
+    assert_eq!(p.target, 3, "the last Dockerfile stage is the target");
+    // Round 0 finds `mid` through base-img's ONBUILD COPY; round 1 finds
+    // `extra-img` through helper-img's ONBUILD COPY; round 2 finds no new deps.
+    assert_eq!(p.resolved, vec![
+        "docker.io/library/base-img:1",
+        "docker.io/library/helper-img:1",
+        "docker.io/library/extra-img:1",
+    ]);
+    // Each trigger ran exactly once, in the stage it belongs to: no round
+    // prepended a command a second time.
+    let onbuild_commands: Vec<&str> = p
+        .stages
+        .iter()
+        .flat_map(|s| s.steps.iter())
+        .filter(|s| s.onbuild)
+        .map(|s| s.command.as_str())
+        .collect();
+    assert_eq!(onbuild_commands, vec![
+        "ENV HELPER_TRIGGER=1",
+        "COPY --from=extra-img:1 /e /e",
+        "ENV FROM_HELPER=1",
+        "ENV BASE_TRIGGER=1",
+        "COPY --from=mid /m /m",
+    ]);
+    assert!(p.image.config.env.contains(&"BASE_TRIGGER=1".to_string()), "{:?}", p.image.config.env);
+    assert_eq!(p.image.config.env.iter().filter(|e| *e == "BASE_TRIGGER=1").count(), 1);
+    let seen_from_helper: usize = p.image.config.env.iter().filter(|e| *e == "FROM_HELPER=1").count();
+    assert_eq!(seen_from_helper, 0, "helper's ONBUILD affects mid, not the target");
+    let mid_env = p.stages[1].steps.iter().filter(|s| s.cache.args.iter().any(|a| a == "FROM_HELPER=1")).count();
+    assert_eq!(mid_env, 1, "the helper's ONBUILD ENV fires once, on mid");
+    let histories: Vec<&str> = p
+        .stages
+        .iter()
+        .flat_map(|s| s.steps.iter())
+        .filter_map(|s| s.history.as_ref().map(|h| h.created_by.as_str()))
+        .filter(|h| h.starts_with("ENV ") && (h.contains("TRIGGER") || h.contains("FROM_HELPER")))
+        .collect();
+    assert_eq!(histories, vec![
+        "ENV HELPER_TRIGGER=1",
+        "ENV FROM_HELPER=1",
+        "ENV BASE_TRIGGER=1",
+    ]);
+    assert_eq!(p, convert_with_images(df, &images), "a second conversion gives the same plan");
+}
