@@ -943,7 +943,7 @@ mod linux {
         }
     }
 
-    fn sandbox_binary() -> io::Result<PathBuf> {
+    pub(crate) fn sandbox_binary() -> io::Result<PathBuf> {
         if let Some(p) = std::env::var_os("KIRI_FORGE_BIN") {
             let pb = PathBuf::from(p);
             if pb.is_file() {
@@ -963,6 +963,13 @@ mod linux {
             && sibling.is_file()
         {
             return Ok(sibling);
+        }
+        if let Some(binary) = exe.ancestors().find_map(|directory| {
+            let name = directory.file_name()?.to_str()?;
+            let binary = directory.join("kiri-forge");
+            (matches!(name, "debug" | "release" | "fast") && binary.is_file()).then_some(binary)
+        }) {
+            return Ok(binary);
         }
         Ok(exe)
     }
@@ -1879,6 +1886,21 @@ mod linux {
             .map_err(|e| (false, format!("read sandbox spec: {e}")))?;
         let spec_val: Value = serde_json::from_slice(&raw_spec)
             .map_err(|e| (false, format!("parse sandbox spec: {e}")))?;
+        if let Some(operation) = spec_val.get("cache_archive") {
+            let action = operation["operation"].as_str().ok_or_else(|| (false, "invalid cache archive operation".into()))?;
+            let directory = operation["directory"].as_str().ok_or_else(|| (false, "invalid cache archive directory".into()))?;
+            let archive = operation["archive"].as_str().ok_or_else(|| (false, "invalid cache archive file".into()))?;
+            let perform = |_| {
+                crate::cache_mounts::perform(action, Path::new(directory), Path::new(archive))
+                    .map(|_| json!({"ok": true})).map_err(|e| (false, e.to_string()))
+            };
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            if uid == 0 {
+                send_result_json(res_fd, &perform(false)?);
+                return Ok(());
+            }
+            return run_rootless_operation(uid, gid, 0, res_fd, perform);
+        }
         let spec = SandboxSpec::from_json(&spec_val)
             .map_err(|e| (false, format!("invalid sandbox spec: {e}")))?;
 
@@ -1937,6 +1959,18 @@ mod linux {
         host_gid: libc::gid_t,
         net_flag: libc::c_int,
         res_fd: RawFd,
+    ) -> Result<(), (bool, String)> {
+        run_rootless_operation(host_uid, host_gid, net_flag, res_fd, |full_subuids| {
+            run_in_unshared_namespace(spec, true, full_subuids, false)
+        })
+    }
+
+    fn run_rootless_operation(
+        host_uid: libc::uid_t,
+        host_gid: libc::gid_t,
+        net_flag: libc::c_int,
+        res_fd: RawFd,
+        operation: impl FnOnce(bool) -> Result<Value, (bool, String)>,
     ) -> Result<(), (bool, String)> {
         let (c2p_r, c2p_w) = pipe_cloexec().map_err(|e| (false, e.to_string()))?;
         let (p2c_r, p2c_w) = pipe_cloexec().map_err(|e| (false, e.to_string()))?;
@@ -1998,7 +2032,7 @@ mod linux {
                 }
             }
             let full_subuids = mode_byte == b'f';
-            match run_in_unshared_namespace(spec, true, full_subuids, false) {
+            match operation(full_subuids) {
                 Ok(mut reply) => {
                     if !full_subuids {
                         reply["rootless_single_uid"] = Value::Bool(true);
@@ -2547,6 +2581,8 @@ mod linux {
                     seed,
                     prune_first,
                 } => {
+                    held_locks.push(crate::cache_mounts::lock(cache_root, id, false, Duration::from_secs(600))
+                        .map_err(|e| io::Error::other(e.to_string()))?);
                     let id_hash = Digest::of(id.as_bytes());
                     let hex = id_hash.hex();
                     let lock_path = cache_locks.join(format!("{hex}.lock"));
@@ -2556,19 +2592,19 @@ mod linux {
                             let f = File::create(&lock_path)?;
                             flock_exclusive(&f, true)?;
                             held_locks.push(f);
-                            cache_root.join(hex)
+                            crate::cache_mounts::cache_path(cache_root, id, false)
                         }
                         Sharing::Private => {
                             let f = File::create(&lock_path)?;
                             if flock_exclusive(&f, false).is_ok() {
                                 held_locks.push(f);
-                                cache_root.join(hex)
+                                crate::cache_mounts::cache_path(cache_root, id, false)
                             } else {
                                 is_private_fallback = true;
                                 spec.sandbox_dir.join(format!("private-cache-{idx}"))
                             }
                         }
-                        Sharing::Shared => cache_root.join(hex),
+                        Sharing::Shared => crate::cache_mounts::cache_path(cache_root, id, false),
                     };
 
                     let init_lock_file = File::create(cache_locks.join(format!("{hex}.init")))?;
@@ -6315,6 +6351,11 @@ mod linux {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cache_archive_binary() -> std::io::Result<std::path::PathBuf> {
+    linux::sandbox_binary()
 }
 
 #[cfg(target_os = "linux")]
