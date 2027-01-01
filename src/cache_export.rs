@@ -498,25 +498,28 @@ fn collect_export_plan(mode: CacheMode, data: &CacheBuildData) -> (Vec<ExportedT
     (selected, needed_diff_ids)
 }
 
-/// Verifies a local layer blob against its digest and declared size without
-/// loading the whole blob into memory.
-fn valid_local_layer_blob(blobs_dir: &Path, digest: &Digest, expected_size: u64) -> bool {
-    let Ok(mut f) = File::open(blobs_dir.join(digest.hex())) else {
+/// Verifies a local layer blob against its compressed digest, declared size,
+/// framing, and uncompressed `diff_id` without loading the blob into memory.
+fn valid_local_layer_blob(
+    blobs_dir: &Path,
+    diff_id: &Digest,
+    digest: &Digest,
+    expected_size: u64,
+    media_type: &str,
+) -> bool {
+    let Ok(f) = File::open(blobs_dir.join(digest.hex())) else {
         return false;
     };
     if f.metadata().map(|m| m.len()).unwrap_or(u64::MAX) != expected_size {
         return false;
     }
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return false,
-        }
-    }
-    Digest::from_hash(&hasher.finalize()) == *digest
+    let blob = crate::ports::LayerBlob {
+        digest: digest.clone(),
+        diff_id: diff_id.clone(),
+        size: expected_size,
+        media_type: media_type.to_owned(),
+    };
+    crate::registry::stream_verify_and_decompress_layer(f, &blob, &mut io::sink()).is_ok()
 }
 
 /// Maps layer diff_ids to blob descriptors from manifests already in a local OCI
@@ -622,7 +625,7 @@ pub fn export_cache_to_local(
 
     for diff_id in &needed_diff_ids {
         if let Some(meta) = existing_metas.get(diff_id)
-            && valid_local_layer_blob(&blobs_dir, &meta.digest, meta.size)
+            && valid_local_layer_blob(&blobs_dir, diff_id, &meta.digest, meta.size, &meta.media_type)
         {
             reused_blobs += 1;
             layer_metas.insert(diff_id.clone(), meta.clone());
@@ -647,7 +650,7 @@ pub fn export_cache_to_local(
             }
         };
         let final_blob = blobs_dir.join(blob_digest.hex());
-        if valid_local_layer_blob(&blobs_dir, &blob_digest, size) {
+        if valid_local_layer_blob(&blobs_dir, diff_id, &blob_digest, size, OCI_LAYER_GZIP) {
             let _ = fs::remove_file(&tmp_blob);
             reused_blobs += 1;
         } else {
@@ -2360,6 +2363,24 @@ mod tests {
         assert!(collect_existing_blob_metas(&dest).is_empty());
         let sixth = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
         assert_eq!((sixth.exported_blobs, sixth.reused_blobs), (1, 0), "{sixth:?}");
+        assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
+        assert_eq!(current_cache_blob(&dest), blob_path);
+
+        // Digest-valid config/manifest pointing `diff` at a DIFFERENT valid
+        // compressed blob must be rejected by diff_id verification and regenerated.
+        let wrong_tar = simple_tar_bytes("wrong.txt", b"different-uncompressed-layer");
+        let wrong_blob_path = dir.0.join("wrong.tgz");
+        let (wrong_digest, wrong_size) = {
+            let mut hw = HashingGzWriter::new(File::create(&wrong_blob_path).unwrap());
+            hw.write_all(&wrong_tar).unwrap();
+            hw.finish().unwrap()
+        };
+        let wrong_bytes = fs::read(&wrong_blob_path).unwrap();
+        fs::remove_file(&blob_path).unwrap();
+        fs::write(blobs.join(wrong_digest.hex()), &wrong_bytes).unwrap();
+        write_cache_manifest_for_test(&dest, &diff, &wrong_digest, Some(wrong_size));
+        let seventh = export_cache_to_local(&dest, CacheMode::Min, &data, &store).unwrap();
+        assert_eq!((seventh.exported_blobs, seventh.reused_blobs), (1, 0), "{seventh:?}");
         assert_eq!(fs::read(&blob_path).unwrap(), valid_blob);
         assert_eq!(current_cache_blob(&dest), blob_path);
     }

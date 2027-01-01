@@ -879,6 +879,8 @@ struct StepFootprint {
     unpacked_bytes: HashMap<String, u64>,
     /// Total bytes under `compressed/` for a layer's digest.
     compressed_bytes: HashMap<Digest, u64>,
+    /// Line bytes in `<store>/layers.index` and `<store>/layers.stats` for a layer's digest.
+    layer_meta_bytes: HashMap<Digest, u64>,
 }
 
 impl StepFootprint {
@@ -929,19 +931,45 @@ impl StepFootprint {
                 }
             }
         }
+        let mut layer_meta_bytes: HashMap<Digest, u64> = HashMap::new();
+        for meta_file in ["layers.index", "layers.stats"] {
+            if let Ok(text) = fs::read_to_string(paths.store.join(meta_file)) {
+                for line in text.lines() {
+                    if let Some(tok) = line.split_whitespace().next()
+                        && let Ok(d) = Digest::parse(tok)
+                    {
+                        *layer_meta_bytes.entry(d).or_insert(0) += (line.len() + 1) as u64;
+                    }
+                }
+            }
+        }
         Self {
             layer_users,
             layer_tar_bytes,
             unpacked_bytes,
             compressed_bytes,
+            layer_meta_bytes,
         }
+    }
+
+    /// Serialized bytes of one step record line in `StepCache` (`cache::serialize`):
+    /// `<64-hex key> <diff_id or -> <hex config_change> <last_used or ->\n`.
+    fn step_record_line_bytes(rec: &crate::cache::CacheRecord) -> u64 {
+        let layer_len = rec.entry.layer.as_ref().map_or(1, |d| d.as_str().len());
+        let cfg_len = rec.entry.config_change.len().saturating_mul(2);
+        let used_len = rec.last_used.map_or(1, |u| u.to_string().len());
+        (64 + 1 + layer_len + 1 + cfg_len + 1 + used_len + 1) as u64
     }
 
     /// Bytes reclaimed when this step is evicted in order; decrements the layer
     /// users so a layer shared with later steps or images is counted only once.
+    /// Every evicted record also shrinks the serialized step cache file, so
+    /// layerless and shared-layer steps still lower the estimate instead of
+    /// letting the batch sweep all 256 steps at once.
     fn reclaim_for_step(&mut self, rec: &crate::cache::CacheRecord) -> u64 {
+        let record_bytes = Self::step_record_line_bytes(rec);
         let Some(d) = &rec.entry.layer else {
-            return 0;
+            return record_bytes;
         };
         let remaining = self
             .layer_users
@@ -952,11 +980,13 @@ impl StepFootprint {
             })
             .unwrap_or(0);
         if remaining > 0 {
-            return 0;
+            return record_bytes;
         }
-        self.layer_tar_bytes.get(d).copied().unwrap_or(0)
+        record_bytes
+            + self.layer_tar_bytes.get(d).copied().unwrap_or(0)
             + self.unpacked_bytes.get(d.hex()).copied().unwrap_or(0)
             + self.compressed_bytes.get(d).copied().unwrap_or(0)
+            + self.layer_meta_bytes.get(d).copied().unwrap_or(0)
     }
 }
 
@@ -2101,6 +2131,129 @@ mod tests {
         assert!(paths.layers.join(format!("{}.tar", second.hex())).is_file());
         assert_eq!(StepCache::open(&paths.steps).unwrap().len(), 199);
         let _ = fs::remove_dir_all(&dir);
+
+        // Layerless steps (ENV, WORKDIR) also shrink the step cache file, so
+        // being 1000 bytes over budget must evict only the oldest few, not all 200.
+        let dir_nolayer = std::env::temp_dir().join(format!(
+            "kf-gc-limit-nolayer-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir_nolayer);
+        let paths_nl = ensure_state_paths(Some(&dir_nolayer)).unwrap();
+        let cache_nl = StepCache::open(&paths_nl.steps).unwrap();
+        for i in 0..200u64 {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            cache_nl
+                .record(
+                    CacheKey(key),
+                    CacheEntry {
+                        layer: None,
+                        config_change: format!("ENV K{i}=V{i}"),
+                    },
+                )
+                .unwrap();
+        }
+        drop(cache_nl);
+        let before_nl = compute_du(&paths_nl).unwrap().total_bytes;
+        let limit_nl = before_nl - 1000;
+        let report_nl = prune_store(
+            &paths_nl,
+            &PruneOptions {
+                all: false,
+                keep_storage: Some(limit_nl),
+                include_images: false,
+            },
+        )
+        .unwrap();
+        assert!(report_nl.total_after <= limit_nl, "{report_nl:?}");
+        assert!(
+            report_nl.removed_steps <= 20,
+            "layerless steps must not wipe the whole cache: {report_nl:?}"
+        );
+        assert!(StepCache::open(&paths_nl.steps).unwrap().len() >= 180);
+        let _ = fs::remove_dir_all(&dir_nolayer);
+
+        // Steps whose layers are pinned by a tagged image also shrink the step
+        // cache file and must not wipe all 200 records.
+        let dir_pinned = std::env::temp_dir().join(format!(
+            "kf-gc-limit-pinned-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir_pinned);
+        let paths_pin = ensure_state_paths(Some(&dir_pinned)).unwrap();
+        let cache_pin = StepCache::open(&paths_pin.steps).unwrap();
+        let pinned_layer = Digest::of(b"pinned-by-image");
+        fs::write(
+            paths_pin.layers.join(format!("{}.tar", pinned_layer.hex())),
+            vec![b'P'; 16 * 1024],
+        )
+        .unwrap();
+        fs::write(
+            paths_pin.store.join("layers.index"),
+            format!("{pinned_layer}\n"),
+        )
+        .unwrap();
+        let img_id = Digest::of(b"pinned-img");
+        fs::write(
+            paths_pin.images.join(format!("{}.json", img_id.hex())),
+            serde_json::to_vec(&json!({
+                "id": img_id.as_str(),
+                "layers": [pinned_layer.as_str()],
+                "config_b64": "",
+                "created_at": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ref_id = Digest::of(b"pinned-img-ref");
+        fs::write(
+            paths_pin.refs.join(format!("{}.json", ref_id.hex())),
+            serde_json::to_vec(&json!({
+                "ref": "test/pinned:latest",
+                "familiar": "test/pinned:latest",
+                "id": img_id.as_str(),
+                "manifests": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 0..200u64 {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            cache_pin
+                .record(
+                    CacheKey(key),
+                    CacheEntry {
+                        layer: Some(pinned_layer.clone()),
+                        config_change: String::new(),
+                    },
+                )
+                .unwrap();
+        }
+        drop(cache_pin);
+        let before_pin = compute_du(&paths_pin).unwrap().total_bytes;
+        let limit_pin = before_pin - 1000;
+        let report_pin = prune_store(
+            &paths_pin,
+            &PruneOptions {
+                all: false,
+                keep_storage: Some(limit_pin),
+                include_images: false,
+            },
+        )
+        .unwrap();
+        assert!(report_pin.total_after <= limit_pin, "{report_pin:?}");
+        assert!(
+            report_pin.removed_steps <= 20,
+            "image-held steps must not wipe the whole cache: {report_pin:?}"
+        );
+        assert!(paths_pin.images.join(format!("{}.json", img_id.hex())).is_file());
+        assert!(paths_pin.layers.join(format!("{}.tar", pinned_layer.hex())).is_file());
+        assert!(StepCache::open(&paths_pin.steps).unwrap().len() >= 180);
+        let _ = fs::remove_dir_all(&dir_pinned);
     }
 
     #[test]
@@ -2162,6 +2315,12 @@ mod tests {
         fs::write(paths.store.join("layers.index"), index_lines).unwrap();
         // Read-only images dir forces `fs::remove_file` on image records to fail,
         // which is the only way `--include-images` reaches its per-image loop.
+        // Root bypasses directory write permissions, so skip the assertion there.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
         fs::set_permissions(&alt_images, fs::Permissions::from_mode(0o555)).unwrap();
         let report = prune_store(
             &paths,
