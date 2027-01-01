@@ -1464,11 +1464,7 @@ fn remap_sources(step: &mut plan::Step, pos: &dyn Fn(usize) -> usize) {
 
 /// `strconv.Atoi`.
 fn parse_go_int(s: &str) -> Option<i64> {
-    let d = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
+    crate::dockerfile::go::parse_int(s, 0).ok()
 }
 
 fn range_start_end(r: &[Range]) -> (usize, usize) {

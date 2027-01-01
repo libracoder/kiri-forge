@@ -760,28 +760,29 @@ fn trim_suffix(pattern: &str, value: &str, greedy: bool) -> Result<String, Strin
     Ok(r.chars().rev().collect())
 }
 
+/// Appends `piece` to `out` only when the result stays within the word
+/// bound: the caller never holds more than the bound allows, whatever the
+/// replacement and the number of matches.
+fn add_checked(out: &mut String, piece: &str) -> Result<(), String> {
+    limits::check_word(out.len().saturating_add(piece.len()))?;
+    out.push_str(piece);
+    Ok(())
+}
+
 fn substitute(pattern: &str, value: &str, replacement: &str, all: bool) -> Result<String, String> {
     let toks = compile_pattern(pattern).map_err(|e| format!("invalid pattern ({pattern}) in substitution: {e}"))?;
     let s = chars_of(value)?;
     let mut m = Matcher::new(pattern, &toks, &s, true)?;
     let text = |a: usize, b: usize| s.get(a..b).unwrap_or_default().iter().collect::<String>();
-    // Every piece is checked against the bound before it is added: the
-    // result never holds more than the bound allows, whatever the
-    // replacement and the number of matches.
     let mut out = String::new();
-    let add = |out: &mut String, piece: &str| -> Result<(), String> {
-        limits::check_word(out.len().saturating_add(piece.len()))?;
-        out.push_str(piece);
-        Ok(())
-    };
     if !all {
         match m.find(0)? {
             Some((a, b)) => {
-                add(&mut out, &text(0, a))?;
-                add(&mut out, replacement)?;
-                add(&mut out, &text(b, s.len()))?;
+                add_checked(&mut out, &text(0, a))?;
+                add_checked(&mut out, replacement)?;
+                add_checked(&mut out, &text(b, s.len()))?;
             }
-            None => add(&mut out, value)?,
+            None => add_checked(&mut out, value)?,
         }
         return Ok(out);
     }
@@ -790,7 +791,7 @@ fn substitute(pattern: &str, value: &str, replacement: &str, all: bool) -> Resul
     let (mut search, mut last_end) = (0, 0);
     while search <= s.len() {
         let Some((a, b)) = m.find(search)? else { break };
-        add(&mut out, &text(last_end, a))?;
+        add_checked(&mut out, &text(last_end, a))?;
         if b > last_end || a == 0 {
             expand_template(replacement, &text(a, b), &mut out)?;
         }
@@ -804,7 +805,7 @@ fn substitute(pattern: &str, value: &str, replacement: &str, all: bool) -> Resul
             search = b;
         }
     }
-    add(&mut out, &text(last_end, s.len()))?;
+    add_checked(&mut out, &text(last_end, s.len()))?;
     Ok(out)
 }
 
@@ -812,17 +813,12 @@ fn substitute(pattern: &str, value: &str, replacement: &str, all: bool) -> Resul
 /// match, `$$` a dollar, any other name empty, a malformed `$` kept.
 /// Appends to `out`, checking the bound on a word before each piece.
 fn expand_template(template: &str, matched: &str, out: &mut String) -> Result<(), String> {
-    let add = |out: &mut String, piece: &str| -> Result<(), String> {
-        limits::check_word(out.len().saturating_add(piece.len()))?;
-        out.push_str(piece);
-        Ok(())
-    };
     let mut rest = template;
     while let Some((head, tail)) = rest.split_once('$') {
-        add(out, head)?;
+        add_checked(out, head)?;
         rest = tail;
         if let Some(r) = rest.strip_prefix('$') {
-            add(out, "$")?;
+            add_checked(out, "$")?;
             rest = r;
             continue;
         }
@@ -834,13 +830,13 @@ fn expand_template(template: &str, matched: &str, out: &mut String) -> Result<()
         let (name, after) = body.split_at(n);
         let after = if brace { after.strip_prefix('}') } else { Some(after) };
         let Some(after) = after.filter(|_| n > 0) else {
-            add(out, "$")?;
+            add_checked(out, "$")?;
             continue;
         };
         rest = after;
         if name == "0" {
-            add(out, matched)?;
+            add_checked(out, matched)?;
         }
     }
-    add(out, rest)
+    add_checked(out, rest)
 }

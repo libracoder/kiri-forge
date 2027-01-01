@@ -181,6 +181,26 @@ pub enum Network {
     Host,
 }
 
+impl From<Network> for crate::ports::Network {
+    fn from(n: Network) -> crate::ports::Network {
+        match n {
+            Network::Default => crate::ports::Network::Default,
+            Network::None => crate::ports::Network::None,
+            Network::Host => crate::ports::Network::Host,
+        }
+    }
+}
+
+impl From<crate::ports::Network> for Network {
+    fn from(n: crate::ports::Network) -> Network {
+        match n {
+            crate::ports::Network::Default => Network::Default,
+            crate::ports::Network::None => Network::None,
+            crate::ports::Network::Host => Network::Host,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Security {
     #[default]

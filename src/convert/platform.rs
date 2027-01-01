@@ -31,6 +31,24 @@ impl Platform {
     pub fn build_default() -> Platform {
         Platform::new("linux", "amd64", "")
     }
+
+    /// The platform as the planner child's wire writes it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"os": self.os, "architecture": self.architecture, "variant": self.variant, "os_version": self.os_version, "os_features": self.os_features})
+    }
+
+    /// Reads a platform written by [`Platform::to_json`]; absent fields are
+    /// empty.
+    pub fn from_json(v: &serde_json::Value) -> Platform {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        Platform {
+            os: s("os"),
+            architecture: s("architecture"),
+            variant: s("variant"),
+            os_version: s("os_version"),
+            os_features: v["os_features"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
+        }
+    }
 }
 
 const SPECIFIER_RE: &str = "^[A-Za-z0-9_.-]+$";
@@ -152,33 +170,15 @@ fn parse_os_features(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `url.PathUnescape` when the option holds a `%`.
+/// `url.PathUnescape`, with Go's error text for a bad escape.
 fn decode_os_option(v: &str) -> Result<String, String> {
-    if !v.contains('%') {
-        return Ok(v.into());
-    }
-    let b = v.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            match (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c))) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => {
-                    let end = (i + 3).min(b.len());
-                    return Err(format!("invalid URL escape {}", super::gofmt::quote(&v[i..end])));
-                }
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    super::util::percent_decode(v).ok_or_else(|| {
+        let b = v.as_bytes();
+        let is_hex = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_hexdigit());
+        let i = (0..b.len()).find(|&i| b[i] == b'%' && !(is_hex(i + 1) && is_hex(i + 2))).unwrap_or(0);
+        let end = (i + 3).min(b.len());
+        format!("invalid URL escape {}", super::gofmt::quote(&v[i..end]))
+    })
 }
 
 fn encode_os_option(v: &str) -> String {
@@ -351,6 +351,22 @@ mod tests {
         assert_eq!(w.os_version, "10.0.17763");
         assert_eq!(format_all(&w), "windows(10.0.17763)/amd64");
         assert_eq!(format(&w), "windows/amd64");
+    }
+
+    #[test]
+    fn json_round_trips_every_field() {
+        let p = Platform {
+            os: "windows".into(),
+            architecture: "amd64".into(),
+            variant: "v2".into(),
+            os_version: "10.0.17763".into(),
+            os_features: vec!["win32k".into(), "x".into()],
+        };
+        let v = p.to_json();
+        assert_eq!(v["os"], "windows");
+        assert_eq!(v["os_features"], serde_json::json!(["win32k", "x"]));
+        assert_eq!(Platform::from_json(&v), p);
+        assert_eq!(Platform::from_json(&serde_json::json!({})), Platform::default());
     }
 
     #[test]

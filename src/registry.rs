@@ -432,13 +432,8 @@ impl RegistryConfig {
 
     /// Marks `host` (`registry.lan:5000` or `http://registry.lan:5000/`) as insecure-allowed.
     pub fn add_insecure_host(&mut self, host: &str) {
-        let lower = host.trim().to_ascii_lowercase();
-        let bare = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-            .unwrap_or(&lower)
-            .trim_end_matches('/');
-        if let Some(canon) = canonical_host(bare)
+        let bare = strip_url_prefix(host);
+        if let Some(canon) = canonical_host(&bare)
             && !is_docker_hub(&canon)
         {
             self.insecure_hosts.insert(canon);
@@ -447,13 +442,8 @@ impl RegistryConfig {
 
     /// Adds PEM-encoded root CA certificate(s) scoped to `host` (`host[:port]` or bare `host`).
     pub fn add_host_ca_pem_bytes(&mut self, host: &str, pem: &[u8]) -> Result<(), Error> {
-        let lower = host.trim().to_ascii_lowercase();
-        let bare = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-            .unwrap_or(&lower)
-            .trim_end_matches('/');
-        let canon = canonical_host(bare).ok_or_else(|| {
+        let bare = strip_url_prefix(host);
+        let canon = canonical_host(&bare).ok_or_else(|| {
             Error::Refused(format!("invalid registry host for custom CA: {host:?}"))
         })?;
         let mut certs = Vec::new();
@@ -951,11 +941,7 @@ fn decode_b64_flexible(input: &str) -> Option<Vec<u8>> {
 
 /// Normalizes a server key from `~/.docker/config.json` (`auths` / `credHelpers`).
 pub fn server_auth_key(server: &str) -> String {
-    let s = server.trim().to_ascii_lowercase();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(&s);
+    let s = strip_url_prefix(server);
     let host = s.split('/').next().unwrap_or_default();
     if host.is_empty() || is_docker_hub(host) {
         DOCKER_HUB_AUTH_KEY.to_owned()
@@ -1162,11 +1148,7 @@ fn list_credential_helper_servers(helper_bin: &Path, dirs: &[PathBuf]) -> Option
 }
 
 fn wildcard_cred_helper_suffix_len(pattern_key: &str, want_key: &str) -> Option<usize> {
-    let s = pattern_key.trim().to_ascii_lowercase();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(&s);
+    let s = strip_url_prefix(pattern_key);
     let host = s.split('/').next().unwrap_or_default();
     let suffix = host.strip_prefix("*.")?;
     if suffix.is_empty() {
@@ -1178,12 +1160,7 @@ fn wildcard_cred_helper_suffix_len(pattern_key: &str, want_key: &str) -> Option<
 }
 
 fn is_wildcard_server_key(key: &str) -> bool {
-    let s = key.trim();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
-    s.starts_with("*.")
+    strip_url_prefix(key).starts_with("*.")
 }
 
 fn push_unique_str(out: &mut Vec<String>, s: impl Into<String>) {
@@ -1728,6 +1705,16 @@ fn is_http(url: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
 }
 
+/// Lowercases `s`, drops a leading `http://`/`https://`, and trims trailing `/`.
+fn strip_url_prefix(s: &str) -> String {
+    let lower = s.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    bare.trim_end_matches('/').to_owned()
+}
+
 fn has_uri_scheme(s: &str) -> bool {
     s.find("://").is_some_and(|i| {
         let scheme = &s[..i];
@@ -1815,6 +1802,15 @@ fn response_final_url(resp: &ureq::http::Response<ureq::Body>) -> Option<String>
 
 fn drain_body(mut resp: ureq::http::Response<ureq::Body>) {
     let _ = resp.body_mut().with_config().limit(64 << 10).read_to_vec();
+}
+
+/// Reads at most `limit` bytes of an error response body as text.
+fn read_error_body(resp: &mut ureq::http::Response<ureq::Body>, limit: u64) -> String {
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_string()
+        .unwrap_or_default()
 }
 
 fn is_stale_connection(e: &ureq::Error) -> bool {
@@ -2909,6 +2905,11 @@ impl RegistryClient {
         format!("{scheme}://{api_host}")
     }
 
+    /// `<base>/v2/<repository>/<suffix>` for a registry API call.
+    fn api_url(base: &str, rref: &RegistryRef, suffix: &str) -> String {
+        format!("{base}/v2/{}/{suffix}", rref.repository)
+    }
+
     fn hop_redirect(
         &self,
         owner_host: &str,
@@ -2945,61 +2946,27 @@ impl RegistryClient {
         Ok((next, keep_auth && same_origin))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn send_body_following(
+    /// Follows up to [`MAX_REDIRECTS`] redirects, asking `send` for each hop
+    /// with the URL, whether credentials may still be sent, and whether this
+    /// is the first hop. `wants_redirect` decides which statuses redirect.
+    fn follow<F>(
         &self,
-        method: BodyMethod,
-        url: &str,
         owner_host: &str,
-        auth: Option<&str>,
-        send_auth_initial: bool,
-        content_type: Option<&str>,
-        content_length: Option<u64>,
-        body: RewindBody<'_>,
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        url: &str,
+        keep_auth_initial: bool,
+        wants_redirect: fn(u16) -> bool,
+        mut send: F,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>
+    where
+        F: FnMut(&str, bool, bool) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    {
         let initial = url.to_owned();
-        let mut current = url.to_owned();
-        let mut keep_auth = send_auth_initial;
-
-        let dispatch = |target_url: &str, send_auth: bool| {
-            let agent = self.agent_for_url(target_url, Some(owner_host));
-            let mut req = match method {
-                BodyMethod::Post => agent.post(target_url),
-                BodyMethod::Put => agent.put(target_url),
-            };
-            if let Some(ct) = content_type {
-                req = req.header("Content-Type", ct);
-            }
-            if let Some(len) = content_length {
-                req = req.header("Content-Length", &len.to_string());
-            }
-            if send_auth {
-                for (k, v) in self.custom_http_headers() {
-                    if !k.eq_ignore_ascii_case("content-type") {
-                        req = req.header(k.as_str(), v.as_str());
-                    }
-                }
-            }
-            if let Some(a) = auth.filter(|_| send_auth) {
-                req = req.header("Authorization", a);
-            }
-            match body {
-                RewindBody::Empty => req.send_empty(),
-                RewindBody::Bytes(b) => req.send(b),
-                RewindBody::File(path) => {
-                    let mut f = File::open(path).map_err(ureq::Error::Io)?;
-                    req.send(ureq::SendBody::from_reader(&mut f))
-                }
-            }
-        };
-
+        let mut current = initial.clone();
+        let mut keep_auth = keep_auth_initial;
         for hop in 0..=MAX_REDIRECTS {
-            let mut resp = match dispatch(&current, keep_auth) {
-                Err(e) if hop == 0 && is_stale_connection(&e) => dispatch(&current, keep_auth)?,
-                r => r?,
-            };
+            let mut resp = send(&current, keep_auth, hop == 0)?;
             let status = resp.status().as_u16();
-            let loc = matches!(status, 307 | 308)
+            let location = wants_redirect(status)
                 .then(|| {
                     resp.headers()
                         .get("location")
@@ -3007,7 +2974,7 @@ impl RegistryClient {
                         .map(str::to_owned)
                 })
                 .flatten();
-            let Some(location) = loc else {
+            let Some(location) = location else {
                 resp.extensions_mut().insert(FinalUrl(current));
                 return Ok(resp);
             };
@@ -3021,6 +2988,63 @@ impl RegistryClient {
         Err(ureq::Error::TooManyRedirects)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn send_body_following(
+        &self,
+        method: BodyMethod,
+        url: &str,
+        owner_host: &str,
+        auth: Option<&str>,
+        send_auth_initial: bool,
+        content_type: Option<&str>,
+        content_length: Option<u64>,
+        body: RewindBody<'_>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        self.follow(
+            owner_host,
+            url,
+            send_auth_initial,
+            |status| matches!(status, 307 | 308),
+            |target_url, keep_auth, first_hop| {
+                let send = || {
+                    let agent = self.agent_for_url(target_url, Some(owner_host));
+                    let mut req = match method {
+                        BodyMethod::Post => agent.post(target_url),
+                        BodyMethod::Put => agent.put(target_url),
+                    };
+                    if let Some(ct) = content_type {
+                        req = req.header("Content-Type", ct);
+                    }
+                    if let Some(len) = content_length {
+                        req = req.header("Content-Length", &len.to_string());
+                    }
+                    if keep_auth {
+                        for (k, v) in self.custom_http_headers() {
+                            if !k.eq_ignore_ascii_case("content-type") {
+                                req = req.header(k.as_str(), v.as_str());
+                            }
+                        }
+                    }
+                    if let Some(a) = auth.filter(|_| keep_auth) {
+                        req = req.header("Authorization", a);
+                    }
+                    match body {
+                        RewindBody::Empty => req.send_empty(),
+                        RewindBody::Bytes(b) => req.send(b),
+                        RewindBody::File(path) => {
+                            let mut f = File::open(path).map_err(ureq::Error::Io)?;
+                            req.send(ureq::SendBody::from_reader(&mut f))
+                        }
+                    }
+                };
+                match send() {
+                    Err(e) if first_hop && is_stale_connection(&e) => send(),
+                    r => r,
+                }
+            },
+        )
+    }
+
     fn send_following(
         &self,
         head: bool,
@@ -3030,43 +3054,44 @@ impl RegistryClient {
         headers: &[(&str, &str)],
         query: &[(&str, &str)],
     ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let initial = url.to_owned();
-        let mut current = url.to_owned();
-        let mut keep_auth = true;
-        for hop in 0..=MAX_REDIRECTS {
-            let dispatch = |target_url: &str, send_query: bool| {
-                let agent = self.agent_for_url(target_url, Some(owner_host));
-                let mut req = if head {
-                    agent.head(target_url)
-                } else {
-                    agent.get(target_url)
-                };
-                if send_query {
-                    for (k, v) in query {
-                        req = req.query(*k, *v);
-                    }
-                }
-                for (k, v) in headers {
-                    req = req.header(*k, *v);
-                }
-                if keep_auth {
-                    for (k, v) in self.custom_http_headers() {
-                        if !headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
-                            req = req.header(k.as_str(), v.as_str());
+        self.follow(
+            owner_host,
+            url,
+            true,
+            is_redirect_status,
+            |target_url, keep_auth, first_hop| {
+                let send = || {
+                    let agent = self.agent_for_url(target_url, Some(owner_host));
+                    let mut req = if head {
+                        agent.head(target_url)
+                    } else {
+                        agent.get(target_url)
+                    };
+                    if first_hop {
+                        for (k, v) in query {
+                            req = req.query(*k, *v);
                         }
                     }
-                }
-                if let Some(a) = auth.filter(|_| keep_auth) {
-                    req = req.header("Authorization", a);
-                }
-                req.call()
-            };
-            let mut resp = {
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    if keep_auth {
+                        for (k, v) in self.custom_http_headers() {
+                            if !headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
+                                req = req.header(k.as_str(), v.as_str());
+                            }
+                        }
+                    }
+                    if let Some(a) = auth.filter(|_| keep_auth) {
+                        req = req.header("Authorization", a);
+                    }
+                    req.call()
+                };
                 let mut attempt = 0u32;
                 loop {
-                    match dispatch(&current, hop == 0) {
-                        Ok(r) => break r,
-                        Err(e) if attempt == 0 && hop == 0 && is_stale_connection(&e) => {
+                    match send() {
+                        Ok(resp) => return Ok(resp),
+                        Err(e) if attempt == 0 && first_hop && is_stale_connection(&e) => {
                             attempt += 1;
                         }
                         Err(e) if attempt < 3 && is_transient_dns_error(&e) => {
@@ -3076,28 +3101,8 @@ impl RegistryClient {
                         Err(e) => return Err(e),
                     }
                 }
-            };
-            let status = resp.status().as_u16();
-            let loc = is_redirect_status(status)
-                .then(|| {
-                    resp.headers()
-                        .get("location")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                })
-                .flatten();
-            let Some(location) = loc else {
-                resp.extensions_mut().insert(FinalUrl(current));
-                return Ok(resp);
-            };
-            drain_body(resp);
-            if hop == MAX_REDIRECTS {
-                return Err(ureq::Error::TooManyRedirects);
-            }
-            (current, keep_auth) =
-                self.hop_redirect(owner_host, &initial, &current, &location, keep_auth)?;
-        }
-        Err(ureq::Error::TooManyRedirects)
+            },
+        )
     }
 
     fn realm_allowed(&self, realm: &str, api_host: &str, plain_http_challenge: bool) -> bool {
@@ -3437,7 +3442,7 @@ impl RegistryClient {
         }
 
         let base = self.base_url(rref.api_host());
-        let url = format!("{base}/v2/{}/manifests/{manifest_ref}", rref.repository);
+        let url = Self::api_url(&base, rref, &format!("manifests/{manifest_ref}"));
         let mut resp = self.authed_call(rref, "pull", &base, |auth| {
             self.send_following(
                 false,
@@ -3497,6 +3502,35 @@ impl RegistryClient {
         Ok(Some((bytes, content_type)))
     }
 
+    /// GETs blob `digest` from `base` (following redirects), turning 404 and
+    /// other non-2xx answers into the errors every blob reader reports.
+    /// `what` names the blob in the 404 message (`blob` or `layer`).
+    fn blob_response(
+        &self,
+        rref: &RegistryRef,
+        base: &str,
+        digest: &Digest,
+        what: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>, Error> {
+        let url = Self::api_url(base, rref, &format!("blobs/{digest}"));
+        let resp = self.authed_call(rref, "pull", base, |auth| {
+            self.send_following(false, &url, rref.api_host(), auth, &[], &[])
+        })?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Err(Error::NotFound(format!(
+                "{what} {digest} not found in {rref}"
+            )));
+        }
+        if !(200..300).contains(&status) {
+            drain_body(resp);
+            return Err(Error::Io(io::Error::other(format!(
+                "GET {url} returned HTTP {status}"
+            ))));
+        }
+        Ok(resp)
+    }
+
     fn fetch_verified_blob_bytes(
         &self,
         rref: &RegistryRef,
@@ -3519,25 +3553,10 @@ impl RegistryClient {
         }
 
         let base = self.base_url(rref.api_host());
-        let url = format!("{base}/v2/{}/blobs/{digest}", rref.repository);
         let limit = expected_size
             .filter(|&s| s > 0)
             .map_or(max_bytes, |s| s.saturating_add(1).min(max_bytes));
-        let mut resp = self.authed_call(rref, "pull", &base, |auth| {
-            self.send_following(false, &url, rref.api_host(), auth, &[], &[])
-        })?;
-        let status = resp.status().as_u16();
-        if status == 404 {
-            return Err(Error::NotFound(format!(
-                "blob {digest} not found in {rref}"
-            )));
-        }
-        if !(200..300).contains(&status) {
-            drain_body(resp);
-            return Err(Error::Io(io::Error::other(format!(
-                "GET {url} returned HTTP {status}"
-            ))));
-        }
+        let mut resp = self.blob_response(rref, &base, digest, "blob")?;
         let bytes = resp
             .body_mut()
             .with_config()
@@ -3566,6 +3585,55 @@ impl RegistryClient {
         Ok(bytes)
     }
 
+    /// The manifest media type: the document's own `mediaType` when present,
+    /// else the HTTP `Content-Type`.
+    fn manifest_media_type<'a>(val: &'a Value, content_type: &'a str) -> &'a str {
+        val["mediaType"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(content_type)
+    }
+
+    /// Whether `val` is an image index / manifest list.
+    fn is_manifest_index(val: &Value, media_type: &str) -> bool {
+        matches!(media_type, OCI_INDEX | DOCKER_LIST)
+            || val.get("manifests").and_then(Value::as_array).is_some()
+    }
+
+    /// `os/arch` labels of the non-attestation entries in an index.
+    fn available_platforms(entries: &[Value]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|m| {
+                let os = m["platform"]["os"].as_str()?;
+                let arch = m["platform"]["architecture"].as_str()?;
+                (os != "unknown").then(|| format!("{os}/{arch}"))
+            })
+            .collect()
+    }
+
+    /// Picks and fetches the `platform` manifest from an index's `entries`.
+    fn fetch_platform_manifest(
+        &self,
+        rref: &RegistryRef,
+        reference: &str,
+        entries: &[Value],
+        platform: &Platform,
+        cache_dir: Option<&Path>,
+    ) -> Result<Option<(Digest, Value)>, Error> {
+        let Some(chosen) = select_platform_manifest(entries, platform) else {
+            return Ok(None);
+        };
+        let child_digest = Digest::parse(chosen["digest"].as_str().unwrap_or_default())?;
+        let (child_bytes, _) = self.fetch_manifest_bytes(rref, child_digest.as_str(), cache_dir)?;
+        let child_val: Value = serde_json::from_slice(&child_bytes).map_err(|e| {
+            Error::Refused(format!(
+                "invalid platform manifest JSON for {reference}: {e}"
+            ))
+        })?;
+        Ok(Some((child_digest, child_val)))
+    }
+
     /// Resolves `reference` for `platform`, verifies its manifest(s) and config
     /// blob SHA-256 digests, parses `rootfs.diff_ids`, and returns
     /// `(ResolvedImage, config_bytes)`.
@@ -3582,52 +3650,29 @@ impl RegistryClient {
         let top_val: Value = serde_json::from_slice(&top_bytes)
             .map_err(|e| Error::Refused(format!("invalid manifest JSON for {reference}: {e}")))?;
 
-        let top_mt = top_val["mediaType"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(top_ct.as_str());
+        let top_mt = Self::manifest_media_type(&top_val, &top_ct);
 
-        let (manifest_digest, manifest_val) = if matches!(top_mt, OCI_INDEX | DOCKER_LIST)
-            || top_val.get("manifests").and_then(Value::as_array).is_some()
-        {
+        let (manifest_digest, manifest_val) = if Self::is_manifest_index(&top_val, top_mt) {
             let entries = top_val["manifests"].as_array().ok_or_else(|| {
                 Error::Refused(format!(
                     "manifest index for {reference} has no manifests array"
                 ))
             })?;
-            let chosen = select_platform_manifest(entries, platform).ok_or_else(|| {
-                let avail: Vec<String> = entries
-                    .iter()
-                    .filter_map(|m| {
-                        let os = m["platform"]["os"].as_str()?;
-                        let arch = m["platform"]["architecture"].as_str()?;
-                        (os != "unknown").then(|| format!("{os}/{arch}"))
-                    })
-                    .collect();
-                Error::NotFound(format!(
+            let Some((child_digest, child_val)) =
+                self.fetch_platform_manifest(&rref, reference, entries, platform, cache_dir)?
+            else {
+                return Err(Error::NotFound(format!(
                     "no matching manifest for {}/{} in {reference} (available: {})",
                     platform.os,
                     platform.architecture,
-                    avail.join(", ")
-                ))
-            })?;
-            let child_digest = Digest::parse(chosen["digest"].as_str().unwrap_or_default())?;
-            let (child_bytes, _) =
-                self.fetch_manifest_bytes(&rref, child_digest.as_str(), cache_dir)?;
-            let child_val: Value = serde_json::from_slice(&child_bytes).map_err(|e| {
-                Error::Refused(format!(
-                    "invalid platform manifest JSON for {reference}: {e}"
-                ))
-            })?;
+                    Self::available_platforms(entries).join(", ")
+                )));
+            };
             (child_digest, child_val)
         } else {
-            let m_mt = top_val["mediaType"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(top_ct.as_str());
-            if !m_mt.is_empty() && !matches!(m_mt, OCI_MANIFEST | DOCKER_MANIFEST) {
+            if !top_mt.is_empty() && !matches!(top_mt, OCI_MANIFEST | DOCKER_MANIFEST) {
                 return Err(Error::Unsupported(format!(
-                    "unsupported manifest media type {m_mt} for {reference}"
+                    "unsupported manifest media type {top_mt} for {reference}"
                 )));
             }
             (root_digest.clone(), top_val)
@@ -3734,24 +3779,17 @@ impl RegistryClient {
         };
         let top_val: Value = serde_json::from_slice(&top_bytes)
             .map_err(|e| Error::Refused(format!("invalid manifest JSON for {reference}: {e}")))?;
-        let top_mt = top_val["mediaType"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(top_ct.as_str());
-        let manifest_val = if matches!(top_mt, OCI_INDEX | DOCKER_LIST)
-            || top_val.get("manifests").and_then(Value::as_array).is_some()
-        {
+        let top_mt = Self::manifest_media_type(&top_val, &top_ct);
+        let manifest_val = if Self::is_manifest_index(&top_val, top_mt) {
             let entries = top_val["manifests"].as_array().ok_or_else(|| {
                 Error::Refused(format!("manifest index for {reference} has no manifests array"))
             })?;
-            let Some(chosen) = select_platform_manifest(entries, platform) else {
+            let Some((_, child_val)) =
+                self.fetch_platform_manifest(&rref, reference, entries, platform, None)?
+            else {
                 return Ok(None);
             };
-            let child_digest = Digest::parse(chosen["digest"].as_str().unwrap_or_default())?;
-            let (child_bytes, _) = self.fetch_manifest_bytes(&rref, child_digest.as_str(), None)?;
-            serde_json::from_slice::<Value>(&child_bytes).map_err(|e| {
-                Error::Refused(format!("invalid platform manifest JSON for {reference}: {e}"))
-            })?
+            child_val
         } else {
             top_val
         };
@@ -3779,23 +3817,7 @@ impl RegistryClient {
         out: &mut dyn Write,
     ) -> Result<(), Error> {
         let base = self.base_url(rref.api_host());
-        let url = format!("{base}/v2/{}/blobs/{}", rref.repository, layer.digest);
-        let mut resp = self.authed_call(rref, "pull", &base, |auth| {
-            self.send_following(false, &url, rref.api_host(), auth, &[], &[])
-        })?;
-        let status = resp.status().as_u16();
-        if status == 404 {
-            return Err(Error::NotFound(format!(
-                "layer {} not found in {rref}",
-                layer.digest
-            )));
-        }
-        if !(200..300).contains(&status) {
-            drain_body(resp);
-            return Err(Error::Io(io::Error::other(format!(
-                "GET {url} returned HTTP {status}"
-            ))));
-        }
+        let mut resp = self.blob_response(rref, &base, &layer.digest, "layer")?;
         let max_read = if layer.size > 0 {
             layer.size.saturating_add(1)
         } else {
@@ -3896,40 +3918,15 @@ impl RegistryClient {
         missing.sort_by_key(|a| std::cmp::Reverse(a.size));
         PULL.expect(&missing);
 
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<Error>> = Mutex::new(None);
         let workers = PARALLEL_LAYERS.min(missing.len());
-
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if failed.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(layer) = missing.get(idx) else {
-                            return;
-                        };
-                        if let Err(e) =
-                            self.import_layer_with_retry(store, rref, layer, Some(&failed), None)
-                        {
-                            failed.store(true, Ordering::Relaxed);
-                            first_err
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(e);
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-
-        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
+        // The pool's own failure flag is not the retry loop's: a worker that
+        // fails stops the others' retries too.
+        let stop = AtomicBool::new(false);
+        crate::ports::parallel_for(&missing, workers, |layer| -> Result<(), Error> {
+            self.import_layer_with_retry(store, rref, layer, Some(&stop), None)
+                .map(|_| ())
+                .inspect_err(|_| stop.store(true, Ordering::Relaxed))
+        })?;
         store.flush()?;
         Ok(())
     }
@@ -3986,44 +3983,17 @@ impl RegistryClient {
     ) -> Result<HashMap<Digest, PushLayer>, Error> {
         let compressed_map: Mutex<HashMap<Digest, PushLayer>> =
             Mutex::new(HashMap::with_capacity(unique_layers.len()));
-        let comp_err: Mutex<Option<Error>> = Mutex::new(None);
-        let comp_idx = AtomicUsize::new(0);
         let comp_workers = PARALLEL_LAYERS.min(unique_layers.len().max(1));
 
         if !unique_layers.is_empty() {
-            std::thread::scope(|s| {
-                for _ in 0..comp_workers {
-                    s.spawn(|| {
-                        loop {
-                            if comp_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                                return;
-                            }
-                            let i = comp_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(diff_id) = unique_layers.get(i) else {
-                                return;
-                            };
-                            match prepare_push_layer(store, diff_id) {
-                                Ok(info) => {
-                                    compressed_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(diff_id.clone(), info);
-                                }
-                                Err(e) => {
-                                    comp_err
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .get_or_insert(e);
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
+            crate::ports::parallel_for(unique_layers, comp_workers, |diff_id| -> Result<(), Error> {
+                let info = prepare_push_layer(store, diff_id)?;
+                compressed_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(diff_id.clone(), info);
+                Ok(())
+            })?;
         }
         Ok(compressed_map
             .into_inner()
@@ -4089,62 +4059,33 @@ impl RegistryClient {
         let uploaded_blobs = AtomicUsize::new(0);
         let skipped_blobs = AtomicUsize::new(0);
         if !tasks.is_empty() {
-            let next = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let first_err: Mutex<Option<Error>> = Mutex::new(None);
             let workers = PARALLEL_LAYERS.min(tasks.len());
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            if failed.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(task) = tasks.get(idx) else {
-                                return;
-                            };
-                            let res = (|| -> Result<(), Error> {
-                                if self.blob_exists(target, base, &task.digest)? {
-                                    skipped_blobs.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    match task.payload {
-                                        BlobPayload::File(p) => {
-                                            self.upload_blob_file(
-                                                target,
-                                                base,
-                                                &task.digest,
-                                                task.size,
-                                                p,
-                                            )?;
-                                        }
-                                        BlobPayload::Original(layer) => {
-                                            let path = store.original_blob(layer)?;
-                                            self.upload_blob_file(target, base, &task.digest, task.size, &path)?;
-                                        }
-                                        BlobPayload::Bytes(b) => {
-                                            self.upload_blob_bytes(target, base, &task.digest, b)?;
-                                        }
-                                    }
-                                    uploaded_blobs.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = res {
-                                failed.store(true, Ordering::Relaxed);
-                                first_err
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .get_or_insert(e);
-                                return;
-                            }
+            crate::ports::parallel_for(&tasks, workers, |task| -> Result<(), Error> {
+                if self.blob_exists(target, base, &task.digest)? {
+                    skipped_blobs.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    match task.payload {
+                        BlobPayload::File(p) => {
+                            self.upload_blob_file(
+                                target,
+                                base,
+                                &task.digest,
+                                task.size,
+                                p,
+                            )?;
                         }
-                    });
+                        BlobPayload::Original(layer) => {
+                            let path = store.original_blob(layer)?;
+                            self.upload_blob_file(target, base, &task.digest, task.size, &path)?;
+                        }
+                        BlobPayload::Bytes(b) => {
+                            self.upload_blob_bytes(target, base, &task.digest, b)?;
+                        }
+                    }
+                    uploaded_blobs.fetch_add(1, Ordering::Relaxed);
                 }
-            });
-            if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(e);
-            }
+                Ok(())
+            })?;
         }
         let uploaded_blobs = uploaded_blobs.load(Ordering::Relaxed);
         let skipped_blobs = skipped_blobs.load(Ordering::Relaxed);
@@ -4169,11 +4110,7 @@ impl RegistryClient {
             "layers": layer_descriptors,
         });
         if !manifest_annotations.is_empty() {
-            let ann: serde_json::Map<String, Value> = manifest_annotations
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            manifest_json["annotations"] = Value::Object(ann);
+            manifest_json["annotations"] = crate::ports::map_to_json(manifest_annotations);
         }
         let manifest_bytes =
             serde_json::to_vec(&manifest_json).map_err(|e| io::Error::other(e.to_string()))?;
@@ -4196,7 +4133,7 @@ impl RegistryClient {
         manifest_bytes: &[u8],
     ) -> Result<(), Error> {
         let expected_digest = Digest::of(manifest_bytes);
-        let manifest_url = format!("{base}/v2/{}/manifests/{manifest_ref}", target.repository);
+        let manifest_url = Self::api_url(base, target, &format!("manifests/{manifest_ref}"));
         let mut put_resp = self.authed_call(target, "pull,push", base, |auth| {
             self.send_body_following(
                 BodyMethod::Put,
@@ -4211,12 +4148,7 @@ impl RegistryClient {
         })?;
         let status = put_resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let err_body = put_resp
-                .body_mut()
-                .with_config()
-                .limit(64 << 10)
-                .read_to_string()
-                .unwrap_or_default();
+            let err_body = read_error_body(&mut put_resp, 64 << 10);
             return Err(Error::Io(io::Error::other(format!(
                 "PUT {manifest_url} failed with HTTP {status}: {err_body}"
             ))));
@@ -4236,6 +4168,27 @@ impl RegistryClient {
             )));
         }
         Ok(())
+    }
+
+    /// Checks `manifest_digest` against a pinned target digest, then PUTs the
+    /// manifest under `manifest_ref`.
+    fn finish_manifest_push(
+        &self,
+        target: &RegistryRef,
+        base: &str,
+        manifest_ref: &str,
+        media_type: &str,
+        manifest_bytes: &[u8],
+        manifest_digest: &Digest,
+    ) -> Result<(), Error> {
+        if let Some(want_digest) = &target.digest
+            && want_digest != manifest_digest
+        {
+            return Err(Error::Mismatch(format!(
+                "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
+            )));
+        }
+        self.put_manifest_bytes(target, base, manifest_ref, media_type, manifest_bytes)
     }
 
     fn push_single_image_with_annotations(
@@ -4268,20 +4221,13 @@ impl RegistryClient {
                 &mut pushed_digests,
             )?;
 
-        if let Some(want_digest) = &target.digest
-            && want_digest != &manifest_digest
-        {
-            return Err(Error::Mismatch(format!(
-                "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
-            )));
-        }
-
-        self.put_manifest_bytes(
+        self.finish_manifest_push(
             &target,
             &base,
             target.manifest_ref(),
             OCI_MANIFEST,
             &manifest_bytes,
+            &manifest_digest,
         )?;
 
         Ok(PushedImage {
@@ -4300,7 +4246,7 @@ impl RegistryClient {
         base: &str,
         digest: &Digest,
     ) -> Result<bool, Error> {
-        let url = format!("{base}/v2/{}/blobs/{digest}", target.repository);
+        let url = Self::api_url(base, target, &format!("blobs/{digest}"));
         let resp = self.authed_call(target, "pull,push", base, |auth| {
             self.send_following(true, &url, target.api_host(), auth, &[], &[])
         })?;
@@ -4315,7 +4261,7 @@ impl RegistryClient {
         base: &str,
         digest: &Digest,
     ) -> Result<StartUpload, Error> {
-        let start_url = format!("{base}/v2/{}/blobs/uploads/", target.repository);
+        let start_url = Self::api_url(base, target, "blobs/uploads/");
         let mut started = self.authed_call(target, "pull,push", base, |auth| {
             self.send_body_following(
                 BodyMethod::Post,
@@ -4330,12 +4276,7 @@ impl RegistryClient {
         })?;
         let status = started.status().as_u16();
         if !(200..300).contains(&status) {
-            let body = started
-                .body_mut()
-                .with_config()
-                .limit(64 << 10)
-                .read_to_string()
-                .unwrap_or_default();
+            let body = read_error_body(&mut started, 64 << 10);
             return Err(Error::Io(io::Error::other(format!(
                 "POST {start_url} failed with HTTP {status}: {body}"
             ))));
@@ -4372,13 +4313,13 @@ impl RegistryClient {
         Ok(StartUpload::UploadUrl(format!("{resolved}{sep}digest={digest}")))
     }
 
-    fn upload_blob_file(
+    fn upload_blob(
         &self,
         target: &RegistryRef,
         base: &str,
         digest: &Digest,
         size: u64,
-        path: &Path,
+        body: RewindBody<'_>,
     ) -> Result<(), Error> {
         let put_url = match self.start_blob_upload(target, base, digest)? {
             StartUpload::Created => return Ok(()),
@@ -4394,23 +4335,29 @@ impl RegistryClient {
                 send_auth,
                 Some("application/octet-stream"),
                 Some(size),
-                RewindBody::File(path),
+                body,
             )
         })?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(64 << 10)
-                .read_to_string()
-                .unwrap_or_default();
+            let body = read_error_body(&mut resp, 64 << 10);
             return Err(Error::Io(io::Error::other(format!(
                 "PUT {put_url} failed with HTTP {status}: {body}"
             ))));
         }
         drain_body(resp);
         Ok(())
+    }
+
+    fn upload_blob_file(
+        &self,
+        target: &RegistryRef,
+        base: &str,
+        digest: &Digest,
+        size: u64,
+        path: &Path,
+    ) -> Result<(), Error> {
+        self.upload_blob(target, base, digest, size, RewindBody::File(path))
     }
 
     fn upload_blob_bytes(
@@ -4420,37 +4367,13 @@ impl RegistryClient {
         digest: &Digest,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let put_url = match self.start_blob_upload(target, base, digest)? {
-            StartUpload::Created => return Ok(()),
-            StartUpload::UploadUrl(u) => u,
-        };
-        let send_auth = origin_of(&put_url).is_some() && origin_of(&put_url) == origin_of(base);
-        let mut resp = self.authed_call(target, "pull,push", base, |auth| {
-            self.send_body_following(
-                BodyMethod::Put,
-                &put_url,
-                target.api_host(),
-                auth,
-                send_auth,
-                Some("application/octet-stream"),
-                Some(bytes.len() as u64),
-                RewindBody::Bytes(bytes),
-            )
-        })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(64 << 10)
-                .read_to_string()
-                .unwrap_or_default();
-            return Err(Error::Io(io::Error::other(format!(
-                "PUT {put_url} failed with HTTP {status}: {body}"
-            ))));
-        }
-        drain_body(resp);
-        Ok(())
+        self.upload_blob(
+            target,
+            base,
+            digest,
+            bytes.len() as u64,
+            RewindBody::Bytes(bytes),
+        )
     }
 
     /// Performs a bounded HTTP/HTTPS `GET` following up to 10 redirects for
@@ -4620,19 +4543,13 @@ impl RegistryImageBackend for RegistryClient {
                         &compressed_map,
                         pushed_digests,
                     )?;
-                if let Some(want_digest) = &target.digest
-                    && want_digest != &manifest_digest
-                {
-                    return Err(Error::Mismatch(format!(
-                        "pushed manifest digest {manifest_digest} does not match pinned target digest {want_digest}"
-                    )));
-                }
-                self.put_manifest_bytes(
+                self.finish_manifest_push(
                     &target,
                     &base,
                     target.manifest_ref(),
                     OCI_MANIFEST,
                     &manifest_bytes,
+                    &manifest_digest,
                 )?;
                 last_digest = Some(manifest_digest);
             } else {
@@ -4682,19 +4599,13 @@ impl RegistryImageBackend for RegistryClient {
                 let index_bytes =
                     serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
                 let index_digest = Digest::of(&index_bytes);
-                if let Some(want_digest) = &target.digest
-                    && want_digest != &index_digest
-                {
-                    return Err(Error::Mismatch(format!(
-                        "pushed index digest {index_digest} does not match pinned target digest {want_digest}"
-                    )));
-                }
-                self.put_manifest_bytes(
+                self.finish_manifest_push(
                     &target,
                     &base,
                     target.manifest_ref(),
                     OCI_INDEX,
                     &index_bytes,
+                    &index_digest,
                 )?;
                 last_digest = Some(index_digest);
             }
@@ -4730,22 +4641,7 @@ impl RegistryCacheBackend for RegistryClient {
     ) -> Result<(), Error> {
         let rref = RegistryRef::parse(reference)?;
         let base = self.base_url(rref.api_host());
-        let url = format!("{base}/v2/{}/blobs/{digest}", rref.repository);
-        let mut resp = self.authed_call(&rref, "pull", &base, |auth| {
-            self.send_following(false, &url, rref.api_host(), auth, &[], &[])
-        })?;
-        let status = resp.status().as_u16();
-        if status == 404 {
-            return Err(Error::NotFound(format!(
-                "blob {digest} not found in {rref}"
-            )));
-        }
-        if !(200..300).contains(&status) {
-            drain_body(resp);
-            return Err(Error::Io(io::Error::other(format!(
-                "GET {url} returned HTTP {status}"
-            ))));
-        }
+        let mut resp = self.blob_response(&rref, &base, digest, "blob")?;
         let mut reader = resp
             .body_mut()
             .with_config()

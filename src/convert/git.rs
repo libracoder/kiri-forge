@@ -83,14 +83,6 @@ fn parse_query(q: &str) -> Vec<(String, String)> {
     q.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').map_or((p.to_string(), String::new()), |(k, v)| (k.into(), v.into()))).collect()
 }
 
-fn parse_bool(v: &str) -> Option<bool> {
-    match v {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
-        _ => None,
-    }
-}
-
 /// `ParseGitRef`: Ok(None) when the source is not Git at all; the bool of
 /// upstream's `isGit` is true for every Ok(Some) and for the errors here.
 pub fn parse_git_ref(src: &str) -> Result<Option<GitRef>, String> {
@@ -135,7 +127,7 @@ fn load_query(gf: &mut GitRef, query: &[(String, String)]) -> Result<(), String>
             if v.is_empty() {
                 return Ok(true);
             }
-            parse_bool(v).ok_or_else(|| format!("invalid {name} value: {}", quote(v)))
+            crate::dockerfile::linter::parse_go_bool(v).ok_or_else(|| format!("invalid {name} value: {}", quote(v)))
         };
         if v.is_empty() && !matches!(k.as_str(), "submodules" | "keep-git-dir" | "fetch-by-commit") {
             return Err(format!("query {} has no value", quote(k)));

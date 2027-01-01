@@ -39,6 +39,26 @@ pub fn join(parts: &[&str]) -> String {
     clean(&v.join("/"))
 }
 
+/// Go's `url.PathUnescape`: every `%XX` decoded, `None` for a bad escape.
+pub fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            let hi = b.get(i + 1).copied().and_then(hex)?;
+            let lo = b.get(i + 2).copied().and_then(hex)?;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 fn to_slash(p: &str, os: &str) -> String {
     if os == "windows" { p.replace('\\', "/") } else { p.to_string() }
 }
@@ -170,12 +190,8 @@ const SIGNALS: &[&str] = &[
 
 /// `signal.ParseSignal`: a non-zero number or a known name, `SIG` optional.
 pub fn check_signal(raw: &str) -> Result<(), String> {
-    // strconv.Atoi: optional sign, decimal digits, within int64
-    let numeric = {
-        let d = raw.strip_prefix(['+', '-']).unwrap_or(raw);
-        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-    };
-    if let (true, Ok(n)) = (numeric, raw.parse::<i64>()) {
+    // strconv.Atoi
+    if let Ok(n) = crate::dockerfile::go::parse_int(raw, 0) {
         return if n == 0 { Err(format!("invalid signal: {raw}")) } else { Ok(()) };
     }
     let up = raw.to_uppercase();
@@ -222,6 +238,16 @@ mod tests {
         assert_eq!(normalize_path("/", "x/.", "linux", true).unwrap(), "/x/.");
         assert_eq!(normalize_workdir("C:\\", "foo", "windows").unwrap(), "\\foo");
         assert_eq!(normalize_workdir("/", "D:\\x", "windows").unwrap_err(), "normalizing working directory: removing drive letter: The specified path is not on the system drive (C:)");
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("plain"), Some("plain".into()));
+        assert_eq!(percent_decode("a%20b%2Fc"), Some("a b/c".into()));
+        assert_eq!(percent_decode("%2"), None);
+        assert_eq!(percent_decode("%zz"), None);
+        // bytes that are not UTF-8 are replaced, as Go's string conversion does
+        assert_eq!(percent_decode("%ff"), Some("\u{fffd}".into()));
     }
 
     #[test]

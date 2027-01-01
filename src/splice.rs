@@ -23,8 +23,8 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::copyindex::Reader;
 use crate::ports::{Digest, Error};
+use crate::wire::{Reader, put};
 
 /// Each entry of a layer's tar: where its header and body sit and their
 /// sha256s, for the next layer of the same COPY (a body found by its
@@ -129,11 +129,7 @@ pub fn delta(prev: &Bodies, new: &Bodies) -> Option<Delta> {
             d.unchanged += 1;
             continue;
         }
-        let end = new.entries.get(i + 1).map_or(new.end, |n| n.start);
-        match d.ranges.last_mut() {
-            Some(r) if r.1 == e.start => r.1 = end,
-            _ => d.ranges.push((e.start, end)),
-        }
+        push_range(&mut d, new, i);
     }
     Some(d)
 }
@@ -252,7 +248,7 @@ impl Bodies {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
         for e in &self.entries {
-            crate::copyindex::put(out, &e.path);
+            put(out, &e.path);
             out.push(e.kind);
             out.extend_from_slice(&e.header);
             out.extend_from_slice(&e.body);
@@ -551,22 +547,36 @@ impl<'a> Splicer<'a> {
     }
 
     /// The body of a context file whose header said `size` and whose
-    /// content the key was made of is `sha256`.
-    pub fn context_body(&mut self, path: &Path, sha256: &Digest, size: u64) -> Result<(), Error> {
-        let sha = sha_bytes(sha256)?;
-        if self.copy_previous(&sha, size)? {
+    /// content the key was made of is `sha`: copied from the previous
+    /// layer, from the bytes the key's read kept, or from those read
+    /// ahead, else written by `read`. The stats are the same whichever it
+    /// came from.
+    fn body(
+        &mut self,
+        sha: &[u8; 32],
+        size: u64,
+        read: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.copy_previous(sha, size)? {
             self.stats.reused += 1;
-        } else if self.copy_held(&sha, size)? {
+        } else if self.copy_held(sha, size)? {
             self.stats.held += 1;
-        } else if self.copy_ahead(&sha, size)? {
+        } else if self.copy_ahead(sha, size)? {
             self.stats.read += 1;
             self.stats.ahead += 1;
         } else {
-            self.read_file(path, &sha, size)?;
+            read(self)?;
             self.stats.read += 1;
         }
         self.stats.bytes += size;
         Ok(())
+    }
+
+    /// The body of a context file whose header said `size` and whose
+    /// content the key was made of is `sha256`.
+    pub fn context_body(&mut self, path: &Path, sha256: &Digest, size: u64) -> Result<(), Error> {
+        let sha = sha_bytes(sha256)?;
+        self.body(&sha, size, |s| s.read_file(path, &sha, size))
     }
 
     /// [`Splicer::context_body`] for a file inside an open [`crate::context::Root`],
@@ -579,19 +589,7 @@ impl<'a> Splicer<'a> {
         size: u64,
     ) -> Result<(), Error> {
         let sha = sha_bytes(sha256)?;
-        if self.copy_previous(&sha, size)? {
-            self.stats.reused += 1;
-        } else if self.copy_held(&sha, size)? {
-            self.stats.held += 1;
-        } else if self.copy_ahead(&sha, size)? {
-            self.stats.read += 1;
-            self.stats.ahead += 1;
-        } else {
-            self.read_in_context(root, rel, &sha, size)?;
-            self.stats.read += 1;
-        }
-        self.stats.bytes += size;
-        Ok(())
+        self.body(&sha, size, |s| s.read_in_context(root, rel, &sha, size))
     }
 
     /// Copies the body from the previous layer if it has these bytes;
@@ -705,22 +703,9 @@ impl<'a> Splicer<'a> {
 
     fn read_file(&mut self, path: &Path, sha: &[u8; 32], size: u64) -> Result<(), Error> {
         let walked = walked_entry(path)?;
-        self.note(*sha, size);
-        let mut counted = Counted {
-            out: &mut self.out,
-            n: 0,
-            limit: size,
-        };
-        let hashed = crate::context::hash_file(path, &walked, &mut counted)?;
-        let n = counted.n;
-        self.pos += n;
-        if n != size || &hashed.digest != sha {
-            return Err(Error::Mismatch(format!(
-                "{} changed after it was hashed",
-                path.display()
-            )));
-        }
-        Ok(())
+        self.read_hashed(sha, size, path.display(), |counted| {
+            crate::context::hash_file(path, &walked, counted)
+        })
     }
 
     fn read_in_context(
@@ -731,20 +716,36 @@ impl<'a> Splicer<'a> {
         size: u64,
     ) -> Result<(), Error> {
         let walked = walked_in_context(root, rel)?;
+        self.read_hashed(
+            sha,
+            size,
+            format_args!("{}/{}", root.path().display(), rel.display()),
+            |counted| crate::context::hash_in(root, rel, &walked, counted),
+        )
+    }
+
+    /// Reads the body of `sha` through `hash`, counting it, and refuses it
+    /// unless it is exactly `size` bytes with that sha256: a file that
+    /// changed after it was hashed.
+    fn read_hashed(
+        &mut self,
+        sha: &[u8; 32],
+        size: u64,
+        what: impl std::fmt::Display,
+        hash: impl FnOnce(&mut dyn Write) -> io::Result<crate::context::Hashed>,
+    ) -> Result<(), Error> {
         self.note(*sha, size);
         let mut counted = Counted {
             out: &mut self.out,
             n: 0,
             limit: size,
         };
-        let hashed = crate::context::hash_in(root, rel, &walked, &mut counted)?;
+        let hashed = hash(&mut counted)?;
         let n = counted.n;
         self.pos += n;
         if n != size || &hashed.digest != sha {
             return Err(Error::Mismatch(format!(
-                "{}/{} changed after it was hashed",
-                root.path().display(),
-                rel.display()
+                "{what} changed after it was hashed"
             )));
         }
         Ok(())
@@ -775,7 +776,13 @@ pub fn write_entries(
     // One pass over the sorted runs, as over the entries: a run that ends
     // before an entry ends before every later one.
     let mut next_run = 0;
-    let mut want = Vec::new();
+    /// What is to be read ahead, borrowed from the entries: the sources are
+    /// made only when read-ahead actually starts.
+    enum WantRef<'a> {
+        Path(&'a Path),
+        InContext(&'a crate::context::Root, &'a Path),
+    }
+    let mut want: Vec<(WantRef<'_>, [u8; 32])> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         while runs
             .get(next_run)
@@ -788,13 +795,13 @@ pub fn write_entries(
         }
         let item = match &e.kind {
             crate::ports::CopyKind::File(crate::ports::Content::Context { path, sha256 }) => {
-                Some((AheadSource::Path(path.clone()), sha256))
+                Some((WantRef::Path(path), sha256))
             }
             crate::ports::CopyKind::File(crate::ports::Content::InContext {
                 root,
                 rel,
                 sha256,
-            }) => Some((AheadSource::InContext(root.clone(), rel.clone()), sha256)),
+            }) => Some((WantRef::InContext(root, rel), sha256)),
             _ => None,
         };
         if let Some((src, sha256)) = item
@@ -809,6 +816,18 @@ pub fn write_entries(
         return write_in_order(s, entries, &runs, one);
     }
     // Read ahead, many at once, while the entries are written in order.
+    let want: Vec<(AheadSource, [u8; 32])> = want
+        .into_iter()
+        .map(|(src, sha)| {
+            let src = match src {
+                WantRef::Path(p) => AheadSource::Path(p.to_owned()),
+                WantRef::InContext(root, rel) => {
+                    AheadSource::InContext(root.clone(), rel.to_owned())
+                }
+            };
+            (src, sha)
+        })
+        .collect();
     let ahead = std::sync::Arc::new(Ahead::new(want));
     s.ahead = Some(std::sync::Arc::clone(&ahead));
     let r = std::thread::scope(|sc| {

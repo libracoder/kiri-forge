@@ -19,6 +19,7 @@
 //! into Kiri".
 
 pub mod directives;
+pub(crate) mod go;
 pub mod instructions;
 mod json;
 pub mod limits;

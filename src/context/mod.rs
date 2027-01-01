@@ -12,11 +12,12 @@ mod warm;
 
 pub use ignorefile::{ReadError, read_all};
 pub use pattern::{MatchInfo, Pattern, PatternError, PatternMatcher};
+pub(crate) use pattern::go_match;
 pub use beneath::{Caller, Root, read_as, read_as_checked, read_as_checked_verified};
 pub(crate) use beneath::read_open;
 pub use warm::{Changes, Walked, walk_warm};
 pub(crate) use shot::{subtree, walk_cmp, within};
-pub use walk::{time_ns, Control, Entry, FilterOpt, Known, Kind, WalkError, hardlink_reset, walk, walk_known, walk_root};
+pub use walk::{time_ns, Control, Entry, FilterOpt, Known, Kind, StatKey, WalkError, hardlink_reset, walk, walk_known, walk_root};
 pub use index::{ContextError, Hash, Hashed, IndexEntry, Scan, ScanOptions, StatIndex, check_root, hash_file, hash_in, lexical_virtual_fs, open_real, scan};
 
 /// The time a walk takes an entry (its stat and xattr list) on a slow

@@ -34,9 +34,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::layertar::{self, Entry, Kind};
 use crate::ports::{
-    CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId,
-    LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage,
-    RootView, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HashingWriter, HttpReply, ImageRecord, ImageSource,
+    LayerBlob, LayerId, LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals,
+    ResolvedImage, RootView, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream,
+    WritableFolder,
 };
 use crate::splice::{Bodies, Previous, Run};
 
@@ -1036,13 +1037,9 @@ impl LocalStore {
             std::process::id(),
             self.tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
-        };
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
         let res = crate::sandbox::write_overlay_upper_tar(&eph.unpacked_dir, &mut hw)
-            .map(|()| Digest::from_hash(&hw.hash.finalize()));
+            .map(|()| hw.finish().1);
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -1139,12 +1136,11 @@ impl LocalStore {
             std::process::id(),
             tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
+        let res = match write(&mut hw) {
+            Ok(()) => Ok(hw.finish().1),
+            Err(e) => Err(e),
         };
-        let res = write(&mut hw).map(|()| Digest::from_hash(&hw.hash.finalize()));
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -1728,13 +1724,9 @@ impl LayerStore for LocalStore {
             std::process::id(),
             self.tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
-        };
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
         let checked = fill(&mut hw).and_then(|()| {
-            let got = Digest::from_hash(&hw.hash.finalize());
+            let got = hw.finish().1;
             if &got != diff_id {
                 return Err(Error::Mismatch(format!(
                     "layer said to be {diff_id} hashed to {got}"
@@ -1878,25 +1870,6 @@ pub(crate) fn sweep_stale_sandboxes(dir: &Path, prefix: &str) {
     }
 }
 
-struct HashingWriter<W> {
-    inner: W,
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hash.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// Writes to `store` and copies the accepted bytes to `caller`.
 struct TeeWriter<'a> {
     store: &'a mut dyn Write,
@@ -1934,13 +1907,8 @@ fn check_rel_path(p: &str) -> Result<(), Error> {
         if part.is_empty() || part == "." || part == ".." {
             return Err(Error::Refused(format!("bad layer path {p:?}")));
         }
-        if part.starts_with(".wh.") {
-            return Err(Error::Refused(format!(
-                "/{p}: names starting .wh. cannot be kept in a layer"
-            )));
-        }
     }
-    Ok(())
+    layertar::check_entry_name(p)
 }
 
 fn path_sort_key(p: &str) -> Vec<Vec<u8>> {
@@ -2379,11 +2347,7 @@ fn build_oci_manifest_part(
         "layers": layer_descs,
     });
     if !manifest_annotations.is_empty() {
-        let ann: serde_json::Map<String, Value> = manifest_annotations
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
-        manifest_val["annotations"] = Value::Object(ann);
+        manifest_val["annotations"] = crate::ports::map_to_json(manifest_annotations);
     }
     let manifest_bytes =
         serde_json::to_vec(&manifest_val).map_err(|e| io::Error::other(e.to_string()))?;
@@ -5769,13 +5733,9 @@ mod tests {
         }
         let layer_len = fs::metadata(&layer_path).unwrap().len();
         let diff_id = {
-            let mut hw = HashingWriter {
-                inner: io::sink(),
-                hash: Sha256::new(),
-                bytes: 0,
-            };
+            let mut hw = HashingWriter::new(io::sink());
             io::copy(&mut File::open(&layer_path).unwrap(), &mut hw).unwrap();
-            Digest::from_hash(&hw.hash.finalize())
+            hw.finish().1
         };
         let config = serde_json::to_vec(&json!({
             "architecture": "amd64",

@@ -21,6 +21,7 @@
 
 use std::time::Duration;
 
+use super::go::{self, IntErr};
 use super::linter::{self, LintConfig, Linter};
 use super::parser::{self, Error, Node, Range};
 use super::quote::go_quote;
@@ -922,25 +923,13 @@ fn opt_interval(f: &BFlags, i: usize) -> Result<Duration, String> {
 
 /// `strconv.ParseInt(s, 10, bits)` with its error texts.
 fn parse_go_int(s: &str, bits: u32) -> Result<i64, String> {
-    let err = |what: &str| format!("strconv.ParseInt: parsing {}: {what}", go_quote(s));
-    let (neg, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(err("invalid syntax"));
-    }
-    let max = 1i128 << (bits - 1);
-    let mut v: i128 = 0;
-    for c in digits.bytes() {
-        v = (v * 10 + i128::from(c - b'0')).min(max + 1);
-    }
-    let v = if neg { -v } else { v };
-    if v >= max || v < -max {
-        return Err(err("value out of range"));
-    }
-    Ok(v as i64)
+    go::parse_int(s, bits).map_err(|e| {
+        let what = match e {
+            IntErr::Syntax => "invalid syntax",
+            IntErr::Range => "value out of range",
+        };
+        format!("strconv.ParseInt: parsing {}: {what}", go_quote(s))
+    })
 }
 
 /// `time.ParseDuration`, in nanoseconds, with its error texts.

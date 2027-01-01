@@ -1100,7 +1100,7 @@ fn dispatch_ssh(m: &instructions::Mount) -> Result<plan::Mount, Error> {
 fn url_file_name(u: &str) -> String {
     let unnamed = || "__unnamed__".to_string();
     let Some(raw) = url_path(u) else { return unnamed() };
-    let Some(path) = percent_decode(&raw) else { return unnamed() };
+    let Some(path) = util::percent_decode(&raw) else { return unnamed() };
     let trimmed = path.trim_end_matches('/');
     let base = if path.is_empty() {
         "."
@@ -1114,23 +1114,6 @@ fn url_file_name(u: &str) -> String {
 
 /// Go's `url.PathUnescape` of a path: every `%XX` decoded, `None` for a
 /// bad escape (url.Parse fails then).
-fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|c| c.is_ascii_hexdigit()))?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
-}
-
 fn url_path(u: &str) -> Option<String> {
     let rest = u.split_once("://")?.1;
     let rest = rest.split('#').next().unwrap_or("");

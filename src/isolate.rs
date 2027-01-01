@@ -107,43 +107,20 @@ fn parse(body: &[u8]) -> io::Result<Value> {
 
 // ---- the conversion's options, as JSON ----
 
-fn platform_json(p: &Platform) -> Value {
-    json!({"os": p.os, "architecture": p.architecture, "variant": p.variant, "os_version": p.os_version, "os_features": p.os_features})
-}
-
-fn platform_of(v: &Value) -> Platform {
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
-    Platform {
-        os: s("os"),
-        architecture: s("architecture"),
-        variant: s("variant"),
-        os_version: s("os_version"),
-        os_features: v["os_features"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
-    }
-}
-
-fn map_json(m: &std::collections::BTreeMap<String, String>) -> Value {
-    Value::Object(m.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect())
-}
-
-fn map_of(v: &Value) -> std::collections::BTreeMap<String, String> {
-    v.as_object().into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect()
-}
-
 /// Every field of the options but the work folder (the child writes
 /// nothing) and the cancel (the engine ends a cancelled child).
 fn options_json(o: &convert::Options) -> Value {
     let convert::Options { build_args, target, labels, platform, build_platform, multi_platform, dockerignore, named_contexts, network, shm_size, ulimits, context_epoch, work: _, fetch_limits, cancel: _ } = o;
     json!({
-        "build_args": map_json(build_args),
+        "build_args": ports::map_to_json(build_args),
         "target": target,
-        "labels": map_json(labels),
-        "platform": platform.as_ref().map(platform_json),
-        "build_platform": platform_json(build_platform),
+        "labels": ports::map_to_json(labels),
+        "platform": platform.as_ref().map(Platform::to_json),
+        "build_platform": build_platform.to_json(),
         "multi_platform": multi_platform,
         "dockerignore": dockerignore,
-        "named_contexts": map_json(named_contexts),
-        "network": match network { plan::Network::Default => "default", plan::Network::None => "none", plan::Network::Host => "host" },
+        "named_contexts": ports::map_to_json(named_contexts),
+        "network": ports::Network::from(*network).as_str(),
         "shm_size": shm_size,
         "ulimits": ulimits.iter().map(|u| json!({"name": u.name, "soft": u.soft, "hard": u.hard})).collect::<Vec<_>>(),
         "context_epoch": context_epoch,
@@ -159,19 +136,15 @@ fn options_of(v: &Value) -> convert::Options {
     let l = &v["fetch_limits"];
     let d = crate::fetch::Limits::default();
     convert::Options {
-        build_args: map_of(&v["build_args"]),
+        build_args: ports::map_from_json(&v["build_args"]),
         target: v["target"].as_str().unwrap_or_default().to_owned(),
-        labels: map_of(&v["labels"]),
-        platform: v.get("platform").filter(|p| !p.is_null()).map(platform_of),
-        build_platform: platform_of(&v["build_platform"]),
+        labels: ports::map_from_json(&v["labels"]),
+        platform: v.get("platform").filter(|p| !p.is_null()).map(Platform::from_json),
+        build_platform: Platform::from_json(&v["build_platform"]),
         multi_platform: v["multi_platform"].as_bool().unwrap_or(false),
         dockerignore: v["dockerignore"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
-        named_contexts: map_of(&v["named_contexts"]),
-        network: match v["network"].as_str() {
-            Some("none") => plan::Network::None,
-            Some("host") => plan::Network::Host,
-            _ => plan::Network::Default,
-        },
+        named_contexts: ports::map_from_json(&v["named_contexts"]),
+        network: v["network"].as_str().and_then(|s| s.parse::<ports::Network>().ok()).map(plan::Network::from).unwrap_or_default(),
         shm_size: v["shm_size"].as_i64().unwrap_or(0),
         ulimits: v["ulimits"]
             .as_array()
@@ -196,65 +169,26 @@ fn options_of(v: &Value) -> convert::Options {
 
 // ---- errors of the image source, kept so they can be given again ----
 
+/// An image source's error as the JSON the child puts on the wire, kept so
+/// the engine's own plan gets the same error back.
 #[derive(Debug, Clone)]
-enum Kind {
-    NotFound,
-    Refused,
-    Mismatch,
-    Unsupported,
-    Io,
-}
-
-#[derive(Debug, Clone)]
-struct Failure(Kind, String);
+struct Failure(Value);
 
 impl Failure {
     fn of(e: &Error) -> Failure {
-        let k = match e {
-            Error::NotFound(_) => Kind::NotFound,
-            Error::Refused(_) => Kind::Refused,
-            Error::Mismatch(_) => Kind::Mismatch,
-            Error::Unsupported(_) => Kind::Unsupported,
-            Error::Io(_) => Kind::Io,
-        };
-        let m = match e {
-            Error::NotFound(m) | Error::Refused(m) | Error::Mismatch(m) | Error::Unsupported(m) => m.clone(),
-            Error::Io(e) => e.to_string(),
-        };
-        Failure(k, m)
+        Failure(e.to_json())
     }
 
     fn error(&self) -> Error {
-        let m = self.1.clone();
-        match self.0 {
-            Kind::NotFound => Error::NotFound(m),
-            Kind::Refused => Error::Refused(m),
-            Kind::Mismatch => Error::Mismatch(m),
-            Kind::Unsupported => Error::Unsupported(m),
-            Kind::Io => Error::Io(io::Error::other(m)),
-        }
+        Error::from_json(&self.0)
     }
 
     fn json(&self) -> Value {
-        let k = match self.0 {
-            Kind::NotFound => "not_found",
-            Kind::Refused => "refused",
-            Kind::Mismatch => "mismatch",
-            Kind::Unsupported => "unsupported",
-            Kind::Io => "io",
-        };
-        json!({"kind": k, "message": self.1})
+        self.0.clone()
     }
 
     fn from_json(v: &Value) -> Failure {
-        let k = match v["kind"].as_str() {
-            Some("not_found") => Kind::NotFound,
-            Some("refused") => Kind::Refused,
-            Some("mismatch") => Kind::Mismatch,
-            Some("unsupported") => Kind::Unsupported,
-            _ => Kind::Io,
-        };
-        Failure(k, v["message"].as_str().unwrap_or_default().to_owned())
+        Failure(v.clone())
     }
 }
 
@@ -772,7 +706,7 @@ fn talk(w: &mut Worker, dockerfile: &[u8], opts: &convert::Options, images: &dyn
                 let digest = q["config_digest"].as_str().unwrap_or_default().to_owned();
                 let r = match by_config.get(&digest) {
                     Some(img) => images.fetch_config(img).map_err(|e| Failure::of(&e)),
-                    None => Err(Failure(Kind::NotFound, format!("config {digest} was never resolved"))),
+                    None => Err(Failure(Error::NotFound(format!("config {digest} was never resolved")).to_json())),
                 };
                 match &r {
                     Ok(c) => write_frame(&mut w.stdin, b'c', c)?,

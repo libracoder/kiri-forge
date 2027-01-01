@@ -1,9 +1,10 @@
 //! Go's `path/filepath` on Unix, as BuildKit uses it: the copy rules depend
 //! on exactly how Go cleans, joins and splits paths and matches wildcards.
 //!
-//! `clean`, `split`, `rel` and `match_pattern` are ported from the Go
-//! standard library (`path/filepath`, BSD-style licence, Copyright The Go
-//! Authors); see NOTICE.
+//! `clean`, `split` and `rel` are ported from the Go standard library
+//! (`path/filepath`, BSD-style licence, Copyright The Go Authors); see
+//! NOTICE. `match_pattern` wraps the matcher in `context::pattern`, which
+//! `.dockerignore` patterns are checked with as well.
 //!
 //! Notice: this file is a translation into Rust of the upstream files named
 //! above, so it is a changed version of that code and not the original. The
@@ -111,193 +112,32 @@ pub(crate) struct BadPattern;
 pub(crate) const BAD_PATTERN: &str = "syntax error in pattern";
 
 /// `filepath.Match`: shell patterns where `*` and `?` never match `/`.
+/// The matcher is the port in `context::pattern`, which `.dockerignore`
+/// patterns are checked with too; only this module's error type stays.
 pub(crate) fn match_pattern(pattern: &str, name: &str) -> Result<bool, BadPattern> {
-    let mut pattern = pattern.as_bytes();
-    let mut name = name.as_bytes();
-    'pattern: while !pattern.is_empty() {
-        let (star, chunk, rest) = scan_chunk(pattern);
-        pattern = rest;
-        if star && chunk.is_empty() {
-            return Ok(!name.contains(&b'/'));
-        }
-        let (t, ok) = match_chunk(chunk, name)?;
-        if ok && (t.is_empty() || !pattern.is_empty()) {
-            name = t;
-            continue;
-        }
-        if star {
-            let mut i = 0;
-            while i < name.len() && name[i] != b'/' {
-                let (t, ok) = match_chunk(chunk, &name[i + 1..])?;
-                if ok {
-                    if pattern.is_empty() && !t.is_empty() {
-                        i += 1;
-                        continue;
-                    }
-                    name = t;
-                    continue 'pattern;
-                }
-                i += 1;
-            }
-        }
-        // Before returning false with no error, check that the rest of the
-        // pattern is well formed, as Go does.
-        while !pattern.is_empty() {
-            let (_, chunk, rest) = scan_chunk(pattern);
-            pattern = rest;
-            match_chunk(chunk, b"")?;
-        }
-        return Ok(false);
-    }
-    Ok(name.is_empty())
+    crate::context::go_match(pattern.as_bytes(), name.as_bytes()).map_err(|_| BadPattern)
 }
 
-fn scan_chunk(mut pattern: &[u8]) -> (bool, &[u8], &[u8]) {
-    let mut star = false;
-    while !pattern.is_empty() && pattern[0] == b'*' {
-        pattern = &pattern[1..];
-        star = true;
-    }
-    let mut inrange = false;
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
-            b'\\' => {
-                if i + 1 < pattern.len() {
-                    i += 1;
-                }
-            }
-            b'[' => inrange = true,
-            b']' => inrange = false,
-            b'*' if !inrange => break,
-            _ => {}
+/// The path split where its first wildcard component starts: the part
+/// before (`join`ed) and the part from there on. Both copy and checksum
+/// resolve wildcards this way.
+pub(crate) fn split_wildcards(p: &str) -> (String, String) {
+    let joined = join(&[p]);
+    let mut p1: Vec<&str> = Vec::new();
+    let mut p2: Vec<&str> = Vec::new();
+    let mut found = false;
+    for part in joined.split('/') {
+        if !found && crate::context::gostr::contains_wildcards(part.as_bytes()) {
+            found = true;
         }
-        i += 1;
-    }
-    (star, &pattern[..i], &pattern[i..])
-}
-
-/// Decodes one UTF-8 character the way Go's `utf8.DecodeRuneInString` does
-/// (an invalid byte is one character).
-fn next_char(s: &[u8]) -> (u32, usize) {
-    let n = match s[0] {
-        0x00..=0x7f => return (s[0] as u32, 1),
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
-        _ => return (0xfffd, 1),
-    };
-    match std::str::from_utf8(&s[..n.min(s.len())]) {
-        Ok(c) => (c.chars().next().unwrap() as u32, n),
-        Err(_) => (0xfffd, 1),
-    }
-}
-
-fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<(&'a [u8], bool), BadPattern> {
-    // Once a mismatch is found the rest of the chunk is still checked for
-    // syntax errors; `failed` records the mismatch.
-    let mut failed = false;
-    while !chunk.is_empty() {
-        if !failed && s.is_empty() {
-            failed = true;
-        }
-        match chunk[0] {
-            b'[' => {
-                let mut r = 0;
-                if !failed {
-                    let (c, n) = next_char(s);
-                    r = c;
-                    s = &s[n..];
-                }
-                chunk = &chunk[1..];
-                let negated = !chunk.is_empty() && chunk[0] == b'^';
-                if negated {
-                    chunk = &chunk[1..];
-                }
-                let mut matched = false;
-                let mut nrange = 0;
-                loop {
-                    if !chunk.is_empty() && chunk[0] == b']' && nrange > 0 {
-                        chunk = &chunk[1..];
-                        break;
-                    }
-                    let (lo, rest) = get_esc(chunk)?;
-                    chunk = rest;
-                    let mut hi = lo;
-                    if chunk.first() == Some(&b'-') {
-                        let (h, rest) = get_esc(&chunk[1..])?;
-                        hi = h;
-                        chunk = rest;
-                    }
-                    if lo <= r && r <= hi {
-                        matched = true;
-                    }
-                    nrange += 1;
-                }
-                if matched == negated {
-                    failed = true;
-                }
-            }
-            b'?' => {
-                if !failed {
-                    if s[0] == b'/' {
-                        failed = true;
-                    }
-                    let (_, n) = next_char(s);
-                    s = &s[n..];
-                }
-                chunk = &chunk[1..];
-            }
-            b'\\' => {
-                chunk = &chunk[1..];
-                if chunk.is_empty() {
-                    return Err(BadPattern);
-                }
-                if !failed {
-                    if chunk[0] != s[0] {
-                        failed = true;
-                    }
-                    s = &s[1..];
-                }
-                chunk = &chunk[1..];
-            }
-            c => {
-                if !failed {
-                    if c != s[0] {
-                        failed = true;
-                    }
-                    s = &s[1..];
-                }
-                chunk = &chunk[1..];
-            }
+        let part = if part.is_empty() { "/" } else { part };
+        if found {
+            p2.push(part);
+        } else {
+            p1.push(part);
         }
     }
-    if failed {
-        return Ok((b"", false));
-    }
-    Ok((s, true))
-}
-
-fn get_esc(chunk: &[u8]) -> Result<(u32, &[u8]), BadPattern> {
-    if chunk.is_empty() || chunk[0] == b'-' || chunk[0] == b']' {
-        return Err(BadPattern);
-    }
-    let mut chunk = chunk;
-    if chunk[0] == b'\\' {
-        chunk = &chunk[1..];
-        if chunk.is_empty() {
-            return Err(BadPattern);
-        }
-    }
-    let (r, n) = next_char(chunk);
-    if r == 0xfffd && n == 1 {
-        return Err(BadPattern);
-    }
-    let chunk = &chunk[n..];
-    if chunk.is_empty() {
-        return Err(BadPattern);
-    }
-    Ok((r, chunk))
+    (join(&p1), join(&p2))
 }
 
 // Notice: 21 of the pattern strings in these tests are copied from

@@ -52,15 +52,15 @@ fn split_proto_port(raw: &str) -> Result<(String, String), String> {
 }
 
 fn parse_port_number(raw: &str) -> Result<i64, String> {
+    use crate::dockerfile::go::{self, IntErr};
     if raw.is_empty() {
         return Err("value is empty".into());
     }
-    // strconv.ParseInt(raw, 10, 0): sign allowed, then digits, within int64
-    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid syntax".into());
-    }
-    let n: i64 = raw.parse().map_err(|_| "value out of range".to_string())?;
+    // strconv.ParseInt(raw, 10, 0)
+    let n = go::parse_int(raw, 0).map_err(|e| match e {
+        IntErr::Syntax => "invalid syntax",
+        IntErr::Range => "value out of range",
+    })?;
     if !(0..=65535).contains(&n) {
         return Err("value out of range (0–65535)".into());
     }

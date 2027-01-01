@@ -511,15 +511,14 @@ mod linux {
     use super::portable::*;
 
     use serde_json::{Value, json};
-    use sha2::{Digest as _, Sha256};
 
     use crate::layertar::{self, Entry, Kind};
     use crate::ports::{
-        Digest, Error, LayerId, LayerStore, MountKind, Network, Removals, RootView, Sharing,
-        StepOutcome, StepRequest, Stream, Ulimit, WritableFolder,
+        Digest, Error, HashingWriter, LayerId, LayerStore, MountKind, Network, Removals, RootView,
+        Sharing, StepOutcome, StepRequest, Stream, Ulimit, WritableFolder,
     };
     use crate::rpc::b64;
-    use crate::standalone::LocalStore;
+    use crate::standalone::{LocalStore, create_private_dir};
 
     const RESULT_FD_ENV: &str = "KIRI_SANDBOX_RESULT_FD";
     const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -784,11 +783,7 @@ mod linux {
                 "env": self.env,
                 "user": self.user,
                 "workdir": self.workdir,
-                "network": match self.network {
-                    Network::Default => "default",
-                    Network::None => "none",
-                    Network::Host => "host",
-                },
+                "network": self.network.as_str(),
                 "hostname": self.hostname,
                 "shm_size": self.shm_size,
                 "ulimits": self.ulimits.iter().map(|u| json!({
@@ -920,11 +915,10 @@ mod linux {
                     .collect(),
                 user: s(v, "user"),
                 workdir: s(v, "workdir"),
-                network: match v["network"].as_str() {
-                    Some("none") => Network::None,
-                    Some("host") => Network::Host,
-                    _ => Network::Default,
-                },
+                network: v["network"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default(),
                 hostname: s(v, "hostname"),
                 shm_size: v["shm_size"].as_u64().unwrap_or(DEFAULT_SHM_BYTES),
                 ulimits: v["ulimits"]
@@ -996,26 +990,6 @@ mod linux {
         Ok(out)
     }
 
-    fn create_private_dir(path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let meta = fs::symlink_metadata(path)?;
-                if !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("{} is not a directory", path.display()),
-                    ));
-                }
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn is_initial_userns_root() -> bool {
         // SAFETY: `geteuid` has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
@@ -1069,49 +1043,62 @@ mod linux {
         missing
     }
 
+    /// Unpacks the layers `spec` needs that the store does not hold yet: none
+    /// is nothing to do, one is unpacked here, more are spread by `fan_out`.
+    fn unpack_missing<F>(
+        unpacked_root: &Path,
+        spec: &SandboxSpec,
+        in_userns: bool,
+        fan_out: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&Path, &[&LayerSpec], bool) -> io::Result<()>,
+    {
+        let missing = collect_unique_missing_layers(unpacked_root, spec);
+        match missing.len() {
+            0 => Ok(()),
+            1 => unpack_layer_cached(unpacked_root, missing[0], in_userns).map(|_| ()),
+            _ => fan_out(unpacked_root, &missing, in_userns),
+        }
+    }
+
     fn unpack_layers_parallel_threads(
         unpacked_root: &Path,
         spec: &SandboxSpec,
         effective_userns: bool,
     ) -> io::Result<()> {
-        let missing = collect_unique_missing_layers(unpacked_root, spec);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if missing.len() == 1 {
-            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
-            return Ok(());
-        }
-        let next = AtomicUsize::new(0);
-        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        let workers = missing.len().min(4);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                            return;
+        unpack_missing(unpacked_root, spec, effective_userns, |unpacked_root, missing, in_userns| {
+            let next = AtomicUsize::new(0);
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            let workers = missing.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                return;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(layer) = missing.get(i) else {
+                                return;
+                            };
+                            if let Err(e) = unpack_layer_cached(unpacked_root, layer, in_userns)
+                            {
+                                first_err
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_or_insert(e);
+                                return;
+                            }
                         }
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(layer) = missing.get(i) else {
-                            return;
-                        };
-                        if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns)
-                        {
-                            first_err
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(e);
-                            return;
-                        }
-                    }
-                });
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e);
             }
-        });
-        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn unpack_layers_parallel_procs(
@@ -1119,84 +1106,78 @@ mod linux {
         spec: &SandboxSpec,
         effective_userns: bool,
     ) -> io::Result<()> {
-        let missing = collect_unique_missing_layers(unpacked_root, spec);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if missing.len() == 1 {
-            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
-            return Ok(());
-        }
-        let n_workers = missing.len().min(4);
-        let (err_r, err_w) = pipe_cloexec()?;
-        let mut children = Vec::with_capacity(n_workers);
-        for worker_idx in 0..n_workers {
-            // SAFETY: single-threaded process before `pid1 = fork()`.
-            let pid = unsafe { libc::fork() };
-            if pid < 0 {
-                let err = io::Error::last_os_error();
-                for c in children {
-                    // SAFETY: cleaning up already forked workers before returning error.
-                    unsafe {
-                        libc::kill(c, libc::SIGKILL);
-                        let mut st = 0;
-                        libc::waitpid(c, &mut st, 0);
-                    }
-                }
-                return Err(err);
-            }
-            if pid == 0 {
-                set_pdeathsig_kill();
-                drop(err_r);
-                for (i, layer) in missing.iter().enumerate() {
-                    if i % n_workers != worker_idx {
-                        continue;
-                    }
-                    if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns) {
-                        let msg = format!("unpack layer {}: {e}\n", layer.diff_id);
-                        let bytes = msg.as_bytes();
-                        // SAFETY: writing error diagnostic to pipe before `_exit`.
+        unpack_missing(unpacked_root, spec, effective_userns, |unpacked_root, missing, in_userns| {
+            let n_workers = missing.len().min(4);
+            let (err_r, err_w) = pipe_cloexec()?;
+            let mut children = Vec::with_capacity(n_workers);
+            for worker_idx in 0..n_workers {
+                // SAFETY: single-threaded process before `pid1 = fork()`.
+                let pid = unsafe { libc::fork() };
+                if pid < 0 {
+                    let err = io::Error::last_os_error();
+                    for c in children {
+                        // SAFETY: cleaning up already forked workers before returning error.
                         unsafe {
-                            libc::write(err_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
-                            libc::_exit(1);
+                            libc::kill(c, libc::SIGKILL);
+                            let mut st = 0;
+                            libc::waitpid(c, &mut st, 0);
                         }
                     }
+                    return Err(err);
                 }
-                drop(err_w);
-                // SAFETY: immediate worker exit after finishing assigned layers.
-                unsafe { libc::_exit(0) };
-            }
-            children.push(pid);
-        }
-        drop(err_w);
-        let mut err_buf = Vec::new();
-        let _ = File::from(err_r).read_to_end(&mut err_buf);
-        let mut failed_status = None;
-        for c in children {
-            let mut st = 0;
-            loop {
-                // SAFETY: waiting on worker child `c`.
-                let r = unsafe { libc::waitpid(c, &mut st, 0) };
-                if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                if pid == 0 {
+                    set_pdeathsig_kill();
+                    drop(err_r);
+                    for (i, layer) in missing.iter().enumerate() {
+                        if i % n_workers != worker_idx {
+                            continue;
+                        }
+                        if let Err(e) = unpack_layer_cached(unpacked_root, layer, in_userns) {
+                            let msg = format!("unpack layer {}: {e}\n", layer.diff_id);
+                            let bytes = msg.as_bytes();
+                            // SAFETY: writing error diagnostic to pipe before `_exit`.
+                            unsafe {
+                                libc::write(err_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                                libc::_exit(1);
+                            }
+                        }
+                    }
+                    drop(err_w);
+                    // SAFETY: immediate worker exit after finishing assigned layers.
+                    unsafe { libc::_exit(0) };
                 }
-                break;
+                children.push(pid);
             }
-            if (!libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0) && failed_status.is_none() {
-                failed_status = Some(st);
+            drop(err_w);
+            let mut err_buf = Vec::new();
+            let _ = File::from(err_r).read_to_end(&mut err_buf);
+            let mut failed_status = None;
+            for c in children {
+                let mut st = 0;
+                loop {
+                    // SAFETY: waiting on worker child `c`.
+                    let r = unsafe { libc::waitpid(c, &mut st, 0) };
+                    if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if (!libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0) && failed_status.is_none() {
+                    failed_status = Some(st);
+                }
             }
-        }
-        if !err_buf.is_empty() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&err_buf).trim().to_owned(),
-            ));
-        }
-        if let Some(st) = failed_status {
-            return Err(io::Error::other(format!(
-                "parallel unpack worker failed (status {st})"
-            )));
-        }
-        Ok(())
+            if !err_buf.is_empty() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&err_buf).trim().to_owned(),
+                ));
+            }
+            if let Some(st) = failed_status {
+                return Err(io::Error::other(format!(
+                    "parallel unpack worker failed (status {st})"
+                )));
+            }
+            Ok(())
+        })
     }
 
     pub(super) struct SshProxyGuard {
@@ -5149,13 +5130,8 @@ mod linux {
             if part.is_empty() || part == "." || part == ".." {
                 return Err(Error::Refused(format!("bad layer path {p:?}")));
             }
-            if part.starts_with(".wh.") {
-                return Err(Error::Refused(format!(
-                    "/{p}: names starting .wh. cannot be kept in a layer"
-                )));
-            }
         }
-        Ok(())
+        layertar::check_entry_name(p)
     }
 
     /// Orders layer paths like the old `BTreeMap<Vec<Vec<u8>>>` key did
@@ -5210,34 +5186,17 @@ mod linux {
     }
 
     fn write_items_to_hashed_tar(items: &[OverlayItem], tar_out: &Path) -> Result<Digest, Error> {
-        struct HashWrite<W> {
-            w: W,
-            h: Sha256,
-        }
-        impl<W: Write> Write for HashWrite<W> {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                let n = self.w.write(buf)?;
-                self.h.update(&buf[..n]);
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.w.flush()
-            }
-        }
-
         let file = File::create(tar_out)?;
-        let mut hw = HashWrite {
-            w: BufWriter::with_capacity(256 << 10, file),
-            h: Sha256::new(),
-        };
+        let mut hw = HashingWriter::new(BufWriter::with_capacity(256 << 10, file));
         let mut head = Vec::with_capacity(3 * layertar::BLOCK);
         for item in items {
             item.write_to(&mut hw, &mut head)?;
         }
         hw.write_all(&layertar::END)?;
         hw.flush()?;
-        drop(hw.w.into_inner().map_err(|e| e.into_error())?);
-        Ok(Digest::from_hash(&hw.h.finalize()))
+        let (w, digest) = hw.finish();
+        drop(w.into_inner().map_err(|e| e.into_error())?);
+        Ok(digest)
     }
 
     fn walk_overlay_upper_inner(

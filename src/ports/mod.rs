@@ -14,10 +14,13 @@
 //! Nothing here is async; output streams through a callback on the caller's
 //! thread.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 mod view;
@@ -48,7 +51,7 @@ impl Digest {
 
     /// The digest from a finished sha256 of 32 bytes.
     pub fn from_hash(hash: &[u8]) -> Digest {
-        Digest(format!("sha256:{}", hex(hash)))
+        Digest(digest_text(hash))
     }
 
     pub fn as_str(&self) -> &str {
@@ -75,6 +78,124 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         s.push(HEX[(b & 15) as usize] as char);
     }
     s
+}
+
+/// `sha256:<hex>`, how a digest is written in a file, a name or a message.
+pub(crate) fn digest_text(d: &[u8]) -> String {
+    format!("sha256:{}", hex(d))
+}
+
+/// `sha256:<64 hex>` as 32 bytes; None for anything else.
+pub(crate) fn digest_bytes(d: &str) -> Option<[u8; 32]> {
+    let hex = d.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Runs `f` over `items` on at most `workers` threads, each taking the next
+/// item from one shared counter (items differ in cost, so fixed shares would
+/// leave threads idle). The first error stops the other workers and is
+/// returned; the rest of `items` is left undone. Threads the system refuses
+/// leave the work to those that started, or to this thread when none did.
+pub(crate) fn parallel_for<T: Sync, E: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if items.is_empty() {
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let error: Mutex<Option<E>> = Mutex::new(None);
+    let work = || {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return;
+            };
+            if let Err(e) = f(item) {
+                failed.store(true, Ordering::Relaxed);
+                error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(e);
+                return;
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let mut started = 0;
+        for _ in 0..workers.min(items.len()) {
+            // A thread the system refuses is one fewer worker.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_ok() {
+                started += 1;
+            }
+        }
+        if started == 0 {
+            work();
+        }
+    });
+    match error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// A writer that sha256-hashes and counts every byte it accepts, so a layer
+/// can be streamed out once and measured on the way.
+#[cfg(feature = "bundled")]
+pub(crate) struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+    written: u64,
+}
+
+#[cfg(feature = "bundled")]
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        HashingWriter {
+            inner,
+            hash: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    /// Bytes accepted so far.
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// The wrapped writer and the digest of what went through it. The
+    /// wrapped writer is not flushed: callers that buffer flush first.
+    pub(crate) fn finish(self) -> (W, Digest) {
+        (self.inner, Digest::from_hash(&self.hash.finalize()))
+    }
+}
+
+#[cfg(feature = "bundled")]
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// What can go wrong behind a plug-in point. A step that runs and exits
@@ -120,6 +241,35 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+impl Error {
+    /// The error as `{"kind": ..., "message": ...}`, the form the worker
+    /// protocol and the planner child both put on the wire.
+    pub fn to_json(&self) -> Value {
+        let (kind, message) = match self {
+            Error::NotFound(m) => ("not_found", m.clone()),
+            Error::Refused(m) => ("refused", m.clone()),
+            Error::Mismatch(m) => ("mismatch", m.clone()),
+            Error::Unsupported(m) => ("unsupported", m.clone()),
+            Error::Io(e) => ("io", e.to_string()),
+        };
+        serde_json::json!({ "kind": kind, "message": message })
+    }
+
+    /// Reads an error written by [`Error::to_json`]. An unknown kind, or a
+    /// message that is not a string, reads as an io error, as the wire always
+    /// has.
+    pub fn from_json(v: &Value) -> Error {
+        let msg = v["message"].as_str().unwrap_or("rpc error").to_owned();
+        match v["kind"].as_str() {
+            Some("not_found") => Error::NotFound(msg),
+            Some("refused") => Error::Refused(msg),
+            Some("mismatch") => Error::Mismatch(msg),
+            Some("unsupported") => Error::Unsupported(msg),
+            _ => Error::Io(io::Error::other(msg)),
+        }
     }
 }
 
@@ -296,6 +446,50 @@ pub enum Network {
     None,
     /// Only with the `network.host` entitlement.
     Host,
+}
+
+impl Network {
+    /// The name the mode has on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::Default => "default",
+            Network::None => "none",
+            Network::Host => "host",
+        }
+    }
+}
+
+impl FromStr for Network {
+    type Err = String;
+
+    /// `default` (`sandbox`, or nothing, as the worker takes them) is the
+    /// sandbox network; anything else is refused as a netmode.
+    fn from_str(s: &str) -> Result<Network, String> {
+        match s {
+            "" | "default" | "sandbox" => Ok(Network::Default),
+            "none" => Ok(Network::None),
+            "host" => Ok(Network::Host),
+            n => Err(format!("invalid netmode {n}")),
+        }
+    }
+}
+
+/// A string map as a JSON object.
+pub fn map_to_json(m: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        m.iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect(),
+    )
+}
+
+/// A JSON object as a string map; values that are not strings are left out.
+pub fn map_from_json(v: &Value) -> BTreeMap<String, String> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect()
 }
 
 /// A mount a RUN asked for. Only what the plan can express today; more
@@ -796,6 +990,28 @@ pub struct Platform {
     pub variant: String,
 }
 
+impl Platform {
+    /// The platform as the worker protocol writes it.
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "os": self.os,
+            "architecture": self.architecture,
+            "variant": self.variant,
+        })
+    }
+
+    /// Reads a platform written by [`Platform::to_json`]; absent fields are
+    /// empty.
+    pub fn from_json(v: &Value) -> Platform {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        Platform {
+            os: s("os"),
+            architecture: s("architecture"),
+            variant: s("variant"),
+        }
+    }
+}
+
 /// A layer of a base image as its manifest lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerBlob {
@@ -872,7 +1088,9 @@ pub struct HttpReply {
 
 #[cfg(test)]
 mod tests {
-    use super::Ulimit;
+    use std::collections::BTreeMap;
+
+    use super::{Error, Network, Ulimit, map_from_json, map_to_json};
 
     #[test]
     fn ulimits_read_as_go_units_reads_them() {
@@ -908,5 +1126,44 @@ mod tests {
                 .starts_with("too many limit value arguments")
         );
         assert!(Ulimit::parse("nofile=x").is_err());
+    }
+
+    #[test]
+    fn network_names_round_trip_and_others_are_refused() {
+        for n in [Network::Default, Network::None, Network::Host] {
+            assert_eq!(n.as_str().parse::<Network>(), Ok(n));
+        }
+        // The names a worker's request may carry, and the one it refuses.
+        assert_eq!("sandbox".parse::<Network>(), Ok(Network::Default));
+        assert_eq!("".parse::<Network>(), Ok(Network::Default));
+        assert_eq!(
+            "weird".parse::<Network>(),
+            Err("invalid netmode weird".to_owned())
+        );
+    }
+
+    #[test]
+    fn errors_keep_their_kind_and_message_in_json() {
+        let v = Error::Refused("no".into()).to_json();
+        assert_eq!(v, serde_json::json!({"kind": "refused", "message": "no"}));
+        assert_eq!(Error::from_json(&v).to_string(), "refused: no");
+        let unknown = serde_json::json!({"kind": "other", "message": "m"});
+        assert_eq!(Error::from_json(&unknown).to_string(), "m");
+    }
+
+    #[test]
+    fn string_maps_go_to_json_and_back() {
+        let m = BTreeMap::from([
+            ("a".to_owned(), "1".to_owned()),
+            ("b".to_owned(), "2".to_owned()),
+        ]);
+        let v = map_to_json(&m);
+        assert_eq!(v, serde_json::json!({"a": "1", "b": "2"}));
+        assert_eq!(map_from_json(&v), m);
+        // Values that are not strings are left out.
+        assert_eq!(
+            map_from_json(&serde_json::json!({"a": 1, "b": "2"})),
+            BTreeMap::from([("b".to_owned(), "2".to_owned())])
+        );
     }
 }

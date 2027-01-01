@@ -328,6 +328,17 @@ pub fn header(out: &mut Vec<u8>, e: &Entry<'_>) {
     out.extend_from_slice(&b);
 }
 
+/// Refuses a layer entry name that carries a `.wh.` whiteout marker: a
+/// whiteout is applied when a layer is unpacked, never kept in one.
+pub fn check_entry_name(path: &str) -> Result<(), Error> {
+    if path.split('/').any(|part| part.starts_with(".wh.")) {
+        return Err(Error::Refused(format!(
+            "/{path}: names starting .wh. cannot be kept in a layer"
+        )));
+    }
+    Ok(())
+}
+
 /// Writes a COPY or ADD layer tar to `out`, splicing unchanged bodies and runs
 /// from `previous` where available and verifying every context file's sha256
 /// in the same read that copies it.
@@ -340,13 +351,7 @@ pub fn write_spliced(
     let mut s = Splicer::new(out, previous);
     let mut head = Vec::with_capacity(3 * BLOCK);
     crate::splice::write_entries(&mut s, &copy.entries, runs, &mut |out, e| {
-        let base = e.path.rsplit('/').next().unwrap_or_default();
-        if base.starts_with(".wh.") {
-            return Err(Error::Refused(format!(
-                "/{}: names starting .wh. cannot be kept in a layer",
-                e.path
-            )));
-        }
+        check_entry_name(&e.path)?;
         if e.path.is_empty()
             || e.path.starts_with('/')
             || e.path.ends_with('/')

@@ -27,9 +27,10 @@ use sha2::{Digest, Sha256};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
-use super::walk::{Control, Entry, FilterOpt, Kind, S_IFMT, S_IFREG, WalkError, walk_root};
+use super::walk::{Control, Entry, FilterOpt, Kind, S_IFMT, S_IFREG, StatKey, WalkError, walk_root};
 #[cfg(test)]
 use super::walk::walk;
+use crate::wire::{Reader, put};
 
 pub type Hash = [u8; 32];
 
@@ -286,12 +287,7 @@ fn now_ns() -> i64 {
 }
 
 fn same_stat(i: &IndexEntry, e: &Entry) -> bool {
-    i.size == e.size
-        && i.mtime_ns == e.mtime_ns
-        && i.ctime_ns == e.ctime_ns
-        && i.ino == e.ino
-        && i.dev == e.dev
-        && i.raw_mode == e.raw_mode
+    StatKey::entry(e) == StatKey::of(i.dev as i64, i.ino as i64, i.size as i64, i.mtime_ns, i.ctime_ns, i.raw_mode as i64)
 }
 
 /// Hashes the entries at `todo`, on `threads` threads.
@@ -428,32 +424,6 @@ pub fn scan(root: &Path, opt: &FilterOpt, prev: Option<&StatIndex>, so: &ScanOpt
 
 const MAGIC: &[u8; 8] = b"KIRISTX1";
 
-struct Reader<'a>(&'a [u8]);
-
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        if self.0.len() < n {
-            return None;
-        }
-        let (a, b) = self.0.split_at(n);
-        self.0 = b;
-        Some(a)
-    }
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn bytes(&mut self) -> Option<Vec<u8>> {
-        let n = self.u32()? as usize;
-        Some(self.take(n)?.to_vec())
-    }
-}
-
 impl StatIndex {
     /// The index file name for a folder: by real path and device, never by
     /// base name.
@@ -463,15 +433,11 @@ impl StatIndex {
         h.update(real_root.as_os_str().as_bytes());
         h.update(b"\0");
         h.update(dev.to_le_bytes());
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        crate::ports::hex(&h.finalize())
     }
 
     fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
-        let put = |out: &mut Vec<u8>, b: &[u8]| {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        };
         put(&mut out, self.root.as_os_str().as_bytes());
         out.extend_from_slice(&self.root_dev.to_le_bytes());
         out.extend_from_slice(&self.root_ino.to_le_bytes());
@@ -510,12 +476,12 @@ impl StatIndex {
         if r.take(8)? != MAGIC {
             return None;
         }
-        let root = PathBuf::from(std::ffi::OsStr::from_bytes(&r.bytes()?));
+        let root = PathBuf::from(std::ffi::OsStr::from_bytes(r.bytes()?));
         let (root_dev, root_ino, taken_ns) = (r.u64()?, r.u64()?, r.i64()?);
         let n = r.u64()?;
         let mut entries = HashMap::new();
         for _ in 0..n {
-            let path = r.bytes()?;
+            let path = r.bytes()?.to_vec();
             let (size, mtime_ns, ctime_ns, ino, dev, raw_mode) = (r.u64()?, r.i64()?, r.i64()?, r.u64()?, r.u64()?, r.u32()?);
             let digest = match r.take(1)?[0] {
                 0 => None,
@@ -540,23 +506,13 @@ impl StatIndex {
         (idx.root == real_root && idx.root_dev == md.dev() && idx.root_ino == md.ino()).then_some(idx)
     }
 
-    /// Writes the index into `dir`: temp file, fsync, rename, fsync of `dir`,
-    /// so a crash leaves the old index or the new one, never half of one.
+    /// Writes the index into `dir`, atomically and durably
+    /// ([`crate::fsio::write_atomic`]), so a crash leaves the old index or
+    /// the new one, never half of one.
     pub fn save(&self, dir: &Path) -> io::Result<PathBuf> {
-        let name = StatIndex::file_name(&self.root, self.root_dev);
-        let path = dir.join(&name);
-        let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), now_ns()));
-        let r = (|| {
-            let mut f = std::fs::File::options().write(true).create_new(true).open(&tmp)?;
-            f.write_all(&self.encode())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            std::fs::File::open(dir)?.sync_all()
-        })();
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        r.map(|()| path)
+        let path = dir.join(StatIndex::file_name(&self.root, self.root_dev));
+        crate::fsio::write_atomic(&path, &self.encode())?;
+        Ok(path)
     }
 }
 

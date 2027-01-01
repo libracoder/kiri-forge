@@ -152,6 +152,22 @@ pub(crate) fn base(path: &[u8]) -> &[u8] {
     }
 }
 
+/// fsutil's `containsWildcards` on Linux: `*`, `?` or `[` not escaped by
+/// `\`. On bytes, as the walk has them; the copy's text is checked through
+/// this too.
+pub(crate) fn contains_wildcards(name: &[u8]) -> bool {
+    let mut i = 0;
+    while i < name.len() {
+        match name[i] {
+            b'\\' => i += 1,
+            b'*' | b'?' | b'[' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `%s` of a Go `[]string`: `[a b c]`.
 pub(crate) fn fmt_list(l: &[Vec<u8>]) -> String {
     let parts: Vec<String> = l.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect();
@@ -190,6 +206,21 @@ mod tests {
         assert_eq!(trim_space(b"\xff "), b"\xff");
         assert_eq!(trim_space(b" \xe6\x97"), b"\xe6\x97");
         assert_eq!(trim_space("\u{feff}b".as_bytes()), "\u{feff}b".as_bytes());
+    }
+
+    #[test]
+    fn wildcards_are_unescaped_star_question_and_class() {
+        for (name, want) in [
+            ("plain", false),
+            ("a*b", true),
+            ("a?b", true),
+            ("a[b]", true),
+            ("a\\*b", false),
+            ("a\\\\*b", true),
+            ("a\\", false),
+        ] {
+            assert_eq!(contains_wildcards(name.as_bytes()), want, "{name}");
+        }
     }
 
     #[test]

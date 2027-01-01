@@ -30,29 +30,18 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::context::{Entry, Kind, subtree, walk_cmp, within};
+use crate::context::{Entry, Kind, StatKey, subtree, walk_cmp, within};
 use crate::copy::{ChecksumOpts, Error, entry_digest};
-use crate::copyindex::{Reader, put};
-
-/// What an entry's own digest was taken at: device, inode, size (0 for a
-/// folder, as the walk gives it), mtime and ctime in ns, the whole mode.
-type StatKey = [i64; 6];
-
-fn key_of(e: &Entry) -> StatKey {
-    [e.dev as i64, e.ino as i64, e.size as i64, e.mtime_ns, e.ctime_ns, e.raw_mode as i64]
-}
+use crate::wire::{Reader, put};
 
 /// Whether the stat an entry was hashed at (`copy::entry_digest`'s
-/// identity) is the one the walk saw.
+/// identity) is the one the walk saw. A folder's identity size is not the
+/// walk's (0), so it is taken from the walk there.
 fn same_as_walked(id: &[i64; 8], e: &Entry) -> bool {
     let [dev, ino, size, ms, mn, cs, cn, mode] = *id;
     let dir = e.kind == Kind::Dir;
-    dev == e.dev as i64
-        && ino == e.ino as i64
-        && (dir || size == e.size as i64)
-        && crate::context::time_ns(ms, mn) == e.mtime_ns
-        && crate::context::time_ns(cs, cn) == e.ctime_ns
-        && mode == e.raw_mode as i64
+    let key = StatKey::of(dev, ino, if dir { e.size as i64 } else { size }, crate::context::time_ns(ms, mn), crate::context::time_ns(cs, cn), mode);
+    key == StatKey::entry(e)
 }
 
 /// The stat a digest was taken at, the digest, and a file's plain sha256.
@@ -75,12 +64,12 @@ impl Sums {
     }
 
     fn get(&self, e: &Entry) -> Option<([u8; 32], Option<[u8; 32]>)> {
-        self.by_path.get(&e.path).filter(|(k, ..)| *k == key_of(e)).map(|(_, d, p)| (*d, *p))
+        self.by_path.get(&e.path).filter(|(k, ..)| *k == StatKey::entry(e)).map(|(_, d, p)| (*d, *p))
     }
 
     /// Every regular file held, under `root`: its full path, stat key,
     /// checksum digest and plain sha256 (for `copy::HashCache::vouch`).
-    pub fn files(&self, root: &str) -> impl Iterator<Item = (String, [i64; 6], String, [u8; 32])> + '_ {
+    pub fn files(&self, root: &str) -> impl Iterator<Item = (String, StatKey, String, [u8; 32])> + '_ {
         let root = root.to_owned();
         self.by_path.iter().filter_map(move |(p, (k, d, plain))| Some((format!("{root}/{}", String::from_utf8_lossy(p)), *k, text(d), (*plain)?)))
     }
@@ -91,7 +80,7 @@ impl Sums {
         out.extend_from_slice(&(all.len() as u64).to_le_bytes());
         for (p, (k, d, plain)) in all {
             put(out, p);
-            for v in k {
+            for v in k.values() {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             out.extend_from_slice(d);
@@ -121,7 +110,7 @@ impl Sums {
                 1 => Some(r.take(32)?.try_into().ok()?),
                 _ => return None,
             };
-            by_path.insert(p, (k, d, plain));
+            by_path.insert(p, (StatKey::from(k), d, plain));
         }
         r.0.is_empty().then_some(Sums { by_path })
     }
@@ -271,7 +260,7 @@ impl KeyTree {
         for e in todo {
             match kept.get(e) {
                 Some((d, plain)) => {
-                    tree.nodes.insert(e.path.clone(), Node { stat: key_of(e), own: d, plain, dir: e.kind == Kind::Dir, children: Vec::new(), sum: d });
+                    tree.nodes.insert(e.path.clone(), Node { stat: StatKey::entry(e), own: d, plain, dir: e.kind == Kind::Dir, children: Vec::new(), sum: d });
                     n.reused += 1;
                 }
                 None => misses.push(e),
@@ -282,7 +271,7 @@ impl KeyTree {
         // Children by parent: in walk order a folder's children come in
         // name order.
         if tree.target.is_empty() {
-            tree.nodes.insert(Vec::new(), Node { stat: [0; 6], own: [0; 32], plain: None, dir: true, children: Vec::new(), sum: [0; 32] });
+            tree.nodes.insert(Vec::new(), Node { stat: StatKey::default(), own: [0; 32], plain: None, dir: true, children: Vec::new(), sum: [0; 32] });
         }
         for e in todo {
             if e.path == tree.target {
@@ -338,7 +327,7 @@ impl KeyTree {
         wanted.dedup();
         for p in wanted {
             let Some(e) = find(entries, p) else { continue };
-            let known = self.nodes.get(p).is_some_and(|nd| nd.stat == key_of(e)) && !racy.iter().any(|r| r.as_slice() == p);
+            let known = self.nodes.get(p).is_some_and(|nd| nd.stat == StatKey::entry(e)) && !racy.iter().any(|r| r.as_slice() == p);
             if !known {
                 todo.push(e);
             }
@@ -356,7 +345,7 @@ impl KeyTree {
                     p.children.insert(k, name);
                 }
                 // There now for what is new under it; read below.
-                self.nodes.insert(e.path.clone(), Node { stat: [-1; 6], own: [0; 32], plain: None, dir: e.kind == Kind::Dir, children: Vec::new(), sum: [0; 32] });
+                self.nodes.insert(e.path.clone(), Node { stat: StatKey::NONE, own: [0; 32], plain: None, dir: e.kind == Kind::Dir, children: Vec::new(), sum: [0; 32] });
             }
             dirty.push(e.path.clone());
             if e.path != self.target {
@@ -401,7 +390,7 @@ impl KeyTree {
         for (i, r) in read_all(&idx, &read_one, at.threads, ctx) {
             let r = r?;
             let e = es[i];
-            let d = digest_bytes(&r.digest).ok_or_else(|| Error::msg(format!("bad digest for {}", fp(e))))?;
+            let d = crate::ports::digest_bytes(&r.digest).ok_or_else(|| Error::msg(format!("bad digest for {}", fp(e))))?;
             let held = r.still && same_as_walked(&r.identity, e);
             if !(held && e.ctime_ns != 0 && e.mtime_ns < limit && e.ctime_ns < limit) {
                 self.racy.push(e.path.clone());
@@ -409,7 +398,7 @@ impl KeyTree {
             let children = self.nodes.remove(&e.path).map(|n| n.children).unwrap_or_default();
             // A digest of an entry that changed while read is this build's
             // only: a stat key no walk gives makes the next build read it.
-            let stat = if held { key_of(e) } else { [-1; 6] };
+            let stat = if held { StatKey::entry(e) } else { StatKey::NONE };
             self.nodes.insert(e.path.clone(), Node { stat, own: d, plain: r.plain, dir: e.kind == Kind::Dir, children, sum: d });
         }
         Ok(())
@@ -444,7 +433,7 @@ impl KeyTree {
     /// kept.
     fn finish(&mut self, root_s: &str, ctx: Option<&crate::context::Root>) -> Result<(), Error> {
         if self.target.is_empty() {
-            let header = digest_bytes(&entry_digest(root_s, root_s, ctx)?.digest).ok_or_else(|| Error::msg("bad digest for the root"))?;
+            let header = crate::ports::digest_bytes(&entry_digest(root_s, root_s, ctx)?.digest).ok_or_else(|| Error::msg("bad digest for the root"))?;
             if let Some(r) = self.nodes.get_mut(&Vec::new()) {
                 r.own = header;
             }
@@ -461,7 +450,7 @@ impl KeyTree {
         let by_path = self
             .nodes
             .iter()
-            .filter(|(p, n)| !(self.target.is_empty() && p.is_empty()) && n.stat != [-1; 6] && !(trusted && self.racy.contains(p)))
+            .filter(|(p, n)| !(self.target.is_empty() && p.is_empty()) && n.stat != StatKey::NONE && !(trusted && self.racy.contains(p)))
             .map(|(p, n)| (p.clone(), (n.stat, n.own, n.plain)))
             .collect();
         Sums { by_path }
@@ -469,15 +458,15 @@ impl KeyTree {
 
     /// The digest and the plain sha256 of the regular file at `rel`, with
     /// the stat key they were taken at.
-    pub fn file(&self, rel: &[u8]) -> Option<([i64; 6], String, [u8; 32])> {
+    pub fn file(&self, rel: &[u8]) -> Option<(StatKey, String, [u8; 32])> {
         let n = self.nodes.get(rel)?;
         Some((n.stat, text(&n.own), n.plain?))
     }
 
     /// Every regular file held, under `root`, as [`Sums::files`] gives them.
-    pub fn files<'a>(&'a self, root: &str) -> impl Iterator<Item = (String, [i64; 6], String, [u8; 32])> + 'a {
+    pub fn files<'a>(&'a self, root: &str) -> impl Iterator<Item = (String, StatKey, String, [u8; 32])> + 'a {
         let root = root.to_owned();
-        self.nodes.iter().filter(|(_, n)| n.stat != [-1; 6]).filter_map(move |(p, n)| Some((format!("{root}/{}", String::from_utf8_lossy(p)), n.stat, text(&n.own), n.plain?)))
+        self.nodes.iter().filter(|(_, n)| n.stat != StatKey::NONE).filter_map(move |(p, n)| Some((format!("{root}/{}", String::from_utf8_lossy(p)), n.stat, text(&n.own), n.plain?)))
     }
 
     pub fn len(&self) -> usize {
@@ -506,19 +495,7 @@ pub(crate) fn name(p: &[u8]) -> &[u8] {
 }
 
 fn text(d: &[u8; 32]) -> String {
-    format!("sha256:{}", crate::ports::hex(d))
-}
-
-fn digest_bytes(d: &str) -> Option<[u8; 32]> {
-    let hex = d.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
+    crate::ports::digest_text(d)
 }
 
 type Read = Result<crate::copy::EntryDigest, Error>;

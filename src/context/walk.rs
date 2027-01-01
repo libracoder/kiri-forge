@@ -26,8 +26,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::gostr::{base, clean, dir, fmt_list, join};
+use super::gostr::{base, clean, contains_wildcards, dir, fmt_list, join};
 use super::pattern::{MatchInfo, Pattern, PatternError, PatternMatcher, go_match};
+use crate::wire::{Reader, put};
 
 /// What the local source asks for. Patterns and paths are bytes, as the
 /// ignore file gives them. `exclude_patterns` are the `.dockerignore`
@@ -103,6 +104,63 @@ pub(crate) const S_IFMT: u32 = 0o170000;
 pub fn time_ns(sec: i64, nsec: i64) -> i64 {
     sec.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
+
+/// What a stat must be for a read taken at it to stand: device, inode,
+/// size (0 for a folder), mtime and ctime in ns, and the whole mode. The
+/// walk, the warm walk, the stat index, the checksum and the digests it
+/// keeps all key their saves by this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct StatKey([i64; 6]);
+
+impl StatKey {
+    /// A key no walk gives: a digest taken while the entry changed.
+    pub const NONE: StatKey = StatKey([-1; 6]);
+
+    pub fn of(dev: i64, ino: i64, size: i64, mtime_ns: i64, ctime_ns: i64, mode: i64) -> StatKey {
+        StatKey([dev, ino, size, mtime_ns, ctime_ns, mode])
+    }
+
+    /// The key of a walk entry.
+    pub fn entry(e: &Entry) -> StatKey {
+        StatKey::of(e.dev as i64, e.ino as i64, e.size as i64, e.mtime_ns, e.ctime_ns, e.raw_mode as i64)
+    }
+
+    /// The key of a raw lstat, its times in ns as the walk takes them.
+    #[allow(clippy::unnecessary_cast)]
+    pub fn raw(st: &libc::stat) -> StatKey {
+        StatKey::of(
+            st.st_dev as i64,
+            st.st_ino as i64,
+            st.st_size as i64,
+            time_ns(st.st_mtime as i64, st.st_mtime_nsec as i64),
+            time_ns(st.st_ctime as i64, st.st_ctime_nsec as i64),
+            st.st_mode as i64,
+        )
+    }
+
+    pub fn values(self) -> [i64; 6] {
+        self.0
+    }
+
+    pub fn mtime_ns(self) -> i64 {
+        self.0[3]
+    }
+
+    pub fn ctime_ns(self) -> i64 {
+        self.0[4]
+    }
+
+    pub fn mode(self) -> i64 {
+        self.0[5]
+    }
+}
+
+impl From<[i64; 6]> for StatKey {
+    fn from(v: [i64; 6]) -> StatKey {
+        StatKey(v)
+    }
+}
+
 pub(crate) const S_IFREG: u32 = 0o100000;
 
 /// What the callback tells the walk.
@@ -207,15 +265,9 @@ pub struct Known {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KnownEntry {
-    stat: [i64; 6],
+    stat: StatKey,
     linkname: Vec<u8>,
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-/// Device, inode, size (0 for a folder), mtime and ctime in ns, the whole
-/// mode: what must be the same for an entry's other reads to stand.
-fn stat_key(e: &Entry) -> [i64; 6] {
-    [e.dev as i64, e.ino as i64, e.size as i64, e.mtime_ns, e.ctime_ns, e.raw_mode as i64]
 }
 
 impl Known {
@@ -229,7 +281,7 @@ impl Known {
             .filter(|e| e.ctime_ns != 0 && e.ctime_ns < limit && e.mtime_ns < limit)
             .map(|e| {
                 let linkname = if e.kind == Kind::Symlink { e.linkname.clone() } else { Vec::new() };
-                (e.path.clone(), KnownEntry { stat: stat_key(e), linkname, xattrs: e.xattrs.clone() })
+                (e.path.clone(), KnownEntry { stat: StatKey::entry(e), linkname, xattrs: e.xattrs.clone() })
             })
             .collect();
         Known { by_path }
@@ -244,20 +296,16 @@ impl Known {
     }
 
     fn get(&self, e: &Entry) -> Option<&KnownEntry> {
-        self.by_path.get(&e.path).filter(|k| k.stat == stat_key(e))
+        self.by_path.get(&e.path).filter(|k| k.stat == StatKey::entry(e))
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        let put = |out: &mut Vec<u8>, b: &[u8]| {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        };
         let mut all: Vec<_> = self.by_path.iter().collect();
         all.sort_by(|a, b| a.0.cmp(b.0));
         out.extend_from_slice(&(all.len() as u64).to_le_bytes());
         for (p, k) in all {
             put(out, p);
-            for v in k.stat {
+            for v in k.stat.values() {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             put(out, &k.linkname);
@@ -269,36 +317,25 @@ impl Known {
         }
     }
 
-    pub fn decode(mut data: &[u8]) -> Option<Known> {
-        fn take<'a>(d: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            if d.len() < n {
-                return None;
-            }
-            let (a, b) = d.split_at(n);
-            *d = b;
-            Some(a)
-        }
-        fn bytes(d: &mut &[u8]) -> Option<Vec<u8>> {
-            let n = u32::from_le_bytes(take(d, 4)?.try_into().ok()?) as usize;
-            Some(take(d, n)?.to_vec())
-        }
-        let n = u64::from_le_bytes(take(&mut data, 8)?.try_into().ok()?);
+    pub fn decode(data: &[u8]) -> Option<Known> {
+        let mut r = Reader(data);
+        let n = r.u64()?;
         let mut by_path = HashMap::with_capacity(n.min(1 << 24) as usize);
         for _ in 0..n {
-            let p = bytes(&mut data)?;
+            let p = r.bytes()?.to_vec();
             let mut stat = [0i64; 6];
             for v in &mut stat {
-                *v = i64::from_le_bytes(take(&mut data, 8)?.try_into().ok()?);
+                *v = r.i64()?;
             }
-            let linkname = bytes(&mut data)?;
-            let k = u32::from_le_bytes(take(&mut data, 4)?.try_into().ok()?);
+            let linkname = r.bytes()?.to_vec();
+            let k = r.u32()?;
             let mut xattrs = Vec::new();
             for _ in 0..k {
-                xattrs.push((bytes(&mut data)?, bytes(&mut data)?));
+                xattrs.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
             }
-            by_path.insert(p, KnownEntry { stat, linkname, xattrs });
+            by_path.insert(p, KnownEntry { stat: StatKey::from(stat), linkname, xattrs });
         }
-        data.is_empty().then_some(Known { by_path })
+        r.0.is_empty().then_some(Known { by_path })
     }
 }
 
@@ -1060,19 +1097,6 @@ fn dedupe_paths(paths: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
 struct Resolver<'a> {
     root: &'a super::Root,
     resolved: std::collections::HashSet<Vec<u8>>,
-}
-
-fn contains_wildcards(name: &[u8]) -> bool {
-    let mut i = 0;
-    while i < name.len() {
-        match name[i] {
-            b'\\' => i += 1,
-            b'*' | b'?' | b'[' => return true,
-            _ => {}
-        }
-        i += 1;
-    }
-    false
 }
 
 impl Resolver<'_> {

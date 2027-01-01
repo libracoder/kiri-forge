@@ -31,9 +31,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use sha2::{Digest, Sha256};
 
 use super::error::Error;
-use super::gopath::{self, join, match_pattern};
+use super::gopath::{self, join, match_pattern, split_wildcards};
 use super::pattern::{MatchInfo, PatternMatcher};
 use super::sys::{self, Stat, Visible};
+use crate::context::StatKey;
 
 const MAX_SYMLINKS: usize = 255;
 
@@ -63,12 +64,11 @@ pub struct HashCache {
 }
 
 /// The stat key, digest and plain sha256 an index vouches for.
-type Vouched = ([i64; 6], String, [u8; 32]);
+type Vouched = (StatKey, String, [u8; 32]);
 
 /// An index's stat key of `st` (see [`HashCache::vouch`]).
-fn vouch_key(st: &Stat) -> [i64; 6] {
-    let [dev, ino, size, ms, mn, cs, cn, mode] = st.identity();
-    [dev, ino, size, crate::context::time_ns(ms, mn), crate::context::time_ns(cs, cn), mode]
+fn vouch_key(st: &Stat) -> StatKey {
+    StatKey::raw(&st.0)
 }
 
 /// One digest a [`HashCache`] holds: the source path, the stat it was
@@ -83,6 +83,10 @@ pub fn stat_times(key: &[i64]) -> Option<(i64, i64)> {
     }
 }
 
+/// The key of a digest kept for the next build: [`StatKey`]'s fields with
+/// the times as seconds and nanoseconds, plus the owner. The copy index
+/// stores this layout ([`stat_times`] reads it), so it is not a
+/// [`StatKey`].
 fn stat_key(st: &Stat) -> Vec<i64> {
     let mut k = st.identity().to_vec();
     k.push(st.uid() as i64);
@@ -104,7 +108,7 @@ impl HashCache {
 
     /// Vouches for the file at `path` while its stat is `key`: its
     /// checksum digest and the plain sha256 of its bytes.
-    pub fn vouch(&self, path: String, key: [i64; 6], digest: String, sha256: [u8; 32]) {
+    pub fn vouch(&self, path: String, key: StatKey, digest: String, sha256: [u8; 32]) {
         if let Ok(mut m) = self.vouched.lock() {
             m.insert(path, (key, digest, sha256));
         }
@@ -236,7 +240,7 @@ fn file_header_with(path: &str, st: &Stat, vis: Visible, xattrs: &[(String, Vec<
 }
 
 fn hex_digest(h: Sha256) -> String {
-    format!("sha256:{}", crate::ports::hex(&h.finalize()))
+    crate::ports::digest_text(&h.finalize())
 }
 
 /// The checksum of one file built up from the bytes a copy reads.
@@ -788,38 +792,6 @@ fn should_include_path(cand: &str, inc: &Option<PatternMatcher>, exc: &Option<Pa
         }
     }
     Ok(true)
-}
-
-fn contains_wildcards(name: &str) -> bool {
-    let b = name.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'*' | b'?' | b'[' => return true,
-            b'\\' => i += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-fn split_wildcards(p: &str) -> (String, String) {
-    let joined = join(&[p]);
-    let (mut p1, mut p2): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-    let mut found = false;
-    for part in joined.split('/') {
-        if !found && contains_wildcards(part) {
-            found = true;
-        }
-        let part = if part.is_empty() { "/" } else { part };
-        if found {
-            p2.push(part);
-        } else {
-            p1.push(part);
-        }
-    }
-    (join(&p1), join(&p2))
 }
 
 /// contenthash's `rootPath`: resolves `unsafe_path` in `root`, telling

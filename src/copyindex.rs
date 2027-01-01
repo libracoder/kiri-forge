@@ -29,10 +29,9 @@
 //! ends with its own sha256: a damaged file is no file, and the COPY reads
 //! everything again.
 
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest as _, Sha256};
 
@@ -40,6 +39,7 @@ use crate::context::{Entry, Kind};
 use crate::copy::{ChecksumOpts, HashCache, HeldHash, stat_times};
 use crate::splice::Bodies;
 use crate::walksum::Sums;
+use crate::wire::{Reader, put};
 
 /// One timestamp tick, as the stat index takes it: 2 s covers FAT and SMB,
 /// HFS+ and ext3, and the kernel's coarse clock.
@@ -256,8 +256,8 @@ impl CopyIndex {
             for _ in 0..k {
                 stat.push(r.u64()? as i64);
             }
-            let d = crate::ports::hex(r.take(32)?);
-            out.push((path, stat, format!("sha256:{d}")));
+            let d = crate::ports::digest_text(r.take(32)?);
+            out.push((path, stat, d));
         }
         r.0.is_empty().then_some(out)
     }
@@ -276,7 +276,7 @@ impl CopyIndex {
         let mut held = hashes.held();
         held.retain(|(_, k, d)| {
             stat_times(k).is_some_and(|(m, c)| c != 0 && m < limit && c < limit)
-                && digest_bytes(d).is_some()
+                && crate::ports::digest_bytes(d).is_some()
                 && k.len() < 256
         });
         held.sort_by(|a, b| a.0.cmp(&b.0));
@@ -288,7 +288,7 @@ impl CopyIndex {
             for v in k {
                 out.extend_from_slice(&(*v as u64).to_le_bytes());
             }
-            out.extend_from_slice(&digest_bytes(d).unwrap_or([0; 32]));
+            out.extend_from_slice(&crate::ports::digest_bytes(d).unwrap_or([0; 32]));
         }
         write_checked(&self.path(key, "hashes"), HASHES_MAGIC, out)?;
         Ok(held.len())
@@ -392,44 +392,6 @@ impl CopyIndex {
     }
 }
 
-/// `sha256:<64 hex>` as 32 bytes.
-fn digest_bytes(d: &str) -> Option<[u8; 32]> {
-    let hex = d.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
-pub(crate) fn put(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(b);
-}
-
-pub(crate) struct Reader<'a>(pub &'a [u8]);
-
-impl<'a> Reader<'a> {
-    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.0.len() < n {
-            return None;
-        }
-        let (a, b) = self.0.split_at(n);
-        self.0 = b;
-        Some(a)
-    }
-    pub fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    pub fn bytes(&mut self) -> Option<&'a [u8]> {
-        let n = u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize;
-        self.take(n)
-    }
-}
-
 /// The body of a file written by [`write_checked`], if it is whole.
 fn read_checked(path: &Path, magic: &[u8; 8]) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
@@ -440,37 +402,14 @@ fn read_checked(path: &Path, magic: &[u8; 8]) -> Option<Vec<u8>> {
     Some(body[magic.len()..].to_vec())
 }
 
-/// `magic | body | sha256`, as temp file, fsync, rename, fsync of the folder.
+/// `magic | body | sha256`, written whole or not at all ([`crate::fsio::write_atomic`]).
 fn write_checked(path: &Path, magic: &[u8; 8], body: Vec<u8>) -> io::Result<()> {
-    static N: AtomicU64 = AtomicU64::new(0);
     let mut data = Vec::with_capacity(body.len() + 40);
     data.extend_from_slice(magic);
     data.extend_from_slice(&body);
     let sum = Sha256::digest(&data);
     data.extend_from_slice(&sum);
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default(),
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let r = (|| {
-        let mut f = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        std::fs::File::open(dir)?.sync_all()
-    })();
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    crate::fsio::write_atomic(path, &data)
 }
 
 #[cfg(test)]

@@ -472,11 +472,7 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
                 NamedContext::Url(u) => u.clone(),
             }))
             .collect(),
-        network: match opts.network {
-            ports::Network::Default => plan::Network::Default,
-            ports::Network::None => plan::Network::None,
-            ports::Network::Host => plan::Network::Host,
-        },
+        network: opts.network.into(),
         shm_size: opts.shm_size,
         ulimits: opts.ulimits.clone(),
         context_epoch: opts.context_epoch,
@@ -857,6 +853,41 @@ struct StageResult {
     from_vertex: Option<usize>,
 }
 
+impl StageResult {
+    /// A stage root with no layers yet, keyed as the scratch base of `platform`.
+    fn empty(platform: &str) -> StageResult {
+        StageResult {
+            layers: Vec::new(),
+            created: Vec::new(),
+            folder_times: Vec::new(),
+            base_layers: 0,
+            key: stage_key(&StageBase::Scratch { platform: platform.into() }),
+            from_vertex: None,
+        }
+    }
+}
+
+/// A COPY action with every option at its plain default: the source and the
+/// two paths given, the rest as a layer of a context is copied.
+fn plain_action(from: plan::Source, src: &str, dest: &str) -> plan::CopyAction {
+    plan::CopyAction {
+        from,
+        src: src.into(),
+        dest: dest.into(),
+        chown: String::new(),
+        mode: None,
+        follow_symlinks: true,
+        dir_copy_contents: true,
+        attempt_unpack: false,
+        create_dest_path: true,
+        allow_wildcard: false,
+        allow_empty_wildcard: false,
+        include_patterns: Vec::new(),
+        exclude_patterns: Vec::new(),
+        required_paths: Vec::new(),
+    }
+}
+
 /// What a driver starts from: the build's, and what the stages built so
 /// far left. Stages that do not depend on each other each get a driver
 /// of their own on a thread of their own, as BuildKit runs them at once.
@@ -994,18 +1025,9 @@ impl<'a> Driver<'a, '_> {
                     if busy == 0 && work.ready.len() == 1 {
                         let task = work.take().unwrap_or(Task::Full(target));
                         let partial = partials.remove(&task.stage());
-                        match self.run_task(plan, task, partial) {
-                            Ok(st) => match task {
-                                Task::Prefix { stage, .. } => {
-                                    partials.insert(stage, st);
-                                    work.prefix_done(stage);
-                                }
-                                Task::Full(i) | Task::Suffix { stage: i, .. } => {
-                                    self.stages.entry(i).or_insert(st);
-                                    work.done(i);
-                                }
-                            },
-                            Err(e) => first_error = Some((Instant::now(), e)),
+                        let result = self.run_task(plan, task, partial);
+                        if let Some(e) = self.finish_task(task, result, &mut partials, &mut work) {
+                            first_error = Some((Instant::now(), e));
                         }
                         continue;
                     }
@@ -1024,18 +1046,9 @@ impl<'a> Driver<'a, '_> {
                                 Err(_) => {
                                     let task = work.take().unwrap_or(Task::Full(target));
                                     let partial = partials.remove(&task.stage());
-                                    match self.run_task(plan, task, partial) {
-                                        Ok(st) => match task {
-                                            Task::Prefix { stage, .. } => {
-                                                partials.insert(stage, st);
-                                                work.prefix_done(stage);
-                                            }
-                                            Task::Full(i) | Task::Suffix { stage: i, .. } => {
-                                                self.stages.entry(i).or_insert(st);
-                                                work.done(i);
-                                            }
-                                        },
-                                        Err(e) => first_error = Some((Instant::now(), e)),
+                                    let result = self.run_task(plan, task, partial);
+                                    if let Some(e) = self.finish_task(task, result, &mut partials, &mut work) {
+                                        first_error = Some((Instant::now(), e));
                                     }
                                     break;
                                 }
@@ -1126,6 +1139,33 @@ impl<'a> Driver<'a, '_> {
         });
         result?;
         self.stages.get(&target).cloned().ok_or_else(|| Stop::Failed(BuildError::msg(format!("internal error: stage {target} was not built"))))
+    }
+
+    /// Puts a task that ran here, on this thread, where its result belongs: a
+    /// prefix kept for its suffix, a finished stage recorded. Returns the
+    /// error to stop the build with, if it failed.
+    fn finish_task(
+        &mut self,
+        task: Task,
+        result: Result<Arc<StageResult>, Stop>,
+        partials: &mut HashMap<usize, Arc<StageResult>>,
+        work: &mut Schedule,
+    ) -> Option<Stop> {
+        let st = match result {
+            Ok(st) => st,
+            Err(e) => return Some(e),
+        };
+        match task {
+            Task::Prefix { stage, .. } => {
+                partials.insert(stage, st);
+                work.prefix_done(stage);
+            }
+            Task::Full(i) | Task::Suffix { stage: i, .. } => {
+                self.stages.entry(i).or_insert(st);
+                work.done(i);
+            }
+        }
+        None
     }
 
     fn seed(&self, cancel: &ports::Cancel) -> Seed<'a> {
@@ -1235,15 +1275,8 @@ impl<'a> Driver<'a, '_> {
             Some(st) => Arc::try_unwrap(st).unwrap_or_else(|st| (*st).clone()),
             None => {
                 let mut st = match &stage.base {
-                    plan::Base::Scratch => StageResult {
-                        layers: Vec::new(),
-                        created: Vec::new(),
-                        folder_times: Vec::new(),
-                        base_layers: 0,
-                        key: stage_key(&StageBase::Scratch { platform: convert::platform::format(&stage.platform) }),
-                        from_vertex: None,
-                    },
-                    plan::Base::Stage(j) => (*self.built(*j)?).clone(),
+                    plan::Base::Scratch => StageResult::empty(&convert::platform::format(&stage.platform)),
+                    plan::Base::Stage(j) => Arc::try_unwrap(self.built(*j)?).unwrap_or_else(|st| (*st).clone()),
                     plan::Base::Image(b) => self.base_image(b, &stage.platform)?,
                     plan::Base::Local(name) => self.local_context(plan, name, &stage.platform)?,
                 };
@@ -1340,23 +1373,8 @@ impl<'a> Driver<'a, '_> {
         if let Some(l) = &self.filtered_context {
             return Ok(l.clone());
         }
-        let st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), base_layers: 0, key: stage_key(&StageBase::Scratch { platform: "context".into() }), from_vertex: None };
-        let action = plan::CopyAction {
-            from: plan::Source::Context,
-            src: "/".into(),
-            dest: "/".into(),
-            chown: String::new(),
-            mode: None,
-            follow_symlinks: true,
-            dir_copy_contents: true,
-            attempt_unpack: false,
-            create_dest_path: true,
-            allow_wildcard: false,
-            allow_empty_wildcard: false,
-            include_patterns: Vec::new(),
-            exclude_patterns: Vec::new(),
-            required_paths: Vec::new(),
-        };
+        let st = StageResult::empty("context");
+        let action = plain_action(plan::Source::Context, "/", "/");
         let c = plan::Copy { add: false, link: false, actions: vec![action], merge_name: String::new() };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let id = self.copy(plan, &c, &st, now)?;
@@ -1367,28 +1385,13 @@ impl<'a> Driver<'a, '_> {
     /// A folder given as a named context: its files, as BuildKit's local
     /// source sends them, copied to the root of an empty stage, one layer.
     fn local_context(&mut self, plan: &plan::Plan, name: &str, platform: &convert::platform::Platform) -> Result<StageResult, Stop> {
-        let mut st = StageResult { layers: Vec::new(), created: Vec::new(), folder_times: Vec::new(), base_layers: 0, key: stage_key(&StageBase::Scratch { platform: convert::platform::format(platform) }), from_vertex: None };
+        let mut st = StageResult::empty(&convert::platform::format(platform));
         // A URL's is its download, saved as BuildKit's HTTP source saves it.
         let (from, src, label) = match self.opts.named_contexts.get(name) {
             Some(NamedContext::Url(url)) => (plan::Source::Http { url: url.clone(), filename: "context".into(), checksum: String::new() }, "/context", files::redact(url)),
             _ => (plan::Source::Local(name.to_owned()), "/", "load from client".into()),
         };
-        let action = plan::CopyAction {
-            from,
-            src: src.into(),
-            dest: "/".into(),
-            chown: String::new(),
-            mode: None,
-            follow_symlinks: true,
-            dir_copy_contents: true,
-            attempt_unpack: false,
-            create_dest_path: true,
-            allow_wildcard: false,
-            allow_empty_wildcard: false,
-            include_patterns: Vec::new(),
-            exclude_patterns: Vec::new(),
-            required_paths: Vec::new(),
-        };
+        let action = plain_action(from, src, "/");
         let step = plan::Step {
             command: String::new(),
             op: Some(plan::Op::Copy(plan::Copy { add: false, link: false, actions: vec![action], merge_name: String::new() })),
@@ -1465,12 +1468,7 @@ impl<'a> Driver<'a, '_> {
                 env: r.env.clone(),
                 user: r.user.clone(),
                 workdir: r.cwd.clone(),
-                network: match r.network {
-                    plan::Network::None => "none",
-                    plan::Network::Default => "default",
-                    plan::Network::Host => "host",
-                }
-                .into(),
+                network: ports::Network::from(r.network).as_str().into(),
             }),
             plan::Op::Mkdir(_) => StepInput::Other { instruction: inputs },
             plan::Op::Copy(c) => {
@@ -2257,11 +2255,7 @@ impl<'a> Driver<'a, '_> {
             env,
             user: r.user.clone(),
             workdir: r.cwd.clone(),
-            network: match r.network {
-                plan::Network::None => ports::Network::None,
-                plan::Network::Default => ports::Network::Default,
-                plan::Network::Host => ports::Network::Host,
-            },
+            network: r.network.into(),
             mounts,
             // BuildKit's sandbox hostname build arg.
             hostname: self.opts.build_args.get("BUILDKIT_SANDBOX_HOSTNAME").cloned().unwrap_or_default(),

@@ -293,34 +293,28 @@ fn print_version(as_json: bool) {
 fn run_worker_cmd(args: &[String]) -> Result<(), i32> {
     let mut socket: Option<PathBuf> = None;
     let mut state: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        i += 1;
-        if a == "-h" || a == "--help" {
-            print!("{}", help(HELP_WORKER));
+    let mut f = Flags::raw("worker", args);
+    while let Some((a, _)) = f.next() {
+        if f.help(&a, HELP_WORKER) {
             return Ok(());
         } else if let Some(v) = a.strip_prefix("--socket=") {
             socket = Some(PathBuf::from(v));
         } else if a == "--socket" {
-            let Some(v) = args.get(i) else {
+            let Some(v) = f.arg() else {
                 eprintln!("{prog} worker: --socket requires a path", prog = prog());
                 return Err(2);
             };
             socket = Some(PathBuf::from(v));
-            i += 1;
         } else if let Some(v) = a.strip_prefix("--state=") {
             state = Some(PathBuf::from(v));
         } else if a == "--state" {
-            let Some(v) = args.get(i) else {
+            let Some(v) = f.arg() else {
                 eprintln!("{prog} worker: --state requires a directory", prog = prog());
                 return Err(2);
             };
             state = Some(PathBuf::from(v));
-            i += 1;
         } else {
-            eprintln!("{prog} worker: unexpected argument {a:?}", prog = prog());
-            return Err(2);
+            return Err(f.unexpected(&a));
         }
     }
     let (Some(socket), Some(state)) = (socket, state) else {
@@ -1210,13 +1204,13 @@ fn dockerfile_before_build(cli: &BuildCli, dockerfile_text: Option<&str>) -> Opt
         Some(df) => std::path::absolute(Path::new(df)).ok()?,
         None => std::path::absolute(Path::new(&cli.context_arg)).ok()?.join("Dockerfile"),
     };
-    match fs::read(&p) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && p.file_name().is_some_and(|n| n == "Dockerfile") => {
-            fs::read(p.with_file_name("dockerfile")).ok()
-        }
-        Err(_) => None,
-    }
+    let dir = p.parent().unwrap_or(Path::new(""));
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return fs::read(&p).ok();
+    };
+    worker::read_dockerfile(name, |n| fs::read(dir.join(n)))
+        .ok()
+        .map(|(b, _)| b)
 }
 
 /// Whether the build's context is remote: a URL or a git reference, unless
@@ -1330,19 +1324,11 @@ fn build_kiri_request_body(cli: &BuildCli, dockerfile_text: Option<&str>, folder
     );
     body.insert(
         "build_args".into(),
-        cli.build_args
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect::<Map<_, _>>()
-            .into(),
+        kiri_forge::ports::map_to_json(&cli.build_args),
     );
     body.insert(
         "labels".into(),
-        cli.labels
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect::<Map<_, _>>()
-            .into(),
+        kiri_forge::ports::map_to_json(&cli.labels),
     );
     if !cli.target.is_empty() {
         body.insert("target".into(), cli.target.clone().into());
@@ -3054,18 +3040,6 @@ fn finish_standalone_build(
 
 // ---- Storage inspection (`du`, `prune`, `images`, `rmi`) ----
 
-fn take_opt_value(args: &[String], i: &mut usize, inline: Option<String>, flag: &str) -> Result<String, i32> {
-    if let Some(v) = inline {
-        return Ok(v);
-    }
-    let Some(v) = args.get(*i).cloned() else {
-        eprintln!("{prog}: {flag} requires a value", prog = prog());
-        return Err(2);
-    };
-    *i += 1;
-    Ok(v)
-}
-
 fn split_flag(a: &str) -> (String, Option<String>) {
     match a.split_once('=') {
         Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
@@ -3073,28 +3047,77 @@ fn split_flag(a: &str) -> (String, Option<String>) {
     }
 }
 
+/// One subcommand's arguments, walked flag by flag.
+struct Flags<'a> {
+    args: &'a [String],
+    i: usize,
+    cmd: &'static str,
+    split: bool,
+}
+
+impl<'a> Flags<'a> {
+    /// Arguments with `--flag=value` split into the flag and its value.
+    fn new(cmd: &'static str, args: &'a [String]) -> Self {
+        Self { args, i: 0, cmd, split: true }
+    }
+
+    /// Arguments kept as written, for commands that never split on `=`.
+    fn raw(cmd: &'static str, args: &'a [String]) -> Self {
+        Self { args, i: 0, cmd, split: false }
+    }
+
+    fn next(&mut self) -> Option<(String, Option<String>)> {
+        let a = self.args.get(self.i)?;
+        self.i += 1;
+        Some(if self.split { split_flag(a) } else { (a.clone(), None) })
+    }
+
+    /// The next argument: the value of a flag written as a separate word.
+    fn arg(&mut self) -> Option<String> {
+        let v = self.args.get(self.i)?.clone();
+        self.i += 1;
+        Some(v)
+    }
+
+    fn value(&mut self, inline: Option<String>, flag: &str) -> Result<String, i32> {
+        if let Some(v) = inline {
+            return Ok(v);
+        }
+        self.arg().ok_or_else(|| {
+            eprintln!("{prog}: {flag} requires a value", prog = prog());
+            2
+        })
+    }
+
+    /// Prints `text` and returns true when `flag` asks for help.
+    fn help(&self, flag: &str, text: &str) -> bool {
+        if flag != "-h" && flag != "--help" {
+            return false;
+        }
+        print!("{}", help(text));
+        true
+    }
+
+    fn unexpected(&self, flag: &str) -> i32 {
+        eprintln!("{prog} {cmd}: unexpected argument {flag:?}", prog = prog(), cmd = self.cmd);
+        2
+    }
+}
+
 fn run_du_cmd(args: &[String]) -> Result<(), i32> {
     let mut verbose = false;
     let mut json_out = false;
     let mut state: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        i += 1;
+    let mut f = Flags::new("du", args);
+    while let Some((flag, inline)) = f.next() {
+        if f.help(&flag, HELP_DU) {
+            return Ok(());
+        }
         match flag.as_str() {
-            "-h" | "--help" => {
-                print!("{}", help(HELP_DU));
-                return Ok(());
-            }
             "-v" | "--verbose" => verbose = true,
             "--json" => json_out = true,
-            "--state" => {
-                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
-            }
-            other => {
-                eprintln!("{prog} du: unexpected argument {other:?}", prog = prog());
-                return Err(2);
-            }
+            "--state" => state = Some(PathBuf::from(f.value(inline, "--state")?)),
+            other => return Err(f.unexpected(other)),
         }
     }
     let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
@@ -3123,15 +3146,12 @@ struct PruneCli {
 
 fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
     let mut cli = PruneCli::default();
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        i += 1;
+    let mut f = Flags::new("prune", args);
+    while let Some((flag, inline)) = f.next() {
+        if f.help(&flag, HELP_PRUNE) {
+            return Ok(None);
+        }
         match flag.as_str() {
-            "-h" | "--help" => {
-                print!("{}", help(HELP_PRUNE));
-                return Ok(None);
-            }
             "-a" | "--all" => cli.opts.all = true,
             // Prune is already non-interactive; accept Docker's `-f/--force` silently.
             "-f" | "--force" => {}
@@ -3139,7 +3159,7 @@ fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
             "-v" | "--verbose" => cli.verbose = true,
             "--json" => cli.json_out = true,
             "--keep-storage" => {
-                let raw = take_opt_value(args, &mut i, inline, "--keep-storage")?;
+                let raw = f.value(inline, "--keep-storage")?;
                 match parse_byte_size(&raw) {
                     Ok(n) => cli.opts.keep_storage = Some(n),
                     Err(e) => {
@@ -3148,13 +3168,8 @@ fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
                     }
                 }
             }
-            "--state" => {
-                cli.state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
-            }
-            other => {
-                eprintln!("{prog} prune: unexpected argument {other:?}", prog = prog());
-                return Err(2);
-            }
+            "--state" => cli.state = Some(PathBuf::from(f.value(inline, "--state")?)),
+            other => return Err(f.unexpected(other)),
         }
     }
     Ok(Some(cli))
@@ -3184,24 +3199,16 @@ fn run_images_cmd(args: &[String]) -> Result<(), i32> {
     let mut quiet = false;
     let mut json_out = false;
     let mut state: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        i += 1;
+    let mut f = Flags::new("images", args);
+    while let Some((flag, inline)) = f.next() {
+        if f.help(&flag, HELP_IMAGES) {
+            return Ok(());
+        }
         match flag.as_str() {
-            "-h" | "--help" => {
-                print!("{}", help(HELP_IMAGES));
-                return Ok(());
-            }
             "-q" | "--quiet" => quiet = true,
             "--json" => json_out = true,
-            "--state" => {
-                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
-            }
-            other => {
-                eprintln!("{prog} images: unexpected argument {other:?}", prog = prog());
-                return Err(2);
-            }
+            "--state" => state = Some(PathBuf::from(f.value(inline, "--state")?)),
+            other => return Err(f.unexpected(other)),
         }
     }
     let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
@@ -3227,22 +3234,14 @@ fn run_images_cmd(args: &[String]) -> Result<(), i32> {
 fn run_rmi_cmd(args: &[String]) -> Result<(), i32> {
     let mut state: Option<PathBuf> = None;
     let mut targets = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        i += 1;
+    let mut f = Flags::new("rmi", args);
+    while let Some((flag, inline)) = f.next() {
+        if f.help(&flag, HELP_RMI) {
+            return Ok(());
+        }
         match flag.as_str() {
-            "-h" | "--help" => {
-                print!("{}", help(HELP_RMI));
-                return Ok(());
-            }
-            "--state" => {
-                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
-            }
-            other if other.starts_with('-') => {
-                eprintln!("{prog} rmi: unexpected argument {other:?}", prog = prog());
-                return Err(2);
-            }
+            "--state" => state = Some(PathBuf::from(f.value(inline, "--state")?)),
+            other if other.starts_with('-') => return Err(f.unexpected(other)),
             _ => targets.push(flag),
         }
     }
@@ -3272,19 +3271,16 @@ struct UpdateCli {
 
 fn parse_update_cli(args: &[String]) -> Result<Option<UpdateCli>, i32> {
     let mut cli = UpdateCli::default();
-    for a in args {
+    let mut f = Flags::raw("update", args);
+    while let Some((a, _)) = f.next() {
+        if f.help(&a, HELP_UPDATE) {
+            return Ok(None);
+        }
         match a.as_str() {
-            "-h" | "--help" => {
-                print!("{}", help(HELP_UPDATE));
-                return Ok(None);
-            }
             "--check" => cli.check = true,
             "--json" => cli.json_out = true,
             "-y" | "--yes" => {}
-            other => {
-                eprintln!("{prog} update: unexpected argument {other:?}", prog = prog());
-                return Err(2);
-            }
+            other => return Err(f.unexpected(other)),
         }
     }
     Ok(Some(cli))
@@ -3405,29 +3401,27 @@ fn prepare_remote_url_context(
         None => {
             let want = dockerfile_opt.unwrap_or("Dockerfile");
             let max = build::MAX_DOCKERFILE as u64 + 1;
-            match tree.read_file_max(want, max) {
-                Ok(b) => {
-                    let n = Path::new(want)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Dockerfile")
-                        .to_owned();
+            let mut fallback = false;
+            match worker::read_dockerfile(want, |n| {
+                fallback = n != want;
+                tree.read_file_max(n, max)
+            }) {
+                Ok((b, _)) => {
+                    let n = if fallback {
+                        "dockerfile".to_owned()
+                    } else {
+                        Path::new(want)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Dockerfile")
+                            .to_owned()
+                    };
                     (b, n)
                 }
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && Path::new(want)
-                            .file_name()
-                            .is_some_and(|n| n == "Dockerfile") =>
-                {
-                    let lower = want
-                        .strip_suffix("Dockerfile")
-                        .map(|d| format!("{d}dockerfile"))
-                        .unwrap_or_else(|| "dockerfile".into());
-                    let b = tree.read_file_max(&lower, max).map_err(|_| {
-                        format!("failed to read dockerfile: open {want}: no such file or directory")
-                    })?;
-                    (b, "dockerfile".to_owned())
+                Err(_) if fallback => {
+                    return Err(format!(
+                        "failed to read dockerfile: open {want}: no such file or directory"
+                    ));
                 }
                 Err(e) => {
                     return Err(format!("failed to read dockerfile: open {want}: {e}"));

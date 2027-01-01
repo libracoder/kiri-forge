@@ -141,36 +141,7 @@ fn fix_created_parent_dirs(dirs: &[String], tm: Option<i64>) {
 
 /// fsutil's `containsWildcards` on Linux: `*`, `?` or `[` not escaped by `\`.
 pub(crate) fn contains_wildcards(name: &str) -> bool {
-    let b = name.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 1,
-            b'*' | b'?' | b'[' => return true,
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-fn split_wildcards(p: &str) -> (String, String) {
-    let joined = join(&[p]);
-    let mut p1: Vec<&str> = Vec::new();
-    let mut p2: Vec<&str> = Vec::new();
-    let mut found = false;
-    for part in joined.split('/') {
-        if !found && contains_wildcards(part) {
-            found = true;
-        }
-        let part = if part.is_empty() { "/" } else { part };
-        if found {
-            p2.push(part);
-        } else {
-            p1.push(part);
-        }
-    }
-    (join(&p1), join(&p2))
+    crate::context::gostr::contains_wildcards(name.as_bytes())
 }
 
 /// `copy.ResolveWildcards`: the paths (relative to `root`) matching `src`.
@@ -180,7 +151,7 @@ pub(crate) fn resolve_wildcards(
     follow: bool,
     vis: Visible,
 ) -> Result<Vec<String>, Error> {
-    let (d1, d2) = split_wildcards(src);
+    let (d1, d2) = gopath::split_wildcards(src);
     if d2.is_empty() {
         return Ok(vec![d1]);
     }

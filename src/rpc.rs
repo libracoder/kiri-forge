@@ -108,26 +108,12 @@ pub mod b64 {
 
 /// Encodes [`Error`] as `{"kind": ..., "message": ...}`.
 pub fn error_to_json(e: &Error) -> Value {
-    let (kind, message) = match e {
-        Error::NotFound(m) => ("not_found", m.clone()),
-        Error::Refused(m) => ("refused", m.clone()),
-        Error::Mismatch(m) => ("mismatch", m.clone()),
-        Error::Unsupported(m) => ("unsupported", m.clone()),
-        Error::Io(err) => ("io", err.to_string()),
-    };
-    json!({ "kind": kind, "message": message })
+    e.to_json()
 }
 
 /// Decodes an [`Error`] from `{"kind": ..., "message": ...}`.
 pub fn error_from_json(v: &Value) -> Error {
-    let msg = v["message"].as_str().unwrap_or("rpc error").to_owned();
-    match v["kind"].as_str() {
-        Some("not_found") => Error::NotFound(msg),
-        Some("refused") => Error::Refused(msg),
-        Some("mismatch") => Error::Mismatch(msg),
-        Some("unsupported") => Error::Unsupported(msg),
-        _ => Error::Io(io::Error::other(msg)),
-    }
+    Error::from_json(v)
 }
 
 /// Sends one JSON frame on `sock`, optionally carrying `fds` via `SCM_RIGHTS`.

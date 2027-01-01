@@ -29,6 +29,7 @@ pub mod dockerfile;
 #[doc(hidden)]
 pub mod fault;
 pub mod fetch;
+mod fsio;
 pub mod held;
 pub mod isolate;
 pub mod layertar;
@@ -51,5 +52,6 @@ pub mod timing;
 #[cfg(feature = "bundled")]
 pub mod update;
 pub mod walksum;
+mod wire;
 #[cfg(feature = "bundled")]
 pub mod worker;

@@ -587,12 +587,34 @@ fn starts_json_array(rest: &[u8]) -> bool {
     trim_left_space(rest).first() == Some(&b'[')
 }
 
+/// Go's `unicode.IsSpace` for a byte: the Latin-1 part of the property.
+/// `is_ws_byte` above is a different set, without NEL and NBSP.
+fn go_space_byte(c: u8) -> bool {
+    matches!(c, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ' | 0x85 | 0xa0)
+}
+
+/// The same predicate for a character: the byte set within Latin-1, the
+/// Unicode property beyond it.
+fn go_space(c: char) -> bool {
+    match u8::try_from(c) {
+        Ok(b) => go_space_byte(b),
+        Err(_) => c.is_whitespace(),
+    }
+}
+
+/// The states of the word scanners below.
+#[derive(PartialEq)]
+enum Phase {
+    Spaces,
+    Word,
+    Quote,
+}
+
 /// HEALTHCHECK: a type word, then a command like CMD's. Upstream looks at
 /// single bytes for the blank, so it is done on bytes here too.
 fn parse_health_config(b: &[u8]) -> Result<(Vec<Node>, bool), String> {
-    let byte_space = |c: u8| matches!(c, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ' | 0x85 | 0xa0);
-    let sep = b.iter().position(|&c| byte_space(c)).unwrap_or(b.len());
-    let next = sep + b[sep..].iter().take_while(|&&c| byte_space(c)).count();
+    let sep = b.iter().position(|&c| go_space_byte(c)).unwrap_or(b.len());
+    let next = sep + b[sep..].iter().take_while(|&&c| go_space_byte(c)).count();
     if sep == 0 {
         return Ok((Vec::new(), false));
     }
@@ -605,12 +627,6 @@ fn parse_health_config(b: &[u8]) -> Result<(Vec<Node>, bool), String> {
 /// Words split on blanks outside quotes, quotes and escapes kept for the
 /// expansion that comes later.
 fn parse_words(rest: &str, escape: char) -> Vec<String> {
-    #[derive(PartialEq)]
-    enum Phase {
-        Spaces,
-        Word,
-        Quote,
-    }
     let chars: Vec<char> = rest.chars().collect();
     let mut words = Vec::new();
     let mut phase = Phase::Spaces;
@@ -627,7 +643,7 @@ fn parse_words(rest: &str, escape: char) -> Vec<String> {
             if pos == chars.len() {
                 break;
             }
-            if ch.is_whitespace() {
+            if go_space(ch) {
                 pos += 1;
                 continue;
             }
@@ -640,7 +656,7 @@ fn parse_words(rest: &str, escape: char) -> Vec<String> {
             break;
         }
         if phase == Phase::Word {
-            if ch.is_whitespace() {
+            if go_space(ch) {
                 phase = Phase::Spaces;
                 if blank_ok || !sb.is_empty() {
                     words.push(std::mem::take(&mut sb));
@@ -727,13 +743,6 @@ fn split_command(line: &[u8], escape: u8) -> (String, Vec<String>, &[u8]) {
 /// Upstream walks single bytes here and writes each as a character, so a
 /// non-ASCII byte comes out as its Latin-1 character; that is kept.
 fn extract_builder_flags(line: &[u8], escape: u8) -> (&[u8], Vec<String>) {
-    #[derive(PartialEq)]
-    enum Phase {
-        Spaces,
-        Word,
-        Quote,
-    }
-    let space = |c: u8| matches!(c, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ' | 0x85 | 0xa0);
     let n = line.len();
     let mut words = Vec::new();
     let mut phase = Phase::Spaces;
@@ -750,7 +759,7 @@ fn extract_builder_flags(line: &[u8], escape: u8) -> (&[u8], Vec<String>) {
             if pos == n {
                 break;
             }
-            if space(ch) {
+            if go_space_byte(ch) {
                 pos += 1;
                 continue;
             }
@@ -766,7 +775,7 @@ fn extract_builder_flags(line: &[u8], escape: u8) -> (&[u8], Vec<String>) {
             break;
         }
         if phase == Phase::Word {
-            if space(ch) {
+            if go_space_byte(ch) {
                 phase = Phase::Spaces;
                 if sb == "--" {
                     return (&line[pos..], words);

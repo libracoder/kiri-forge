@@ -21,7 +21,7 @@ pub(crate) fn random_hex(bytes: usize) -> String {
             chunk.copy_from_slice(&v[..chunk.len()]);
         }
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::ports::hex(&b)
 }
 
 /// A new folder `<prefix>-<random>` in `base`, mode 0700, made with

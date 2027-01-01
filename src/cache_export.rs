@@ -17,7 +17,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
@@ -28,8 +28,8 @@ use sha2::{Digest as _, Sha256};
 use crate::cache::{CacheEntry, CacheKey, StepCache};
 pub use crate::cache::ExportedTrace;
 use crate::ports::{
-    CopyLayer, Digest, Error, FolderTime, ImageRecord, LayerBlob, LayerId, LayerStore, NewLayer,
-    Platform, PreviousLayer, RootView, StepLayerMode, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HashingWriter, ImageRecord, LayerBlob, LayerId,
+    LayerStore, NewLayer, Platform, PreviousLayer, RootView, StepLayerMode, WritableFolder,
 };
 use crate::registry::{PARALLEL_LAYERS, stream_verify_and_decompress_layer};
 use crate::splice::{Bodies, Run};
@@ -1040,45 +1040,15 @@ pub fn export_cache_to_registry(
         Mutex::new(Vec::with_capacity(diff_vec.len()));
 
     if !diff_vec.is_empty() {
-        let next_comp = AtomicUsize::new(0);
-        let failed_comp = AtomicBool::new(false);
-        let comp_err: Mutex<Option<Error>> = Mutex::new(None);
         let workers = PARALLEL_LAYERS.min(diff_vec.len());
-
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if failed_comp.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let idx = next_comp.fetch_add(1, Ordering::Relaxed);
-                        let Some(diff_id) = diff_vec.get(idx) else {
-                            return;
-                        };
-                        match crate::registry::prepare_push_layer(store, diff_id) {
-                            Ok(prepared) => {
-                                layer_entries
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push((diff_id.clone(), prepared));
-                            }
-                            Err(e) => {
-                                failed_comp.store(true, Ordering::Relaxed);
-                                comp_err
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .get_or_insert(e);
-                                return;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
+        crate::ports::parallel_for(&diff_vec, workers, |diff_id| -> Result<(), Error> {
+            let prepared = crate::registry::prepare_push_layer(store, diff_id)?;
+            layer_entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((diff_id.clone(), prepared));
+            Ok(())
+        })?;
     }
 
     let entries = layer_entries
@@ -1100,50 +1070,21 @@ pub fn export_cache_to_registry(
     let exported_blobs = AtomicUsize::new(0);
     let reused_blobs = AtomicUsize::new(0);
     if !unique_uploads.is_empty() {
-        let next_up = AtomicUsize::new(0);
-        let failed_up = AtomicBool::new(false);
-        let up_err: Mutex<Option<Error>> = Mutex::new(None);
         let workers = PARALLEL_LAYERS.min(unique_uploads.len());
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if failed_up.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let idx = next_up.fetch_add(1, Ordering::Relaxed);
-                        let Some(prepared) = unique_uploads.get(idx) else {
-                            return;
-                        };
-                        let res = (|| -> Result<(), Error> {
-                            let blob = &prepared.blob;
-                            if backend.has_blob(reference, &blob.digest)? {
-                                reused_blobs.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                let path = match &prepared.path {
-                                    Some(path) => path.clone(),
-                                    None => store.original_blob(blob)?,
-                                };
-                                backend.push_blob_file(reference, &blob.digest, blob.size, &blob.media_type, &path)?;
-                                exported_blobs.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = res {
-                            failed_up.store(true, Ordering::Relaxed);
-                            up_err
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(e);
-                            return;
-                        }
-                    }
-                });
+        crate::ports::parallel_for(&unique_uploads, workers, |prepared| -> Result<(), Error> {
+            let blob = &prepared.blob;
+            if backend.has_blob(reference, &blob.digest)? {
+                reused_blobs.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let path = match &prepared.path {
+                    Some(path) => path.clone(),
+                    None => store.original_blob(blob)?,
+                };
+                backend.push_blob_file(reference, &blob.digest, blob.size, &blob.media_type, &path)?;
+                exported_blobs.fetch_add(1, Ordering::Relaxed);
             }
-        });
-        if let Some(e) = up_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
+            Ok(())
+        })?;
     }
     let mut exported_blobs = exported_blobs.load(Ordering::Relaxed);
     let mut reused_blobs = reused_blobs.load(Ordering::Relaxed);
@@ -1579,7 +1520,11 @@ fn parse_manifest_cache_plan(
     }
 
     let mut blob_by_diff_id: HashMap<Digest, BlobDescriptor> = HashMap::new();
-    let records_arr: Vec<Value>;
+    // The records are only read, so they are borrowed from the manifest
+    // value that holds them: the inline one is kept here to outlive the
+    // branch that parses it.
+    let inline_val;
+    let records_arr: &[Value];
 
     if manifest["config"]["mediaType"].as_str() == Some(CACHE_CONFIG_MEDIA_TYPE)
         || cfg_val["schema"].as_str() == Some(FORGE_CACHE_SCHEMA)
@@ -1627,7 +1572,10 @@ fn parse_manifest_cache_plan(
                 });
             }
         }
-        records_arr = cfg_val["records"].as_array().cloned().unwrap_or_default();
+        records_arr = cfg_val["records"]
+            .as_array()
+            .map(|r| r.as_slice())
+            .unwrap_or_default();
     } else if let Some(inline_str) = manifest["annotations"][INLINE_CACHE_ANNOTATION].as_str() {
         if !target_platforms.is_empty()
             && let (Some(os), Some(arch)) = (
@@ -1643,7 +1591,7 @@ fn parse_manifest_cache_plan(
         {
             return Ok(None);
         }
-        let inline_val: Value = serde_json::from_str(inline_str)
+        inline_val = serde_json::from_str::<Value>(inline_str)
             .map_err(|e| Error::Refused(format!("inline cache annotation: {e}")))?;
         let diff_ids = cfg_val["rootfs"]["diff_ids"]
             .as_array()
@@ -1668,7 +1616,10 @@ fn parse_manifest_cache_plan(
                 );
             }
         }
-        records_arr = inline_val["records"].as_array().cloned().unwrap_or_default();
+        records_arr = inline_val["records"]
+            .as_array()
+            .map(|r| r.as_slice())
+            .unwrap_or_default();
     } else {
         // Not a Forge cache manifest (no cache config or inline cache annotation).
         return Ok(None);
@@ -1677,7 +1628,7 @@ fn parse_manifest_cache_plan(
     let mut parsed_records: Vec<(CacheKey, CacheEntry, Option<u64>)> = Vec::new();
     let mut needed_diff_ids: BTreeSet<Digest> = blob_by_diff_id.keys().cloned().collect();
 
-    for r in &records_arr {
+    for r in records_arr {
         let Some(key) = r["key"].as_str().and_then(CacheKey::from_hex) else {
             continue;
         };
@@ -1745,36 +1696,13 @@ fn import_one_manifest(
     Ok(())
 }
 
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 struct HashingGzWriter {
     encoder: GzEncoder<HashingWriter<io::BufWriter<File>>>,
 }
 
 impl HashingGzWriter {
     fn new(file: File) -> Self {
-        let hw = HashingWriter {
-            inner: io::BufWriter::with_capacity(256 * 1024, file),
-            hasher: Sha256::new(),
-            bytes: 0,
-        };
+        let hw = HashingWriter::new(io::BufWriter::with_capacity(256 * 1024, file));
         HashingGzWriter {
             encoder: GzEncoder::new(hw, Compression::fast()),
         }
@@ -1783,8 +1711,9 @@ impl HashingGzWriter {
     fn finish(self) -> Result<(Digest, u64), Error> {
         let mut hw = self.encoder.finish()?;
         hw.flush()?;
-        let digest = Digest::from_hash(&hw.hasher.finalize());
-        Ok((digest, hw.bytes))
+        let bytes = hw.written();
+        let (_, digest) = hw.finish();
+        Ok((digest, bytes))
     }
 }
 

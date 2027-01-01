@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::cache::{CacheKey, StepCache};
 use crate::ports::{Digest, Error};
-use crate::standalone::LocalStore;
+use crate::standalone::{LocalStore, create_private_dir};
 
 /// Counts full-store rescans in tests and the prune benchmark.
 #[cfg(test)]
@@ -129,26 +129,6 @@ pub fn ensure_state_paths(override_root: Option<&Path>) -> io::Result<StatePaths
         create_private_dir(dir)?;
     }
     Ok(paths)
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is not a directory", path.display()),
-                ));
-            }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// Parses a human byte size string (e.g. `1048576`, `500MB`, `1GiB`, `2g`).
@@ -1813,6 +1793,7 @@ fn prune_dir_oldest_first(dir: &Path, mut to_free: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn state_root_resolution_precedence() {
